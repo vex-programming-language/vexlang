@@ -476,7 +476,9 @@ readonly VexMethod *VexEmit_resolveMethodOverload(readonly VexEmitCtx *ctx, read
         i32 score = 0;
         if (effParams == argCount) {
             score = score + 20;
-        } else if ((*m).isVariadic && effParams > 0u && argCount + 1u >= effParams) {
+        } else if ((*m).isVariadic && effParams > 0u && argCount + 1u >= effParams &&
+                   ((*m).params[(*m).paramCount - 1u].variadicMax == 0u ||
+                    argCount <= (effParams - 1u) + (bytes) (*m).params[(*m).paramCount - 1u].variadicMax)) {
             score = score + 10;
         } else {
             score = score - 50;
@@ -805,11 +807,49 @@ VexStr VexEmit_inferExprType(readonly VexEmitCtx *ctx, readonly VexExpr *e, bool
                 if ((VexStr_equalsC(clsName, "Bool") &&
                      (VexStr_equalsC(fnName, "or") || VexStr_equalsC(fnName, "and") ||
                       VexStr_equalsC(fnName, "none") || VexStr_equalsC(fnName, "xor"))) ||
+                    (VexStr_equalsC(clsName, "Object") &&
+                     (VexStr_equalsC(fnName, "anyNull") || VexStr_equalsC(fnName, "allNull") ||
+                      VexStr_equalsC(fnName, "allLive"))) ||
+                    (VexStr_equalsC(clsName, "Number") &&
+                     (VexStr_equalsC(fnName, "are") || VexStr_equalsC(fnName, "none") ||
+                      VexStr_equalsC(fnName, "between") || VexStr_equalsC(fnName, "outside"))) ||
+                    (VexStr_equalsC(clsName, "Array") &&
+                     (VexStr_equalsC(fnName, "isEmpty") || VexStr_equalsC(fnName, "hasItems") ||
+                      VexStr_equalsC(fnName, "has"))) ||
+                    (VexStr_equalsC(clsName, "UTF8") &&
+                     (VexStr_equalsC(fnName, "are") || VexStr_equalsC(fnName, "none") ||
+                      VexStr_equalsC(fnName, "between") || VexStr_equalsC(fnName, "isAlpha") ||
+                      VexStr_equalsC(fnName, "isDigit") || VexStr_equalsC(fnName, "isHex") ||
+                      VexStr_equalsC(fnName, "isSpace") || VexStr_equalsC(fnName, "isIdentStart") ||
+                      VexStr_equalsC(fnName, "isIdentPart"))) ||
                     (VexStr_equalsC(clsName, "String") &&
                      (VexStr_equalsC(fnName, "equals") || VexStr_equalsC(fnName, "equalsIgnoreCase") ||
                       VexStr_equalsC(fnName, "are") || VexStr_equalsC(fnName, "none") ||
-                      VexStr_equalsC(fnName, "areIgnoreCase")))) {
+                      VexStr_equalsC(fnName, "areIgnoreCase") || VexStr_equalsC(fnName, "hasText") ||
+                      VexStr_equalsC(fnName, "startsWithAny") || VexStr_equalsC(fnName, "endsWithAny") ||
+                      VexStr_equalsC(fnName, "containsAny")))) {
                     return VexStr_fromC("bool");
+                }
+                if (VexStr_equalsC(clsName, "Struct")) {
+                    if (VexStr_equalsC(fnName, "innerJoin") || VexStr_equalsC(fnName, "join") ||
+                        VexStr_equalsC(fnName, "leftJoin") || VexStr_equalsC(fnName, "rightJoin") ||
+                        VexStr_equalsC(fnName, "fullJoin") || VexStr_equalsC(fnName, "semiJoin") ||
+                        VexStr_equalsC(fnName, "antiJoin")) {
+                        if (outIsSlice) {
+                            *outIsSlice = true;
+                        }
+                        return VexStr_fromC("i64");
+                    }
+                    if (VexStr_equalsC(fnName, "pairCount") || VexStr_equalsC(fnName, "groupCount") ||
+                        VexStr_equalsC(fnName, "distinctCount")) {
+                        return VexStr_fromC("bytes");
+                    }
+                    if (VexStr_equalsC(fnName, "leftAt") || VexStr_equalsC(fnName, "rightAt")) {
+                        return VexStr_fromC("i64");
+                    }
+                    if (VexStr_equalsC(fnName, "hasLeft") || VexStr_equalsC(fnName, "hasRight")) {
+                        return VexStr_fromC("bool");
+                    }
                 }
                 if (VexStr_equalsC(clsName, "ObjC")) {
                     if (VexStr_equalsC(fnName, "sendBool0") || VexStr_equalsC(fnName, "sendBool1")) {
