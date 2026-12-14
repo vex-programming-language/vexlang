@@ -26,6 +26,23 @@ typedef struct SubstrateStructLayout {
 } SubstrateStructLayout;
 
 /**
+ * Computed 64-bit ABI layout for a single field inside a class struct block.
+ *
+ * VexStr name        - field name
+ * bytes  offsetBytes - byte offset from start of enclosing struct
+ * bytes  sizeBytes   - total byte size including fixed arrayLen multiplier
+ * bytes  alignBytes  - effective natural alignment in bytes
+ * u32    arrayLen    - fixed array element count (1 when non-array)
+ */
+typedef struct SubstrateFieldLayout {
+    VexStr name;
+    bytes  offsetBytes;
+    bytes  sizeBytes;
+    bytes  alignBytes;
+    u32    arrayLen;
+} SubstrateFieldLayout;
+
+/**
  * Static lowest/largest stack and heap footprint for a single method.
  *
  * bytes fileIdx          - index into Overseer.files
@@ -102,6 +119,25 @@ typedef struct SubstrateBounds {
     bool  recursive;
     bool  unboundedHeap;
 } SubstrateBounds;
+
+/**
+ * Computes field-by-field 64-bit ABI layout for a single class struct block,
+ * including inherited base-class embedding at offset 0 and fixed arrayLen multipliers.
+ * @param ov              populated Overseer state
+ * @param f               target class file AST
+ * @param arena           optional arena used to allocate outFields
+ * @param outFields       optional output pointer for field layout array
+ * @param outFieldCount   optional output pointer for number of layout fields
+ * @param outSizeBytes    optional output pointer for total padded struct size
+ * @param outAlignBytes   optional output pointer for struct alignment
+ * @param outPaddingBytes optional output pointer for internal + trailing padding bytes
+ * @return true on success
+ */
+bool Substrate_computeClassLayout(readonly VexOverseer *ov, readonly VexFile *f,
+                                  VexCompilerArena *arena,
+                                  SubstrateFieldLayout **outFields, bytes *outFieldCount,
+                                  bytes *outSizeBytes, bytes *outAlignBytes,
+                                  bytes *outPaddingBytes);
 
 /**
  * Computes static per-struct, per-function, and application-wide min/max footprint.
