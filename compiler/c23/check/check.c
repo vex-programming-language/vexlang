@@ -1466,6 +1466,91 @@ static fn VexCheck_runPlannedChecks(readonly VexOverseer *ov, readonly VexFile *
     }
 }
 
+static fn VexCheck_validateAnnotList(readonly VexOverseer *ov,
+                                     readonly VexFile *f,
+                                     readonly VexAnnotUse *annots,
+                                     bytes annotCount,
+                                     u32 targetMask,
+                                     VexStr itemName,
+                                     u32 itemKind,
+                                     bool *ok)
+{
+    for (bytes a = 0u; a < annotCount; a++) {
+        VexAnnotUse au = annots[a];
+        bool isBuiltinOwner = (au.owner.len == 0u || VexStr_equalsC(au.owner, "Annotation"));
+        AnnotationId aid = isBuiltinOwner ? Annotation_findId(au.name) : ANNOT_UNKNOWN;
+        readonly VexFile *declOwner = nullptr;
+        bool isAmbig = false;
+        readonly VexAnnotationItem *matchedItem = vex_overseer_find_annotation(
+            ov, f, au.owner, au.name, &declOwner, &isAmbig);
+        VexAnnotPolicy pol;
+        bool hasPolicy = matchedItem != nullptr &&
+                         vex_overseer_get_annot_policy(ov, matchedItem, &pol);
+
+        bool targetOk = true;
+        if (hasPolicy && pol.hasExplicitPolicy) {
+            targetOk = (pol.allowedTargets & targetMask) != 0u;
+        } else if (isBuiltinOwner) {
+            targetOk = Annotation_allowsTarget(aid, targetMask);
+        }
+        if (itemKind == 1u && isBuiltinOwner && VexStr_equalsC(au.name, "hot")) {
+            targetOk = false;
+        }
+        if (!targetOk) {
+            if (itemKind == 0u) {
+                vex_err_annot_target_not_allowed_class_declaration(
+                    (*f).filename, (u32)(au.line),
+                    VexStr_fromParts(au.name.data, (bytes)((i32) au.name.len)));
+            } else if (itemKind == 1u) {
+                vex_err_annot_target_not_allowed_struct_field(
+                    (*f).filename, (u32)(au.line),
+                    VexStr_fromParts(au.name.data, (bytes)((i32) au.name.len)),
+                    VexStr_fromParts(itemName.data, (bytes)((i32) itemName.len)));
+            } else {
+                vex_err_annot_target_not_allowed_method(
+                    (*f).filename, (u32)(au.line),
+                    VexStr_fromParts(au.name.data, (bytes)((i32) au.name.len)),
+                    VexStr_fromParts(itemName.data, (bytes)((i32) itemName.len)));
+            }
+            *ok = false;
+        } else if (isBuiltinOwner && aid == ANNOT_DISCRETE && au.hasArgs && itemKind != 1u) {
+            if (au.argCount > 3u) {
+                vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32) au.line, 1u,
+                        "%s:%u:1: error: [DISCRETE]: #discrete accepts at most 3 threadgroup dimensions (u32...3), got %zu\n",
+                        (*f).filename, (u32) au.line, au.argCount);
+                *ok = false;
+            } else {
+                for (bytes ai = 0u; ai < au.argCount; ai++) {
+                    if (ai >= 4u || !au.intArgValid[ai] || au.intArgs[ai] == 0u) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32) au.line, 1u,
+                                "%s:%u:1: error: [DISCRETE]: #discrete threadgroup dimension %zu must be a positive integer (>= 1)\n",
+                                (*f).filename, (u32) au.line, ai + 1u);
+                        *ok = false;
+                    }
+                }
+            }
+        }
+
+        if (matchedItem && !(hasPolicy && pol.repeatable)) {
+            for (bytes prev = 0u; prev < a; prev++) {
+                readonly VexFile *prevOwner = nullptr;
+                bool prevAmbig = false;
+                readonly VexAnnotationItem *prevItem = vex_overseer_find_annotation(
+                    ov, f, annots[prev].owner, annots[prev].name, &prevOwner, &prevAmbig);
+                if (prevItem == matchedItem && prevOwner == declOwner) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32) au.line, 1u,
+                            "%s:%u:1: error: [ANNOT-REPEAT]: annotation '#%.*s' is not repeatable on '%.*s'\n",
+                            (*f).filename, (u32) au.line,
+                            (i32) au.name.len, au.name.data,
+                            (i32) itemName.len, itemName.data);
+                    *ok = false;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 bool vex_check_program(readonly VexOverseer *ov, VexCompilerArena *arena,
                        readonly VexFile *files, bytes fileCount)
 {
@@ -1487,14 +1572,8 @@ bool vex_check_program(readonly VexOverseer *ov, VexCompilerArena *arena,
             }
         }
 
-        for (bytes a = 0u; a < (*f).annotCount; a++) {
-            VexAnnotUse au = (*f).annots[a];
-            if (au.owner.len == 0u &&
-                !Annotation_allowsTarget(Annotation_findId(au.name), ANNOT_TARGET_CLASS)) {
-                vex_err_annot_target_not_allowed_class_declaration((*f).filename, (u32)(au.line), VexStr_fromParts(au.name.data, (bytes)((i32) au.name.len)));
-                ok = false;
-            }
-        }
+        VexCheck_validateAnnotList(ov, f, (*f).annots, (*f).annotCount,
+                                   ANNOT_TARGET_CLASS, (*f).className, 0u, &ok);
 
         if ((*f).isCloseable && !(*f).isAbstract) {
             readonly VexMethod *closeMeth = nullptr;
@@ -1511,7 +1590,9 @@ bool vex_check_program(readonly VexOverseer *ov, VexCompilerArena *arena,
                            (*closeMeth).hasSelf &&
                            (*closeMeth).paramCount == 1u;
             if (!closeOk) {
-                fprintf(stderr, "%s:%u:1: error: [CLOSEABLE]: #closeable class '%.*s' must declare '#override bool close(self)'\n",
+                vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename,
+                        closeMeth ? (u32)(*closeMeth).line : 1u, 1u,
+                        "%s:%u:1: error: [CLOSEABLE]: #closeable class '%.*s' must declare '#override bool close(self)'\n",
                         (*f).filename,
                         closeMeth ? (u32)(*closeMeth).line : 1u,
                         (i32)(*f).className.len,
@@ -1523,15 +1604,8 @@ bool vex_check_program(readonly VexOverseer *ov, VexCompilerArena *arena,
         for (bytes fk = 0u; fk < (*f).fieldCount; fk++) {
             readonly VexField *fld = &(*f).fields[fk];
             u32 fldTarget = (*fld).isFnField ? ANNOT_TARGET_FN_FIELD : ANNOT_TARGET_FIELD;
-            for (bytes a = 0u; a < (*fld).annotCount; a++) {
-                VexAnnotUse au = (*fld).annots[a];
-                if (au.owner.len == 0u &&
-                    (!Annotation_allowsTarget(Annotation_findId(au.name), fldTarget) ||
-                     VexStr_equalsC(au.name, "hot"))) {
-                    vex_err_annot_target_not_allowed_struct_field((*f).filename, (u32)(au.line), VexStr_fromParts(au.name.data, (bytes)((i32) au.name.len)), VexStr_fromParts((*fld).name.data, (bytes)((i32) (*fld).name.len)));
-                    ok = false;
-                }
-            }
+            VexCheck_validateAnnotList(ov, f, (*fld).annots, (*fld).annotCount,
+                                       fldTarget, (*fld).name, 1u, &ok);
         }
 
         for (bytes ii = 0u; ii < (*f).importCount; ii++) {
@@ -1559,14 +1633,9 @@ bool vex_check_program(readonly VexOverseer *ov, VexCompilerArena *arena,
 
         for (bytes m = 0u; m < (*f).methodCount; m++) {
             readonly VexMethod *meth = &(*f).methods[m];
-            for (bytes a = 0u; a < (*meth).annotCount; a++) {
-                VexAnnotUse au = (*meth).annots[a];
-                if (au.owner.len == 0u &&
-                    !Annotation_allowsTarget(Annotation_findId(au.name), ANNOT_TARGET_METHOD)) {
-                    vex_err_annot_target_not_allowed_method((*f).filename, (u32)(au.line), VexStr_fromParts(au.name.data, (bytes)((i32) au.name.len)), VexStr_fromParts((*meth).name.data, (bytes)((i32) (*meth).name.len)));
-                    ok = false;
-                }
-            }
+            u32 methTarget = (*meth).isConstruct ? ANNOT_TARGET_CTOR : ANNOT_TARGET_METHOD;
+            VexCheck_validateAnnotList(ov, f, (*meth).annots, (*meth).annotCount,
+                                       methTarget, (*meth).name, 2u, &ok);
             if ((*meth).isExtern) {
                 bool aliasFound = false;
                 if ((*meth).externAlias.len > 0u) {
@@ -1579,7 +1648,7 @@ bool vex_check_program(readonly VexOverseer *ov, VexCompilerArena *arena,
                     }
                 }
                 if (!aliasFound) {
-                    fprintf(stderr,
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32)((*meth).line), 1u,
                             "%s:%u:1: error: [EXTERN-ALIAS]: #extern(%.*s) on '%.*s' does not match any #import #extern alias\n",
                             (*f).filename, (u32)((*meth).line),
                             (i32) (*meth).externAlias.len, (*meth).externAlias.data ? (*meth).externAlias.data : "",
@@ -1597,6 +1666,37 @@ bool vex_check_program(readonly VexOverseer *ov, VexCompilerArena *arena,
                     }
                 }
                 continue;
+            }
+            if ((*meth).isExport) {
+                if ((*meth).hasSelf) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32)((*meth).line), 1u,
+                            "%s:%u:1: error: [EXPORT]: #export function '%.*s' cannot take 'self' (must be a static function)\n",
+                            (*f).filename, (u32)((*meth).line),
+                            (i32) (*meth).name.len, (*meth).name.data);
+                    ok = false;
+                }
+                VexStr rty = (*meth).returnType;
+                if (rty.len > 0u &&
+                    !VexStr_equalsC(rty, "fn") &&
+                    !VexStr_equalsC(rty, "void") &&
+                    !VexStr_equalsC(rty, "any") &&
+                    Primitive_find(rty) == nullptr &&
+                    !VexCheck_isReservedPrimitive(rty) &&
+                    Method_findBuiltinClass(rty) == nullptr) {
+                    readonly VexFile *retCls = VexCheck_findClass(files, fileCount, rty);
+                    bool isCoreCls = retCls != nullptr &&
+                                     (((*retCls).packageName.len >= 5u &&
+                                       memcmp((*retCls).packageName.data, "core.", 5u) == 0) ||
+                                      VexStr_equalsC((*retCls).packageName, "core"));
+                    if (!isCoreCls) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32)((*meth).line), 1u,
+                                "%s:%u:1: error: [EXPORT]: #export function '%.*s' cannot return '%.*s' (only primitives, core classes, any, or void are allowed)\n",
+                                (*f).filename, (u32)((*meth).line),
+                                (i32) (*meth).name.len, (*meth).name.data,
+                                (i32) rty.len, rty.data);
+                        ok = false;
+                    }
+                }
             }
             if ((*meth).isGetter && !(*meth).isAbstract && (*meth).hasSelf &&
                 (*meth).returnType.len > 0u && !VexStr_equalsC((*meth).returnType, "fn") &&
@@ -1666,6 +1766,12 @@ bool vex_check_program(readonly VexOverseer *ov, VexCompilerArena *arena,
                                  (*meth).params[p].line);
                     sc.vars[sc.count - 1u].isParam = true;
                     sc.vars[sc.count - 1u].isHandle = (*meth).params[p].isHandle;
+                    if ((*meth).params[p].isFnParam) {
+                        sc.vars[sc.count - 1u].isFnVar = true;
+                        sc.vars[sc.count - 1u].fnReturnType = (*meth).params[p].fnReturnType;
+                        sc.vars[sc.count - 1u].fnParamTypes = (*meth).params[p].fnParamTypes;
+                        sc.vars[sc.count - 1u].fnParamCount = (*meth).params[p].fnParamCount;
+                    }
                 } else if ((*meth).params[p].name.len > 0u) {
                     VexStr vty = (*meth).params[p].typeName.len > 0u
                                  ? (*meth).params[p].typeName
