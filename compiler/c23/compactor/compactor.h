@@ -4,27 +4,8 @@
 #include "ast/ast.h"
 #include "mir/mir.h"
 #include "overseer/overseer.h"
-
-#define VEX_COMP_MAGIC_0 'V'
-#define VEX_COMP_MAGIC_1 'E'
-#define VEX_COMP_MAGIC_2 'X'
-#define VEX_COMP_MAGIC_3 'C'
-#define VEX_COMP_VERSION_MAJOR 1u
-#define VEX_COMP_VERSION_MINOR 0u
-
-#define VEX_CUNIT_HAS_STRUCT  (1u << 0u)
-#define VEX_CUNIT_IS_SCALAR   (1u << 1u)
-#define VEX_CUNIT_IS_FINAL    (1u << 2u)
-#define VEX_CUNIT_IS_ABSTRACT (1u << 3u)
-
-#define VEX_CFN_PRIVATE     (1u << 0u)
-#define VEX_CFN_INTERNAL    (1u << 1u)
-#define VEX_CFN_EXTERN      (1u << 2u)
-#define VEX_CFN_CONSTRUCT   (1u << 3u)
-#define VEX_CFN_HAS_SELF    (1u << 4u)
-#define VEX_CFN_NO_ALLOC    (1u << 5u)
-#define VEX_CFN_PROVED_SAFE (1u << 6u)
-#define VEX_CFN_INTRINSIC   (1u << 7u)
+#include "substrate/substrate.h"
+#include "vex_vexc_format.h"
 
 /**
  * Dependency entry kind stored in a .vexc deps table.
@@ -51,55 +32,73 @@ typedef enum VexCompNameKind {
  * Register / 3-address bytecode opcodes for .vexc method bodies.
  */
 typedef enum VexCompOp {
-    VEX_OP_NOP          = 0x00,
-    VEX_OP_CONST_I64    = 0x01,
-    VEX_OP_CONST_F64    = 0x02,
-    VEX_OP_CONST_STR    = 0x03,
-    VEX_OP_CONST_BOOL   = 0x04,
-    VEX_OP_CONST_NULL   = 0x05,
-    VEX_OP_MOV          = 0x06,
+    VEX_OP_NOP               = VEX_OP_NOP_VAL,
+    VEX_OP_CONST_I64         = VEX_OP_CONST_I64_VAL,
+    VEX_OP_CONST_F64         = VEX_OP_CONST_F64_VAL,
+    VEX_OP_CONST_STR         = VEX_OP_CONST_STR_VAL,
+    VEX_OP_CONST_BOOL        = VEX_OP_CONST_BOOL_VAL,
+    VEX_OP_CONST_NULL        = VEX_OP_CONST_NULL_VAL,
+    VEX_OP_MOV               = VEX_OP_MOV_VAL,
 
-    VEX_OP_ADD          = 0x10,
-    VEX_OP_SUB          = 0x11,
-    VEX_OP_MUL          = 0x12,
-    VEX_OP_DIV          = 0x13,
-    VEX_OP_MOD          = 0x14,
-    VEX_OP_BAND         = 0x15,
-    VEX_OP_BOR          = 0x16,
-    VEX_OP_BXOR         = 0x17,
-    VEX_OP_SHL          = 0x18,
-    VEX_OP_SHR          = 0x19,
-    VEX_OP_NEG          = 0x1A,
-    VEX_OP_NOT          = 0x1B,
-    VEX_OP_BNOT         = 0x1C,
+    VEX_OP_ADD               = VEX_OP_ADD_VAL,
+    VEX_OP_SUB               = VEX_OP_SUB_VAL,
+    VEX_OP_MUL               = VEX_OP_MUL_VAL,
+    VEX_OP_DIV               = VEX_OP_DIV_VAL,
+    VEX_OP_MOD               = VEX_OP_MOD_VAL,
+    VEX_OP_BAND              = VEX_OP_BAND_VAL,
+    VEX_OP_BOR               = VEX_OP_BOR_VAL,
+    VEX_OP_BXOR              = VEX_OP_BXOR_VAL,
+    VEX_OP_SHL               = VEX_OP_SHL_VAL,
+    VEX_OP_SHR               = VEX_OP_SHR_VAL,
+    VEX_OP_NEG               = VEX_OP_NEG_VAL,
+    VEX_OP_NOT               = VEX_OP_NOT_VAL,
+    VEX_OP_BNOT              = VEX_OP_BNOT_VAL,
 
-    VEX_OP_CMP_EQ       = 0x20,
-    VEX_OP_CMP_NEQ      = 0x21,
-    VEX_OP_CMP_LT       = 0x22,
-    VEX_OP_CMP_LTE      = 0x23,
-    VEX_OP_CMP_GT       = 0x24,
-    VEX_OP_CMP_GTE      = 0x25,
-    VEX_OP_AND          = 0x26,
-    VEX_OP_OR           = 0x27,
+    VEX_OP_CMP_EQ            = VEX_OP_CMP_EQ_VAL,
+    VEX_OP_CMP_NEQ           = VEX_OP_CMP_NEQ_VAL,
+    VEX_OP_CMP_LT            = VEX_OP_CMP_LT_VAL,
+    VEX_OP_CMP_LTE           = VEX_OP_CMP_LTE_VAL,
+    VEX_OP_CMP_GT            = VEX_OP_CMP_GT_VAL,
+    VEX_OP_CMP_GTE           = VEX_OP_CMP_GTE_VAL,
+    VEX_OP_AND               = VEX_OP_AND_VAL,
+    VEX_OP_OR                = VEX_OP_OR_VAL,
 
-    VEX_OP_CAST         = 0x30,
-    VEX_OP_BITCAST      = 0x31,
+    VEX_OP_CAST              = VEX_OP_CAST_VAL,
+    VEX_OP_BITCAST           = VEX_OP_BITCAST_VAL,
 
-    VEX_OP_GET_FIELD    = 0x40,
-    VEX_OP_SET_FIELD    = 0x41,
+    VEX_OP_GET_FIELD         = VEX_OP_GET_FIELD_VAL,
+    VEX_OP_SET_FIELD         = VEX_OP_SET_FIELD_VAL,
+    VEX_OP_ALLOC_OBJ         = VEX_OP_ALLOC_OBJ_VAL,
+    VEX_OP_DECONSTRUCT       = VEX_OP_DECONSTRUCT_VAL,
+    VEX_OP_ALLOC_SLICE       = VEX_OP_ALLOC_SLICE_VAL,
+    VEX_OP_INDEX_GET         = VEX_OP_INDEX_GET_VAL,
+    VEX_OP_INDEX_SET         = VEX_OP_INDEX_SET_VAL,
+    VEX_OP_SLICE_SUB         = VEX_OP_SLICE_SUB_VAL,
+    VEX_OP_SLICE_LEN         = VEX_OP_SLICE_LEN_VAL,
+    VEX_OP_GET_MODVAR        = VEX_OP_GET_MODVAR_VAL,
+    VEX_OP_SET_MODVAR        = VEX_OP_SET_MODVAR_VAL,
+    VEX_OP_SECURE_ALLOC      = VEX_OP_SECURE_ALLOC_VAL,
+    VEX_OP_SECURE_READ       = VEX_OP_SECURE_READ_VAL,
+    VEX_OP_SECURE_WRITE      = VEX_OP_SECURE_WRITE_VAL,
+    VEX_OP_SECURE_WIPE       = VEX_OP_SECURE_WIPE_VAL,
 
-    VEX_OP_CALL_LOCAL   = 0x50,
-    VEX_OP_CALL_EXTERN  = 0x51,
-    VEX_OP_CALL_CLASS   = 0x52,
-    VEX_OP_CALL_BUILTIN = 0x53,
-    VEX_OP_ARG          = 0x54,
+    VEX_OP_CALL_LOCAL        = VEX_OP_CALL_LOCAL_VAL,
+    VEX_OP_CALL_EXTERN       = VEX_OP_CALL_EXTERN_VAL,
+    VEX_OP_CALL_CLASS        = VEX_OP_CALL_CLASS_VAL,
+    VEX_OP_CALL_BUILTIN      = VEX_OP_CALL_BUILTIN_VAL,
+    VEX_OP_ARG               = VEX_OP_ARG_VAL,
+    VEX_OP_CALL_CAP          = VEX_OP_CALL_CAP_VAL,
+    VEX_OP_GPU_FROM_DISCRETE = VEX_OP_GPU_FROM_DISCRETE_VAL,
+    VEX_OP_CALL_INDIRECT     = VEX_OP_CALL_INDIRECT_VAL,
+    VEX_OP_CONST_FN          = VEX_OP_CONST_FN_VAL,
 
-    VEX_OP_LABEL        = 0x60,
-    VEX_OP_JMP          = 0x61,
-    VEX_OP_BR_IF_FALSE  = 0x62,
+    VEX_OP_LABEL             = VEX_OP_LABEL_VAL,
+    VEX_OP_JMP               = VEX_OP_JMP_VAL,
+    VEX_OP_BR_IF_FALSE       = VEX_OP_BR_IF_FALSE_VAL,
 
-    VEX_OP_RET          = 0x70,
-    VEX_OP_RET_VOID     = 0x71
+    VEX_OP_RET               = VEX_OP_RET_VAL,
+    VEX_OP_RET_VOID          = VEX_OP_RET_VOID_VAL,
+    VEX_OP_TRAP              = VEX_OP_TRAP_VAL
 } VexCompOp;
 
 /**
@@ -124,14 +123,49 @@ typedef struct VexCompNameEntry {
 } VexCompNameEntry;
 
 /**
+ * Module-level variable descriptor stored in a .vexc unit.
+ */
+typedef struct VexCompModVar {
+    u16 nameIdx;
+    u16 typeIdx;
+    u16 flags;
+    i64 initImm;
+} VexCompModVar;
+
+/**
+ * Embedded GPU compute shader descriptor stored in a .vexc unit.
+ */
+typedef struct VexCompShader {
+    u16    symNameIdx;
+    u16    mslEntryIdx;
+    u16    vkEntryIdx;
+    u8     sliceBufCount;
+    u8     hasUniforms;
+    u16    uniformSizeBytes;
+    u32    localX;
+    u32    localY;
+    u32    localZ;
+    VexStr mslSrc;
+    VexStr glslSrc;
+    u8    *spvBytes;
+    u32    spvByteLen;
+} VexCompShader;
+
+/**
  * Struct field descriptor stored in a .vexc unit.
  */
 typedef struct VexCompField {
     u16  nameIdx;
     u16  typeIdx;
-    bool isSlice;
-    bool isPrivate;
-    bool isFinal;
+    u16  flags;
+    u32  offsetBytes;
+    u32  sizeBytes;
+    u16  alignBytes;
+    u32  arrayLen;
+    bool   isSlice;
+    bool   isPrivate;
+    bool   isFinal;
+    VexStr docComment;
 } VexCompField;
 
 /**
@@ -140,6 +174,7 @@ typedef struct VexCompField {
 typedef struct VexCompParam {
     u16  nameIdx;
     u16  typeIdx;
+    u8   flags;
     bool isSlice;
     bool isSelf;
 } VexCompParam;
@@ -149,6 +184,8 @@ typedef struct VexCompParam {
  */
 typedef struct VexCompRegType {
     u16  typeIdx;
+    u16  elemTypeIdx;
+    u8   regFlags;
     bool isSlice;
 } VexCompRegType;
 
@@ -172,8 +209,12 @@ typedef struct VexCompInstr {
 typedef struct VexCompMethod {
     u16             nameIdx;
     u16             retTypeIdx;
+    u8              retFlags;
     bool            retIsSlice;
     u32             flags;
+    u64             requiredCaps;
+    u16             checkCount;
+    u16             provedSafeCount;
     u16             externAliasIdx;
     VexCompParam   *params;
     u16             paramCount;
@@ -181,27 +222,57 @@ typedef struct VexCompMethod {
     u16             regCount;
     VexCompInstr   *instrs;
     u32             instrCount;
+    u32            *instrLines;
+    u16            *instrCols;
+    VexStr          docComment;
 } VexCompMethod;
+
+/**
+ * Retained annotation entry stored in the .vexc ANNT trailing section.
+ */
+typedef struct VexCompAnnotEntry {
+    u8   targetKind;
+    u16  targetIdx;
+    u8   retention;
+    u16  nameIdx;
+    u16  ownerNameIdx;
+    u16  argCount;
+    u16 *argStrIdx;
+} VexCompAnnotEntry;
 
 /**
  * Complete in-memory representation of a .vexc unit.
  */
 typedef struct VexCompUnit {
-    u16               versionMajor;
-    u16               versionMinor;
-    u32               flags;
-    u64               abiHash;
-    VexStr            className;
-    VexStr            packageName;
-    VexStr            symbolPrefix;
-    VexCompDep       *deps;
-    u32               depCount;
-    VexCompNameEntry *names;
-    u32               nameCount;
-    VexCompField     *fields;
-    u32               fieldCount;
-    VexCompMethod    *methods;
-    u32               methodCount;
+    u16                versionMajor;
+    u16                versionMinor;
+    u32                flags;
+    u64                abiHash;
+    u64                requiredCaps;
+    u32                structSize;
+    u16                structAlign;
+    u16                structPadding;
+    u16                parentTypeIdx;
+    VexStr             className;
+    VexStr             packageName;
+    VexStr             symbolPrefix;
+    VexStr             sourceFilename;
+    VexCompDep        *deps;
+    u32                depCount;
+    VexCompNameEntry  *names;
+    u32                nameCount;
+    VexCompField      *fields;
+    u32                fieldCount;
+    VexCompModVar     *modVars;
+    u32                modVarCount;
+    VexCompShader     *shaders;
+    u32                shaderCount;
+    VexCompMethod     *methods;
+    u32                methodCount;
+    VexStr             packageDoc;
+    VexStr             classDoc;
+    VexCompAnnotEntry *annots;
+    u32                annotCount;
 } VexCompUnit;
 
 /**
@@ -232,30 +303,46 @@ typedef struct VexCompLocal {
     VexStr name;
     u16    reg;
     u16    typeIdx;
+    u16    elemTypeIdx;
+    u16    fnRetTypeIdx;
+    u8     regFlags;
     bool   isSlice;
+    bool   isFnVar;
 } VexCompLocal;
 
 /**
  * Per-method lowering state for AST-to-bytecode compaction.
  */
 typedef struct VexCompLowerer {
-    VexCompilerArena     *arena;
-    readonly VexOverseer *ov;
-    readonly VexFile     *file;
-    VexCompUnit          *unit;
-    u32                   nameCap;
-    VexCompRegType       *regTypes;
-    u16                   regCount;
-    u16                   regCap;
-    VexCompInstr         *instrs;
-    u32                   instrCount;
-    u32                   instrCap;
-    VexCompLocal         *locals;
-    bytes                 localCount;
-    bytes                 localCap;
-    u16                   nextLabel;
-    u16                   breakLabel;
-    u16                   continueLabel;
+    VexCompilerArena       *arena;
+    readonly VexOverseer   *ov;
+    readonly VexMirProgram *mir;
+    readonly VexFile       *file;
+    VexCompUnit            *unit;
+    u32                     nameCap;
+    u32                     shaderCap;
+    VexCompRegType         *regTypes;
+    u16                     regCount;
+    u16                     regCap;
+    VexCompInstr           *instrs;
+    u32                     instrCount;
+    u32                     instrCap;
+    u32                    *instrLines;
+    u16                    *instrCols;
+    u32                     curLine;
+    u32                     curCol;
+    VexCompLocal           *locals;
+    bytes                   localCount;
+    bytes                   localCap;
+    u16                     nextLabel;
+    u16                     breakLabel;
+    u16                     continueLabel;
+    bool                    methodTouchesSecure;
+    u64                     methodCaps;
+    readonly VexExpr      **synthExprs;
+    u32                    *synthMethIdx;
+    u32                     synthCount;
+    u32                     synthCap;
 } VexCompLowerer;
 
 /**
@@ -272,6 +359,26 @@ bool vex_compactor_pack_file(VexCompilerArena *arena,
                              readonly VexMirProgram *mir,
                              readonly VexFile *f,
                              VexCompUnit *out);
+
+/**
+ * Controls whether shader lowering may shell out to external tools (glslangValidator).
+ * @param allow true to allow external tool invocation, false to disable
+ * @return previous setting
+ */
+bool vex_compactor_set_allow_gpu_shell_out(bool allow);
+
+/**
+ * Serializes a VexCompUnit into an arena-allocated binary .vexc byte buffer.
+ * @param arena   compiler arena for buffer allocation
+ * @param unit    compacted unit to serialize
+ * @param outData receives pointer to serialized bytes
+ * @param outLen  receives serialized byte length
+ * @return true on success
+ */
+bool vex_compactor_write_bytes(VexCompilerArena *arena,
+                               readonly VexCompUnit *unit,
+                               u8 **outData,
+                               bytes *outLen);
 
 /**
  * Serializes a VexCompUnit to a binary .vexc file on disk.
@@ -316,6 +423,21 @@ bool vex_compactor_to_vex_file(VexCompilerArena *arena,
  * @param out  destination stream
  */
 fn vex_compactor_dump(readonly VexCompUnit *unit, FILE *out);
+
+/**
+ * Prints human-readable package, class, field, and method documentation from a VexCompUnit.
+ * @param unit loaded VexCompUnit
+ * @param out  destination stream
+ */
+fn vex_compactor_print_docs(readonly VexCompUnit *unit, FILE *out);
+
+/**
+ * Emits only the C23 header declaration file for a VexCompUnit (used for dynamic .dylib/.so externs).
+ * @param unit   loaded VexCompUnit
+ * @param outDir destination directory for generated C23 header
+ * @return true on success
+ */
+bool vex_compactor_emit_c_header(readonly VexCompUnit *unit, string outDir);
 
 /**
  * Lowers a VexCompUnit into thin C23 header and source files in outDir.
