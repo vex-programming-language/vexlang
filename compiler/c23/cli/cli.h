@@ -16,6 +16,7 @@ typedef struct VexStrVec {
 typedef struct VexCliVexcTable {
     VexCompUnit *units;
     string      *paths;
+    bool        *isDynamic;
     bytes        count;
     bytes        cap;
     VexStrVec    visiting;
