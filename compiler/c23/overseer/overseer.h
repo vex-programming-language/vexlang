@@ -29,6 +29,18 @@ typedef struct VexExprMeta {
 } VexExprMeta;
 
 /**
+ * Resolved compile-time policy descriptor for an Annotation declaration.
+ */
+typedef struct VexAnnotPolicy {
+    readonly VexAnnotationItem *item;
+    u32                         allowedTargets;
+    u8                          retention;
+    bool                        repeatable;
+    bool                        inherited;
+    bool                        hasExplicitPolicy;
+} VexAnnotPolicy;
+
+/**
  * Whole-program metadata, symbol ownership, and reachability state produced by Overseer.
  */
 typedef struct VexOverseer {
@@ -38,6 +50,9 @@ typedef struct VexOverseer {
     VexExprMeta      *exprMeta;
     bytes             exprMetaCount;
     bytes             exprMetaCap;
+    VexAnnotPolicy   *annotPolicies;
+    bytes             annotPolicyCount;
+    bytes             annotPolicyCap;
     bool            **liveMethods;
     bool              isLib;
     bool              hadError;
@@ -171,6 +186,17 @@ readonly VexAnnotationItem *vex_overseer_find_annotation(readonly VexOverseer *o
                                                          VexStr annotName,
                                                          readonly VexFile **outOwner,
                                                          bool *outAmbiguous);
+
+/**
+ * Looks up the resolved policy descriptor for an annotation declaration item.
+ * @param ov   populated overseer state
+ * @param item annotation declaration item pointer
+ * @param out  output policy struct
+ * @return true when a policy entry was found
+ */
+bool vex_overseer_get_annot_policy(readonly VexOverseer *ov,
+                                   readonly VexAnnotationItem *item,
+                                   VexAnnotPolicy *out);
 
 /**
  * Checks whether a type name resolves to a declared primitive in `Primitive.vex`,
