@@ -68,7 +68,8 @@ bool vex_overseer_is_known_type(readonly VexOverseer *ov, readonly VexFile *ctxF
         VexStr_equalsC(name, "System") || VexStr_equalsC(name, "Range") ||
         VexStr_equalsC(name, "Object") || VexStr_equalsC(name, "Enum") ||
         VexStr_equalsC(name, "ObjC") || VexStr_equalsC(name, "String") ||
-        VexStr_equalsC(name, "Bool") ||
+        VexStr_equalsC(name, "Bool") || VexStr_equalsC(name, "Number") ||
+        VexStr_equalsC(name, "Struct") ||
         VexStr_equalsC(name, "Iterable") || VexStr_equalsC(name, "Annotation")) {
         return true;
     }
@@ -356,7 +357,7 @@ static fn VexOverseer_checkGenericHandleBounds(readonly VexOverseer *ov, readonl
  */
 readonly VexFile *vex_overseer_find_class(readonly VexOverseer *ov, VexStr name)
 {
-    if (!ov) {
+    if (!ov || name.len == 0u) {
         return nullptr;
     }
     for (bytes i = 0u; i < (*ov).fileCount; i++) {
@@ -707,6 +708,188 @@ static fn VexOverseer_importDfs(readonly VexOverseer *ov, bytes idx, u8 *color, 
     color[idx] = 2u;
 }
 
+static bool VexOverseer_parseU64Lit(VexStr s, u64 *out)
+{
+    if (!s.data || s.len == 0u || !out) {
+        return false;
+    }
+    u64 base = 10u;
+    bytes idx = 0u;
+    if (s.len >= 2u && s.data[0] == '0') {
+        if (s.data[1] == 'x' || s.data[1] == 'X') {
+            base = 16u;
+            idx = 2u;
+        } else if (s.data[1] == 'b' || s.data[1] == 'B') {
+            base = 2u;
+            idx = 2u;
+        }
+    }
+    u64 acc = 0u;
+    bool sawDigit = false;
+    for (bytes i = idx; i < s.len; i++) {
+        char c = s.data[i];
+        if (c == '_') {
+            continue;
+        }
+        u64 d = 0u;
+        if (c >= '0' && c <= '9') {
+            d = (u64) (c - '0');
+        } else if (base == 16u && c >= 'a' && c <= 'f') {
+            d = 10u + (u64) (c - 'a');
+        } else if (base == 16u && c >= 'A' && c <= 'F') {
+            d = 10u + (u64) (c - 'A');
+        } else {
+            return false;
+        }
+        if (d >= base) {
+            return false;
+        }
+        acc = acc * base + d;
+        sawDigit = true;
+    }
+    if (!sawDigit) {
+        return false;
+    }
+    *out = acc;
+    return true;
+}
+
+static bool VexOverseer_evalAnnotConstU64(readonly VexOverseer *ov, readonly VexExpr *e, u64 *out)
+{
+    if (!e || !out) {
+        return false;
+    }
+    if ((*e).kind == VEX_EXPR_INT) {
+        return VexOverseer_parseU64Lit((*e).as.lit, out);
+    }
+    if ((*e).kind == VEX_EXPR_CAST) {
+        return VexOverseer_evalAnnotConstU64(ov, (*e).as.cast.operand, out);
+    }
+    if ((*e).kind == VEX_EXPR_BINARY && (*e).as.binary.op == VEX_TOK_PIPE) {
+        u64 lhs = 0u;
+        u64 rhs = 0u;
+        if (!VexOverseer_evalAnnotConstU64(ov, (*e).as.binary.left, &lhs) ||
+            !VexOverseer_evalAnnotConstU64(ov, (*e).as.binary.right, &rhs)) {
+            return false;
+        }
+        *out = lhs | rhs;
+        return true;
+    }
+    if ((*e).kind == VEX_EXPR_MEMBER && (*e).as.member.object &&
+        (*(*e).as.member.object).kind == VEX_EXPR_IDENT) {
+        VexStr clsName = (*(*e).as.member.object).as.lit;
+        VexStr fldName = (*e).as.member.field;
+        readonly VexFile *cls = vex_overseer_find_class(ov, clsName);
+        if (!cls) {
+            return false;
+        }
+        readonly VexModuleVar *mv = vex_overseer_find_mod_var(cls, fldName);
+        if (mv && (*mv).isFinal && (*mv).init) {
+            return VexOverseer_evalAnnotConstU64(ov, (*mv).init, out);
+        }
+    }
+    return false;
+}
+
+static fn VexOverseer_pushAnnotPolicy(VexOverseer *ov, VexAnnotPolicy pol)
+{
+    if ((*ov).annotPolicyCount == (*ov).annotPolicyCap) {
+        bytes next = (*ov).annotPolicyCap > 0u ? (*ov).annotPolicyCap * 2u : 32u;
+        (*ov).annotPolicies = (VexAnnotPolicy*) VexCompilerArena_grow(
+            (*ov).arena,
+            (*ov).annotPolicies,
+            (*ov).annotPolicyCap * sizeof(VexAnnotPolicy),
+            next * sizeof(VexAnnotPolicy));
+        (*ov).annotPolicyCap = next;
+    }
+    (*ov).annotPolicies[(*ov).annotPolicyCount] = pol;
+    (*ov).annotPolicyCount = (*ov).annotPolicyCount + 1u;
+}
+
+bool vex_overseer_get_annot_policy(readonly VexOverseer *ov,
+                                   readonly VexAnnotationItem *item,
+                                   VexAnnotPolicy *out)
+{
+    if (!ov || !item || !out) {
+        return false;
+    }
+    for (bytes i = 0u; i < (*ov).annotPolicyCount; i++) {
+        if ((*ov).annotPolicies[i].item == item) {
+            *out = (*ov).annotPolicies[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+static fn VexOverseer_resolveAnnotDecls(VexOverseer *ov, bool *ok)
+{
+    for (bytes i = 0u; i < (*ov).fileCount; i++) {
+        readonly VexFile *f = &(*ov).files[i];
+        for (bytes a = 0u; a < (*f).annotationCount; a++) {
+            readonly VexAnnotationItem *item = &(*f).annotations[a];
+            for (bytes b = a + 1u; b < (*f).annotationCount; b++) {
+                if (VexStr_equals((*item).name, (*f).annotations[b].name)) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32) (*f).annotations[b].line, 1u,
+                            "%s:%u:1: error: [ANNOT-DUP]: duplicate Annotation '#%.*s' declared in class '%.*s'\n",
+                            (*f).filename, (u32) (*f).annotations[b].line,
+                            (i32) (*item).name.len, (*item).name.data,
+                            (i32) (*f).className.len, (*f).className.data);
+                    *ok = false;
+                }
+            }
+
+            VexAnnotPolicy pol;
+            memset(&pol, 0, sizeof(VexAnnotPolicy));
+            pol.item = item;
+            pol.allowedTargets = ANNOT_TARGET_ANY;
+            pol.retention = (u8) VEX_ANNOT_RET_SOURCE;
+            pol.repeatable = false;
+            pol.inherited = false;
+            pol.hasExplicitPolicy = false;
+
+            if ((*item).init) {
+                readonly VexExpr *init = (*item).init;
+                bool validCall = (*init).kind == VEX_EXPR_CALL &&
+                                 (*init).as.call.callee != nullptr &&
+                                 (*(*init).as.call.callee).kind == VEX_EXPR_IDENT &&
+                                 VexStr_equalsC((*(*init).as.call.callee).as.lit, "Annotation") &&
+                                 (*init).as.call.argCount == 4u;
+                if (!validCall) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32) (*item).line, 1u,
+                            "%s:%u:1: error: [ANNOT-POLICY]: Annotation '#%.*s' descriptor must be Annotation(targets, retention, repeatable, inherited)\n",
+                            (*f).filename, (u32) (*item).line,
+                            (i32) (*item).name.len, (*item).name.data);
+                    *ok = false;
+                } else {
+                    u64 tval = 0u;
+                    u64 rval = 0u;
+                    readonly VexExpr *eRep = (*init).as.call.args[2];
+                    readonly VexExpr *eInh = (*init).as.call.args[3];
+                    bool tOk = VexOverseer_evalAnnotConstU64(ov, (*init).as.call.args[0], &tval);
+                    bool rOk = VexOverseer_evalAnnotConstU64(ov, (*init).as.call.args[1], &rval) && rval <= 2u;
+                    bool repOk = eRep != nullptr && (*eRep).kind == VEX_EXPR_BOOL;
+                    bool inhOk = eInh != nullptr && (*eInh).kind == VEX_EXPR_BOOL;
+                    if (!tOk || !rOk || !repOk || !inhOk) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32) (*item).line, 1u,
+                                "%s:%u:1: error: [ANNOT-POLICY]: Annotation '#%.*s' descriptor arguments must be compile-time constants\n",
+                                (*f).filename, (u32) (*item).line,
+                                (i32) (*item).name.len, (*item).name.data);
+                        *ok = false;
+                    } else {
+                        pol.allowedTargets = (u32) tval;
+                        pol.retention = (u8) rval;
+                        pol.repeatable = (*eRep).as.boolVal;
+                        pol.inherited = (*eInh).as.boolVal;
+                        pol.hasExplicitPolicy = true;
+                    }
+                }
+            }
+            VexOverseer_pushAnnotPolicy(ov, pol);
+        }
+    }
+}
+
 static fn VexOverseer_checkAnnotUses(readonly VexOverseer *ov, readonly VexFile *f,
                                      readonly VexAnnotUse *annots, bytes annotCount, bool *ok)
 {
@@ -733,21 +916,76 @@ static fn VexOverseer_checkAnnotUses(readonly VexOverseer *ov, readonly VexFile 
             *ok = false;
             continue;
         }
-        if ((*matchedItem).isInternal &&
-            !((*f).packageName.len >= 5u && memcmp((*f).packageName.data, "core.", 5u) == 0)) {
-            vex_err_annot_vis_internal_annotation_only_permitted_inside(
-                (*f).filename, (u32)(use.line),
-                VexStr_fromParts(use.name.data, (bytes)((i32) use.name.len)));
+        if ((*matchedItem).isPrivate && f != declOwner) {
+            vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32)(use.line), 1u,
+                    "%s:%u:1: error: [ANNOT-VIS]: private annotation '#%.*s' is only accessible inside class '%.*s'\n",
+                    (*f).filename, (u32)(use.line),
+                    (i32) use.name.len, use.name.data,
+                    (i32) (declOwner ? (*declOwner).className.len : 0u),
+                    (declOwner && (*declOwner).className.data) ? (*declOwner).className.data : "");
             *ok = false;
+        } else if ((*matchedItem).isInternal) {
+            bool samePkg = declOwner && VexStr_equals((*f).packageName, (*declOwner).packageName);
+            bool isCoreBuiltin = declOwner &&
+                                 VexStr_equalsC((*declOwner).className, "Annotation") &&
+                                 VexStr_equalsC((*declOwner).packageName, "core.primitive") &&
+                                 (*f).packageName.len >= 5u &&
+                                 memcmp((*f).packageName.data, "core.", 5u) == 0;
+            if (!samePkg && !isCoreBuiltin) {
+                vex_err_annot_vis_internal_annotation_only_permitted_inside(
+                    (*f).filename, (u32)(use.line),
+                    VexStr_fromParts(use.name.data, (bytes)((i32) use.name.len)));
+                *ok = false;
+            }
         }
         bool hasVar = (*matchedItem).paramCount > 0u &&
                       (*matchedItem).params[(*matchedItem).paramCount - 1u].isVariadic;
-        bool badArity = hasVar
-                        ? (use.argCount < (*matchedItem).paramCount)
-                        : (use.argCount != (*matchedItem).paramCount);
+        u32 vmax = hasVar ? (*matchedItem).params[(*matchedItem).paramCount - 1u].variadicMax : 0u;
+        bool badArity = false;
+        if (hasVar && vmax > 0u) {
+            bytes minArgs = (*matchedItem).paramCount - 1u;
+            bytes maxArgs = minArgs + (bytes) vmax;
+            badArity = (use.argCount < minArgs || use.argCount > maxArgs);
+        } else if (hasVar) {
+            badArity = (use.argCount < (*matchedItem).paramCount);
+        } else {
+            badArity = (use.argCount != (*matchedItem).paramCount);
+        }
         if (badArity) {
             vex_err_annot_arg_invalid_argument((*f).filename, (u32)(use.line), 1u);
             *ok = false;
+        } else if (use.args && (*matchedItem).paramCount > 0u) {
+            for (bytes ai = 0u; ai < use.argCount; ai++) {
+                readonly VexExpr *ae = use.args[ai];
+                if (!ae) {
+                    continue;
+                }
+                bytes pi = ai < (*matchedItem).paramCount
+                               ? ai
+                               : (*matchedItem).paramCount - 1u;
+                VexStr pty = (*matchedItem).params[pi].typeName;
+                VexExprKind ek = (*ae).kind;
+                bool typeOk = true;
+                if (VexStr_equalsC(pty, "string")) {
+                    typeOk = (ek == VEX_EXPR_STRING || ek == VEX_EXPR_IDENT);
+                } else if (VexStr_equalsC(pty, "bool")) {
+                    typeOk = (ek == VEX_EXPR_BOOL);
+                } else if (VexOverseer_isIntType(pty)) {
+                    typeOk = (ek == VEX_EXPR_INT) ||
+                             (ek == VEX_EXPR_UNARY && (*ae).as.unary.op == VEX_TOK_MINUS &&
+                              (*ae).as.unary.operand && (*(*ae).as.unary.operand).kind == VEX_EXPR_INT);
+                } else if (VexOverseer_isFloatType(pty)) {
+                    typeOk = (ek == VEX_EXPR_FLOAT || ek == VEX_EXPR_INT) ||
+                             (ek == VEX_EXPR_UNARY && (*ae).as.unary.op == VEX_TOK_MINUS &&
+                              (*ae).as.unary.operand &&
+                              ((*(*ae).as.unary.operand).kind == VEX_EXPR_FLOAT ||
+                               (*(*ae).as.unary.operand).kind == VEX_EXPR_INT));
+                }
+                if (!typeOk) {
+                    vex_err_annot_arg_invalid_argument((*f).filename, (u32)(use.line), (u32)(ai + 1u));
+                    *ok = false;
+                }
+            }
         }
     }
 }
@@ -1207,18 +1445,96 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
     }
 
     for (bytes i = 0u; i < fileCount; i++) {
+        if (files[i].outerClassName.len > 0u || !files[i].isDocument) {
+            continue;
+        }
+        for (bytes j = i + 1u; j < fileCount; j++) {
+            if (files[j].outerClassName.len > 0u || !files[j].isDocument) {
+                continue;
+            }
+            if (VexStr_equals(files[i].packageName, files[j].packageName)) {
+                vex_diag_emit_raw(VEX_DIAG_ERR, files[j].filename, 1u, 1u,
+                        "%s:1:1: error: [DOC]: duplicate #document file in package '%.*s' (already declared in '%s')\n",
+                        files[j].filename,
+                        (i32) files[j].packageName.len,
+                        files[j].packageName.data ? files[j].packageName.data : "",
+                        files[i].filename);
+                ok = false;
+            }
+        }
+    }
+
+    VexOverseer_resolveAnnotDecls(ov, &ok);
+
+    for (bytes i = 0u; i < fileCount; i++) {
         readonly VexFile *f = &files[i];
         readonly VexFile *parent = nullptr;
 
-        if (!(*f).isFromVexc && (*f).outerClassName.len == 0u &&
+        string slash = strrchr((*f).filename, '/');
+        string baseName = slash ? slash + 1 : (*f).filename;
+        bool isExactManifestFile = strcmp(baseName, "manifest.vex") == 0;
+
+        if (!(*f).isFromVexc && (*f).isManifest) {
+            if (!isExactManifestFile) {
+                vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, 1u, 1u,
+                        "%s:1:1: error: [MANIFEST]: #manifest block is only allowed in 'manifest.vex'\n",
+                        (*f).filename);
+                ok = false;
+            }
+            if ((*f).manifest.name.len == 0u) {
+                vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, 1u, 1u,
+                        "%s:1:1: error: [MANIFEST]: #manifest requires a non-empty 'name'\n",
+                        (*f).filename);
+                ok = false;
+            }
+            if ((*f).manifest.tier.len > 0u &&
+                !VexStr_equalsC((*f).manifest.tier, "consistent") &&
+                !VexStr_equalsC((*f).manifest.tier, "volatile")) {
+                vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, 1u, 1u,
+                        "%s:1:1: error: [MANIFEST]: 'tier' must be \"consistent\" or \"volatile\"\n",
+                        (*f).filename);
+                ok = false;
+            }
+            if ((*f).manifest.mount.len > 0u &&
+                !VexOverseer_packageValidFormat((*f).manifest.mount)) {
+                vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, 1u, 1u,
+                        "%s:1:1: error: [MANIFEST]: invalid mount path '%.*s'\n",
+                        (*f).filename, (i32) (*f).manifest.mount.len, (*f).manifest.mount.data);
+                ok = false;
+            }
+            continue;
+        }
+        if (!(*f).isFromVexc && isExactManifestFile) {
+            vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, 1u, 1u,
+                    "%s:1:1: error: [MANIFEST]: 'manifest.vex' is reserved for #manifest { ... } declarations\n",
+                    (*f).filename);
+            ok = false;
+        }
+
+        if (!(*f).isFromVexc && (*f).outerClassName.len == 0u && (*f).className.len > 0u &&
             !VexOverseer_filenameMatchesClass((*f).filename, (*f).className) &&
             !((*f).primitiveAlias.len > 0u &&
               VexOverseer_filenameMatchesClass((*f).filename, (*f).primitiveAlias))) {
             vex_err_name_filename_must_match_class_case((*f).filename, VexStr_fromParts((*f).className.data, (bytes)((i32) (*f).className.len)));
             ok = false;
+        } else if (!(*f).isFromVexc && (*f).isDocument && (*f).className.len == 0u && (*f).packageName.len > 0u) {
+            VexStr lastSeg = (*f).packageName;
+            for (bytes k = (*f).packageName.len; k > 0u; k--) {
+                if ((*f).packageName.data[k - 1u] == '.') {
+                    lastSeg.data = (*f).packageName.data + k;
+                    lastSeg.len = (*f).packageName.len - k;
+                    break;
+                }
+            }
+            if (!VexOverseer_filenameMatchesClass((*f).filename, lastSeg)) {
+                vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, 1u, 1u,
+                        "%s:1:1: error: [DOC]: pure #document filename must match package name '%.*s'\n",
+                        (*f).filename, (i32) lastSeg.len, lastSeg.data);
+                ok = false;
+            }
         }
 
-        if (VexOverseer_isReservedPrimitive((*f).className)) {
+        if ((*f).className.len > 0u && VexOverseer_isReservedPrimitive((*f).className)) {
             vex_err_lex_004_class_shadows_reserved_primitive_type((*f).filename, VexStr_fromParts((*f).className.data, (bytes)((i32) (*f).className.len)));
             ok = false;
         }
