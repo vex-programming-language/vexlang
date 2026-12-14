@@ -978,7 +978,14 @@ static void VexGpu_emitShader(readonly VexOverseer *ov,
     if (target == VEX_GPU_METAL) {
         VexGpuBuf_puts(out, "#include <metal_stdlib>\nusing namespace metal;\n\n");
     } else {
-        VexGpuBuf_puts(out, "#version 450\nlayout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;\n\n");
+        u32 lx = (*entryMeth).discreteLocalX > 0u ? (*entryMeth).discreteLocalX : 64u;
+        u32 ly = (*entryMeth).discreteLocalY > 0u ? (*entryMeth).discreteLocalY : 1u;
+        u32 lz = (*entryMeth).discreteLocalZ > 0u ? (*entryMeth).discreteLocalZ : 1u;
+        char layoutBuf[128];
+        snprintf(layoutBuf, sizeof(layoutBuf),
+                 "#version 450\nlayout(local_size_x = %u, local_size_y = %u, local_size_z = %u) in;\n\n",
+                 lx, ly, lz);
+        VexGpuBuf_puts(out, layoutBuf);
     }
 
     for (bytes i = 0u; i < structs.count; i++) {
@@ -1220,6 +1227,30 @@ static bool VexGpu_compileSpirv(string compPath, string spvPath)
     return true;
 }
 
+bool vex_emit_gpu_shader_source(readonly VexOverseer *ov,
+                                readonly VexFile *cls,
+                                readonly VexMethod *meth,
+                                VexGpuTarget target,
+                                VexCompilerArena *arena,
+                                VexStr *outSrc)
+{
+    if (!ov || !cls || !meth || !arena || !outSrc) {
+        return false;
+    }
+    VexGpuBuf buf;
+    memset(&buf, 0, sizeof(VexGpuBuf));
+    VexGpu_emitShader(ov, arena, cls, meth, target, &buf);
+    char *copy = (char *) VexCompilerArena_alloc(arena, buf.len + 1u);
+    if (buf.len > 0u && buf.data) {
+        memcpy(copy, buf.data, buf.len);
+    }
+    copy[buf.len] = '\0';
+    free(buf.data);
+    (*outSrc).data = copy;
+    (*outSrc).len = buf.len;
+    return true;
+}
+
 bool vex_emit_gpu_program(readonly VexOverseer *ov,
                           VexCompilerArena *arena,
                           readonly VexFile *files,
@@ -1269,7 +1300,12 @@ bool vex_emit_gpu_program(readonly VexOverseer *ov,
             snprintf(compPath, sizeof(compPath), "%s/%s.comp", shaderDir, sym);
             snprintf(spvPath, sizeof(spvPath), "%s/%s.spv", shaderDir, sym);
 
+            u32 lx = (*meth).discreteLocalX > 0u ? (*meth).discreteLocalX : 64u;
+            u32 ly = (*meth).discreteLocalY > 0u ? (*meth).discreteLocalY : 1u;
+            u32 lz = (*meth).discreteLocalZ > 0u ? (*meth).discreteLocalZ : 1u;
+
             if (isSoftwareOnly) {
+                fprintf(hdr, "static const uint32_t vex_gpu_local_%s[3] = { %uu, %uu, %uu };\n", sym, lx, ly, lz);
                 fprintf(hdr, "static const char vex_gpu_msl_%s[] = \"\";\n", sym);
                 fprintf(hdr, "static const char vex_gpu_spv_%s[] = \"\";\n\n", sym);
                 continue;
@@ -1287,6 +1323,7 @@ bool vex_emit_gpu_program(readonly VexOverseer *ov,
                       VexGpu_writeFile(compPath, glslBuf.data, glslBuf.len) &&
                       VexGpu_compileSpirv(compPath, spvPath);
 
+            fprintf(hdr, "static const uint32_t vex_gpu_local_%s[3] = { %uu, %uu, %uu };\n", sym, lx, ly, lz);
             fprintf(hdr, "static const char vex_gpu_msl_%s[] = ", sym);
             VexGpu_writeCStringLiteral(hdr, mslBuf.data ? mslBuf.data : "", mslBuf.len);
             fputs(";\n", hdr);
