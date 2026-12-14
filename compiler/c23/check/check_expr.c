@@ -755,7 +755,9 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                      VexStr_equalsC(calName, "Math") ||
                      VexStr_equalsC(calName, "Memory") ||
                      VexStr_equalsC(calName, "ObjC") ||
-                     VexStr_equalsC(calName, "Bool"));
+                     VexStr_equalsC(calName, "Bool") ||
+                     VexStr_equalsC(calName, "Number") ||
+                     VexStr_equalsC(calName, "Struct"));
                 if (isBuiltinStateless) {
                     vex_err_ctor_class_does_not_allow_any((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts(calName.data, (bytes)((i32) calName.len)));
                     (*sc).hadError = true;
@@ -948,7 +950,7 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                                 }
                             }
                             if (!matchedAlias && vexcClassMatches > 1u) {
-                                fprintf(stderr,
+                                vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
                                         "%s:%u:%u: error: [AMBIGUOUS]: class '%.*s' is exported by multiple #import #extern libraries; qualify using Alias.%.*s\n",
                                         (*sc).filename, (u32)((*e).line), (u32)((*e).col),
                                         (i32) targetName.len, targetName.data,
@@ -995,6 +997,7 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                         !VexCheck_classHasExternFn(cls, mname) &&
                         !((*cls).enumCount > 0u && VexStr_equalsC(mname, "name")) &&
                         !(VexStr_equalsC((*cls).className, "Array") && VexStr_equalsC(mname, "copy")) &&
+                        !VexCheck_isBuiltinIntrinsicMethod((*cls).className, mname) &&
                         !(VexStr_equalsC((*cls).className, "Class") && VexStr_equalsC(mname, "equals"))) {
                         vex_err_method_unknown_method_file_line_col((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*cls).className.data, (bytes)((i32) (*cls).className.len)), VexStr_fromParts(mname.data, (bytes)((i32) mname.len)));
                         (*sc).hadError = true;
@@ -1056,6 +1059,18 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                                    (*e).as.call.argCount + 1u < (*m).paramCount) {
                             vex_err_arity_expects_least_argument_got((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*cls).className.data, (bytes)((i32) (*cls).className.len)), VexStr_fromParts((*m).name.data, (bytes)((i32) (*m).name.len)), (bytes)((*m).paramCount - 1u), (bytes)((*e).as.call.argCount));
                             (*sc).hadError = true;
+                        } else if ((*m).isVariadic && (*m).paramCount > 0u) {
+                            u32 vmax = (*m).params[(*m).paramCount - 1u].variadicMax;
+                            if (vmax > 0u && (*e).as.call.argCount > ((*m).paramCount - 1u) + (bytes) vmax) {
+                                vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)(*e).line, (u32)(*e).col,
+                                        "%s:%u:%u: error: [ARITY]: '%.*s.%.*s' accepts at most %zu argument(s) (bounded variadic '...%u'), got %zu\n",
+                                        (*sc).filename, (u32)(*e).line, (u32)(*e).col,
+                                        (i32)(*cls).className.len, (*cls).className.data,
+                                        (i32)(*m).name.len, (*m).name.data,
+                                        ((*m).paramCount - 1u) + (bytes) vmax, vmax,
+                                        (*e).as.call.argCount);
+                                (*sc).hadError = true;
+                            }
                         }
                         for (bytes a = 0u; a < (*e).as.call.argCount && a < (*m).paramCount; a++) {
                             if ((*m).params[a].isVariadic) {
