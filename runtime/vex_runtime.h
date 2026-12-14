@@ -4,6 +4,7 @@
 #define VEX_RUNTIME_ABI 2
 
 #include <math.h>
+#include <setjmp.h>
 #include <stdalign.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -307,6 +308,18 @@ u64 vex_mem_fault_count(void);
 
 VexArenaMark vex_arena_enter(VexArena *arena);
 fn vex_arena_leave(VexArenaMark mark);
+
+typedef struct VexTrapFrame {
+    jmp_buf              env;
+    struct VexTrapFrame *prev;
+    string               file;
+    u32                  line;
+    utf8                 msgBuf[256];
+} VexTrapFrame;
+
+fn vex_trap_frame_push(VexTrapFrame *f);
+fn vex_trap_frame_pop(VexTrapFrame *f);
+bool vex_trap_frame_active(void);
 
 fn vex_throw_prefix(string file, u32 line);
 _Noreturn fn vex_crash_dump(string kind, string file, u32 line, string msg,
@@ -630,6 +643,7 @@ static inline u64 vex_handle_id_from_ptr(const void *ptr)
 }
 
 void vex_checked_handle_live(u64 id, const void *ptr, string file, u32 line);
+void vex_checked_handle_field(u64 id, const void *ptr, u64 offset, u64 size, string file, u32 line);
 bool vex_handle_truthy(u64 id, const void *ptr, string file, u32 line);
 u64  vex_unbox_handle(VexAny val, const VexClass *expected, string file, u32 line);
 
