@@ -1605,6 +1605,11 @@ static bool VexEmit_oneFile(readonly VexOverseer *ov, readonly VexMirProgram *mi
         if ((*f).modVars[i].isIntrinsic) {
             continue;
         }
+        if ((*f).methodCount == 0u && (*f).modVars[i].isFinal && !(*f).modVars[i].isAtomic &&
+            !(*f).modVars[i].isSlice && (*f).modVars[i].arrayLen.len == 0u &&
+            VexEmit_isHeaderConstExpr((*f).modVars[i].init)) {
+            continue;
+        }
         fputs("[[maybe_unused]] static ", cf);
         if ((*f).modVars[i].isFinal) {
             fputs("const ", cf);
