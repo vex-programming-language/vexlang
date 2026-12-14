@@ -29,6 +29,24 @@ typedef enum VexGpuTarget {
     VEX_GPU_GLSL  = 1
 } VexGpuTarget;
 
+/**
+ * Lowers a single `#discrete` method into MSL or GLSL 450 source text in the arena.
+ *
+ * @param ov     validated program overseer
+ * @param cls    owning class AST
+ * @param meth   entry `#discrete` method AST
+ * @param target VEX_GPU_METAL or VEX_GPU_GLSL
+ * @param arena  compiler arena receiving the output string buffer
+ * @param outSrc receives the emitted shader source string
+ * @return true on success, false if arguments are invalid
+ */
+bool vex_emit_gpu_shader_source(readonly VexOverseer *ov,
+                                readonly VexFile *cls,
+                                readonly VexMethod *meth,
+                                VexGpuTarget target,
+                                VexCompilerArena *arena,
+                                VexStr *outSrc);
+
 typedef struct VexGpuKernelRef {
     readonly VexFile   *cls;
     readonly VexMethod *meth;
