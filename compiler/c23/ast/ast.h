@@ -8,18 +8,31 @@ typedef struct VexStmt VexStmt;
 typedef struct VexParam VexParam;
 
 /**
+ * Annotation retention lifecycle level.
+ */
+typedef enum VexAnnotRetention {
+    VEX_ANNOT_RET_SOURCE  = 0,
+    VEX_ANNOT_RET_VEXC    = 1,
+    VEX_ANNOT_RET_RUNTIME = 2
+} VexAnnotRetention;
+
+/**
  * Attached annotation use (e.g. #hotcode, #notnull, #ClassName.annot(...)).
  * @field owner optional qualifying class name
  * @field name  annotation name
+ * @field args  arena-allocated parsed argument expressions
  * @field line  1-based source line
  */
 typedef struct VexAnnotUse {
-    VexStr owner;
-    VexStr name;
-    VexStr firstArg;
-    bytes  argCount;
-    bool   hasArgs;
-    u32    line;
+    VexStr    owner;
+    VexStr    name;
+    VexStr    firstArg;
+    VexExpr **args;
+    bytes     argCount;
+    bool      hasArgs;
+    u32       intArgs[4];
+    bool      intArgValid[4];
+    u32       line;
 } VexAnnotUse;
 
 /**
@@ -302,10 +315,12 @@ struct VexParam {
     bool         isFinal;
     bool         isAtomic;
     bool         isVariadic;
+    u32          variadicMax;
     bool         isFnParam;
     bool         isNotNull;
     bool         isNonZero;
     bool         isAbsolute;
+    bool         isBounded;
     bool         isHandle;
     VexStr       fnReturnType;
     VexStr      *fnParamTypes;
@@ -342,6 +357,7 @@ typedef struct VexField {
     bytes        fnParamCount;
     VexAnnotUse *annots;
     bytes        annotCount;
+    VexStr       docComment;
     u32          line;
 } VexField;
 
@@ -364,6 +380,7 @@ typedef struct VexAnnotationItem {
     VexStr    name;
     VexParam *params;
     bytes     paramCount;
+    VexExpr  *init;
     bool      isInternal;
     bool      isPrivate;
     u32       line;
@@ -431,7 +448,11 @@ typedef struct VexMethod {
     bool         isSetter;
     bool         isHotcode;
     bool         isDiscrete;
+    u32          discreteLocalX;
+    u32          discreteLocalY;
+    u32          discreteLocalZ;
     bool         isNotNull;
+    bool         isExport;
     bool         hasSelf;
     bool         isVariadic;
     VexParam    *params;
@@ -440,6 +461,7 @@ typedef struct VexMethod {
     bytes        bodyCount;
     VexAnnotUse *annots;
     bytes        annotCount;
+    VexStr       docComment;
     u32          line;
 } VexMethod;
 
@@ -455,6 +477,22 @@ typedef struct VexImport {
     bool   isVexc;
     u32    line;
 } VexImport;
+
+/**
+ * Package or project manifest metadata parsed from #manifest { ... } in manifest.vex.
+ */
+typedef struct VexManifest {
+    VexStr  name;
+    VexStr  package;
+    VexStr  version;
+    VexStr  mount;
+    VexStr  tier;
+    VexStr  minVexc;
+    bool    privileged;
+    bool    hasPrivileged;
+    VexStr *deps;
+    bytes   depCount;
+} VexManifest;
 
 /**
  * Root AST for one .vex translation unit (one class per file).
@@ -479,6 +517,11 @@ typedef struct VexFile {
     bool               isPrimitive;
     bool               isScalar;
     bool               isCloseable;
+    bool               isDocument;
+    bool               isManifest;
+    VexManifest        manifest;
+    VexStr             packageDoc;
+    VexStr             docComment;
     bool               isFromVexc;
     VexStr             vexcAlias;
     VexStr             vexcSymbolPrefix;
