@@ -9,6 +9,7 @@
 typedef enum TokenKind {
     TOK_EOF = 0,
     TOK_ERROR,
+    TOK_DOC_COMMENT,
 
     TOK_DIR_PACKAGE,
     TOK_DIR_IMPORT,
