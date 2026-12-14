@@ -612,12 +612,79 @@ fn VexDoctor_collectSlotsStmts(VexDocMethodCtx *mc, VexStmt *readonly *stmts, by
     }
 }
 
-u64 VexDoctor_bitFor(bytes slotIdx)
+fn VexDoctor_aliasSetBit(u64 *bits, bytes words, bytes row, bytes bit)
 {
-    if (slotIdx < 64u) {
-        return 1ULL << slotIdx;
+    if (!bits || words == 0u) {
+        return;
     }
-    return 0ULL;
+    bytes w = bit / 64u;
+    if (w < words) {
+        bits[row * words + w] |= (1ULL << (bit % 64u));
+    }
+}
+
+bool VexDoctor_aliasTestBit(readonly u64 *bits, bytes words, bytes row, bytes bit)
+{
+    if (!bits || words == 0u) {
+        return false;
+    }
+    bytes w = bit / 64u;
+    if (w >= words) {
+        return false;
+    }
+    return (bits[row * words + w] & (1ULL << (bit % 64u))) != 0ULL;
+}
+
+fn VexDoctor_aliasClearRow(u64 *bits, bytes words, bytes row)
+{
+    if (!bits || words == 0u) {
+        return;
+    }
+    memset(&bits[row * words], 0, words * sizeof(u64));
+}
+
+fn VexDoctor_aliasCopyRow(u64 *bits, bytes words, bytes dstRow, bytes srcRow)
+{
+    if (!bits || words == 0u || dstRow == srcRow) {
+        return;
+    }
+    memcpy(&bits[dstRow * words], &bits[srcRow * words], words * sizeof(u64));
+}
+
+fn VexDoctor_aliasOrRow(u64 *dstBits, readonly u64 *srcBits, bytes words, bytes row)
+{
+    if (!dstBits || !srcBits || words == 0u) {
+        return;
+    }
+    for (bytes w = 0u; w < words; w++) {
+        dstBits[row * words + w] |= srcBits[row * words + w];
+    }
+}
+
+bool VexDoctor_aliasIntersects(readonly u64 *bits, bytes words, bytes rowA, readonly u64 *mask)
+{
+    if (!bits || !mask || words == 0u) {
+        return false;
+    }
+    for (bytes w = 0u; w < words; w++) {
+        if ((bits[rowA * words + w] & mask[w]) != 0ULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool VexDoctor_aliasIsSubset(readonly u64 *bits, bytes words, bytes row, readonly u64 *mask)
+{
+    if (!bits || !mask || words == 0u) {
+        return true;
+    }
+    for (bytes w = 0u; w < words; w++) {
+        if ((bits[row * words + w] & ~mask[w]) != 0ULL) {
+            return false;
+        }
+    }
+    return true;
 }
 
 VexInterval VexDoctor_intervalUnknown(void)
@@ -764,10 +831,76 @@ fn VexDoctor_addAffine(VexDocState *st, u16 slot, u16 baseSlot, i64 scale, i64 o
     }
 }
 
+fn VexDoctor_addDivLen(VexDocState *st, u16 slot, u16 arrSlot, i64 scale, bool strictLt)
+{
+    if (scale < 1LL) {
+        return;
+    }
+    for (u32 i = 0u; i < (*st).divLenRelCount; i++) {
+        if ((*st).divLenRels[i].slot == slot && (*st).divLenRels[i].arrSlot == arrSlot &&
+            (*st).divLenRels[i].strictLt == strictLt) {
+            if (scale > (*st).divLenRels[i].scale) {
+                (*st).divLenRels[i].scale = scale;
+            }
+            return;
+        }
+    }
+    if ((*st).divLenRelCount < VEX_DOC_MAX_DIV_LEN) {
+        (*st).divLenRels[(*st).divLenRelCount].slot = slot;
+        (*st).divLenRels[(*st).divLenRelCount].arrSlot = arrSlot;
+        (*st).divLenRels[(*st).divLenRelCount].scale = scale;
+        (*st).divLenRels[(*st).divLenRelCount].strictLt = strictLt;
+        (*st).divLenRelCount = (*st).divLenRelCount + 1u;
+    }
+}
+
+VexMethodBoundSummary *VexDoctor_findBoundSummary(readonly VexDocBoundTable *tbl,
+                                                  readonly VexMethod *meth)
+{
+    if (!tbl || !meth) {
+        return nullptr;
+    }
+    for (bytes i = 0u; i < (*tbl).count; i++) {
+        if ((*tbl).entries[i].method == meth) {
+            return &(*tbl).entries[i];
+        }
+    }
+    return nullptr;
+}
+
+bool VexDoctor_addBoundReq(VexMethodBoundSummary *sum, u16 arrParamIdx, u16 idxParamIdx,
+                           i64 maxOffset, bool isConstIdx)
+{
+    if (!sum || maxOffset < 1LL) {
+        return false;
+    }
+    for (u32 i = 0u; i < (*sum).reqCount; i++) {
+        if ((*sum).reqs[i].arrParamIdx == arrParamIdx &&
+            (*sum).reqs[i].isConstIdx == isConstIdx &&
+            (isConstIdx || (*sum).reqs[i].idxParamIdx == idxParamIdx)) {
+            if (maxOffset > (*sum).reqs[i].maxOffset) {
+                (*sum).reqs[i].maxOffset = maxOffset;
+                return true;
+            }
+            return false;
+        }
+    }
+    if ((*sum).reqCount < VEX_DOC_MAX_BOUND_REQS) {
+        (*sum).reqs[(*sum).reqCount].arrParamIdx = arrParamIdx;
+        (*sum).reqs[(*sum).reqCount].idxParamIdx = isConstIdx ? (u16) VEX_DOC_BOUND_CONST_IDX : idxParamIdx;
+        (*sum).reqs[(*sum).reqCount].maxOffset = maxOffset;
+        (*sum).reqs[(*sum).reqCount].isConstIdx = isConstIdx;
+        (*sum).reqCount = (*sum).reqCount + 1u;
+        return true;
+    }
+    (*sum).overflowed = true;
+    return false;
+}
+
 fn VexDoctor_invalidateSlot(VexDocState *st, bytes slotIdx)
 {
-    if (slotIdx < 64u) {
-        (*st).nonZeroMask &= ~VexDoctor_bitFor(slotIdx);
+    if ((*st).nonZero) {
+        (*st).nonZero[slotIdx] = 0u;
     }
     u32 out = 0u;
     for (u32 i = 0u; i < (*st).relCount; i++) {
@@ -817,6 +950,18 @@ fn VexDoctor_invalidateSlot(VexDocState *st, bytes slotIdx)
         afOut = afOut + 1u;
     }
     (*st).affineCount = afOut;
+    u32 dvOut = 0u;
+    for (u32 i = 0u; i < (*st).divLenRelCount; i++) {
+        if ((bytes) (*st).divLenRels[i].slot == slotIdx ||
+            (bytes) (*st).divLenRels[i].arrSlot == slotIdx) {
+            continue;
+        }
+        if (dvOut != i) {
+            (*st).divLenRels[dvOut] = (*st).divLenRels[i];
+        }
+        dvOut = dvOut + 1u;
+    }
+    (*st).divLenRelCount = dvOut;
 }
 
 static bool VexDoctor_hasRelLeOrEqLen(readonly VexDocState *st, bytes slotIdx, bytes arrIdx)
@@ -836,8 +981,11 @@ static bool VexDoctor_hasRelLeOrEqLen(readonly VexDocState *st, bytes slotIdx, b
     return false;
 }
 
-bool VexDoctor_hasRelLtLen(readonly VexDocState *st, bytes lhsIdx, bytes arrIdx, i64 offset)
+static bool VexDoctor_hasRelLtLenDepth(readonly VexDocState *st, bytes lhsIdx, bytes arrIdx, i64 offset, u32 depth)
 {
+    if (depth >= 4u) {
+        return false;
+    }
     for (u32 i = 0u; i < (*st).relCount; i++) {
         VexRelFact rf = (*st).rels[i];
         if ((bytes) rf.lhsSlot != lhsIdx) {
@@ -862,8 +1010,26 @@ bool VexDoctor_hasRelLtLen(readonly VexDocState *st, bytes lhsIdx, bytes arrIdx,
             VexDoctor_hasRelLeOrEqLen(st, (bytes) rf.rhsSlot, arrIdx)) {
             return true;
         }
+        if (rf.kind == VEX_REL_LT_LEN) {
+            for (u32 j = 0u; j < (*st).relCount; j++) {
+                VexRelFact rf2 = (*st).rels[j];
+                if (rf2.kind == VEX_REL_EQ_LEN && (bytes) rf2.rhsSlot == (bytes) rf.rhsSlot &&
+                    VexDoctor_hasRelLtLenDepth(st, (bytes) rf2.lhsSlot, arrIdx, offset - rf.offset - 1LL, depth + 1u)) {
+                    return true;
+                }
+            }
+        }
+        if (rf.kind == VEX_REL_LT_SLOT &&
+            VexDoctor_hasRelLtLenDepth(st, (bytes) rf.rhsSlot, arrIdx, offset - rf.offset - 1LL, depth + 1u)) {
+            return true;
+        }
     }
     return false;
+}
+
+bool VexDoctor_hasRelLtLen(readonly VexDocState *st, bytes lhsIdx, bytes arrIdx, i64 offset)
+{
+    return VexDoctor_hasRelLtLenDepth(st, lhsIdx, arrIdx, offset, 0u);
 }
 
 bool VexDoctor_hasRelLeLen(readonly VexDocState *st, bytes lhsIdx, bytes arrIdx, i64 offset)
@@ -898,6 +1064,25 @@ bool VexDoctor_hasRelLeSlot(readonly VexDocState *st, bytes lhsIdx, bytes rhsIdx
         VexRelFact rf = (*st).rels[i];
         if ((bytes) rf.lhsSlot == lhsIdx && (bytes) rf.rhsSlot == rhsIdx) {
             if ((rf.kind == VEX_REL_LT_SLOT || rf.kind == VEX_REL_LE_SLOT) && offset <= rf.offset) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool VexDoctor_hasRelLtSlot(readonly VexDocState *st, bytes lhsIdx, bytes rhsIdx, i64 offset)
+{
+    if (lhsIdx == rhsIdx && offset < 0LL) {
+        return true;
+    }
+    for (u32 i = 0u; i < (*st).relCount; i++) {
+        VexRelFact rf = (*st).rels[i];
+        if ((bytes) rf.lhsSlot == lhsIdx && (bytes) rf.rhsSlot == rhsIdx) {
+            if (rf.kind == VEX_REL_LT_SLOT && offset <= rf.offset) {
+                return true;
+            }
+            if (rf.kind == VEX_REL_LE_SLOT && offset < rf.offset) {
                 return true;
             }
         }
@@ -1124,10 +1309,38 @@ VexInterval VexDoctor_evalInterval(readonly VexDocMethodCtx *mc, readonly VexDoc
             }
             return VexDoctor_intervalUnknown();
         }
+        case VEX_EXPR_INDEX: {
+            if ((*e).as.index.object) {
+                bytes oidx = VexDoctor_resolveSliceSlot(mc, (*e).as.index.object);
+                if (oidx != (bytes) -1) {
+                    VexStr et = (*mc).slots[oidx].typeName;
+                    if ((*mc).slots[oidx].isString || VexStr_equalsC(et, "u8") || VexStr_equalsC(et, "utf8")) {
+                        return VexDoctor_intervalRange(0LL, 255LL);
+                    }
+                    if (VexStr_equalsC(et, "u16")) {
+                        return VexDoctor_intervalRange(0LL, 65535LL);
+                    }
+                }
+            }
+            return VexDoctor_intervalUnknown();
+        }
         case VEX_EXPR_CAST: {
             VexInterval sub = VexDoctor_evalInterval(mc, st, (*e).as.cast.operand);
             if (!(*e).as.cast.isSlice && !(*e).as.cast.isDiscard && (*e).as.cast.typeName.len > 0u) {
-                if (vex_prim_is_unsigned((*e).as.cast.typeName)) {
+                VexStr tn = (*e).as.cast.typeName;
+                if (VexStr_equalsC(tn, "u8") || VexStr_equalsC(tn, "utf8")) {
+                    if (sub.hasRange && sub.lo >= 0LL && sub.hi <= 255LL) {
+                        return sub;
+                    }
+                    return VexDoctor_intervalRange(0LL, 255LL);
+                }
+                if (VexStr_equalsC(tn, "u16")) {
+                    if (sub.hasRange && sub.lo >= 0LL && sub.hi <= 65535LL) {
+                        return sub;
+                    }
+                    return VexDoctor_intervalRange(0LL, 65535LL);
+                }
+                if (vex_prim_is_unsigned(tn)) {
                     if (sub.hasRange && sub.lo >= 0LL) {
                         return sub;
                     }
@@ -1399,7 +1612,7 @@ bool VexDoctor_evalExprNonZero(readonly VexDocMethodCtx *mc, readonly VexDocStat
             if ((*mc).slots[idx].isNonZero) {
                 return true;
             }
-            if (idx < 64u && ((*st).nonZeroMask & VexDoctor_bitFor(idx)) != 0ULL) {
+            if ((*st).nonZero && (*st).nonZero[idx] != 0u) {
                 return true;
             }
         }
@@ -1410,7 +1623,7 @@ bool VexDoctor_evalExprNonZero(readonly VexDocMethodCtx *mc, readonly VexDocStat
             if ((*mc).slots[idx].isNonZero) {
                 return true;
             }
-            if (idx < 64u && ((*st).nonZeroMask & VexDoctor_bitFor(idx)) != 0ULL) {
+            if ((*st).nonZero && (*st).nonZero[idx] != 0u) {
                 return true;
             }
         }
