@@ -320,12 +320,24 @@ bool VexCheck_isBuiltinIntrinsicMethod(VexStr clsName, VexStr methName)
     }
     if (VexStr_equalsC(clsName, "Object")) {
         return VexStr_equalsC(methName, "size") || VexStr_equalsC(methName, "align") ||
-               VexStr_equalsC(methName, "typeName") || VexStr_equalsC(methName, "address");
+               VexStr_equalsC(methName, "typeName") || VexStr_equalsC(methName, "address") ||
+               VexStr_equalsC(methName, "anyNull") || VexStr_equalsC(methName, "allNull") ||
+               VexStr_equalsC(methName, "allLive");
     }
     if (VexStr_equalsC(clsName, "Function")) {
         return VexStr_equalsC(methName, "getName") || VexStr_equalsC(methName, "getFullName") ||
                VexStr_equalsC(methName, "isDiscrete") || VexStr_equalsC(methName, "isHotcode") ||
-               VexStr_equalsC(methName, "isIntrinsic") || VexStr_equalsC(methName, "address");
+               VexStr_equalsC(methName, "isIntrinsic") || VexStr_equalsC(methName, "address") ||
+               VexStr_equalsC(methName, "get");
+    }
+    if (VexStr_equalsC(clsName, "Compiler")) {
+        return VexStr_equalsC(methName, "load") ||
+               VexStr_equalsC(methName, "loadUntrusted") ||
+               VexStr_equalsC(methName, "loadTrusted") ||
+               VexStr_equalsC(methName, "loadSource") ||
+               VexStr_equalsC(methName, "loadFile") ||
+               VexStr_equalsC(methName, "lastError") ||
+               VexStr_equalsC(methName, "unload");
     }
     if (VexStr_equalsC(clsName, "System")) {
         return VexStr_equalsC(methName, "exit") || VexStr_equalsC(methName, "args") ||
@@ -336,26 +348,42 @@ bool VexCheck_isBuiltinIntrinsicMethod(VexStr clsName, VexStr methName)
     }
     if (VexStr_equalsC(clsName, "Class")) {
         return VexStr_equalsC(methName, "of") || VexStr_equalsC(methName, "equals") ||
-               VexStr_equalsC(methName, "name") || VexStr_equalsC(methName, "fullName");
+               VexStr_equalsC(methName, "name") || VexStr_equalsC(methName, "fullName") ||
+               VexStr_equalsC(methName, "size") || VexStr_equalsC(methName, "isInstance") ||
+               VexStr_equalsC(methName, "hasAnnotation") ||
+               VexStr_equalsC(methName, "annotationCount") ||
+               VexStr_equalsC(methName, "annotationName") ||
+               VexStr_equalsC(methName, "annotationArg") ||
+               VexStr_equalsC(methName, "fieldHasAnnotation") ||
+               VexStr_equalsC(methName, "fieldAnnotationArg") ||
+               VexStr_equalsC(methName, "methodHasAnnotation") ||
+               VexStr_equalsC(methName, "methodAnnotationArg");
     }
     if (VexStr_equalsC(clsName, "Array")) {
         return VexStr_equalsC(methName, "length") || VexStr_equalsC(methName, "copy") ||
                VexStr_equalsC(methName, "filter") || VexStr_equalsC(methName, "forEach") ||
                VexStr_equalsC(methName, "any") || VexStr_equalsC(methName, "all") ||
-               VexStr_equalsC(methName, "count") || VexStr_equalsC(methName, "get") ||
-               VexStr_equalsC(methName, "set");
+               VexStr_equalsC(methName, "count") || VexStr_equalsC(methName, "isEmpty") ||
+               VexStr_equalsC(methName, "hasItems") || VexStr_equalsC(methName, "has") ||
+               VexStr_equalsC(methName, "get") || VexStr_equalsC(methName, "set");
     }
     if (VexStr_equalsC(clsName, "String")) {
         return VexStr_equalsC(methName, "length") || VexStr_equalsC(methName, "parse") ||
                VexStr_equalsC(methName, "equals") || VexStr_equalsC(methName, "equalsIgnoreCase") ||
                VexStr_equalsC(methName, "are") || VexStr_equalsC(methName, "none") ||
                VexStr_equalsC(methName, "areIgnoreCase") || VexStr_equalsC(methName, "concat") ||
-               VexStr_equalsC(methName, "contains") || VexStr_equalsC(methName, "startsWith") ||
-               VexStr_equalsC(methName, "endsWith") || VexStr_equalsC(methName, "slice");
+               VexStr_equalsC(methName, "contains") || VexStr_equalsC(methName, "hasText") ||
+               VexStr_equalsC(methName, "startsWith") || VexStr_equalsC(methName, "startsWithAny") ||
+               VexStr_equalsC(methName, "endsWith") || VexStr_equalsC(methName, "endsWithAny") ||
+               VexStr_equalsC(methName, "containsAny") || VexStr_equalsC(methName, "slice");
     }
     if (VexStr_equalsC(clsName, "UTF8")) {
         return VexStr_equalsC(methName, "fromString") || VexStr_equalsC(methName, "toString") ||
-               VexStr_equalsC(methName, "length");
+               VexStr_equalsC(methName, "length") || VexStr_equalsC(methName, "are") ||
+               VexStr_equalsC(methName, "none") || VexStr_equalsC(methName, "between") ||
+               VexStr_equalsC(methName, "isAlpha") || VexStr_equalsC(methName, "isDigit") ||
+               VexStr_equalsC(methName, "isHex") || VexStr_equalsC(methName, "isSpace") ||
+               VexStr_equalsC(methName, "isIdentStart") || VexStr_equalsC(methName, "isIdentPart");
     }
     if (VexStr_equalsC(clsName, "Range")) {
         return VexStr_equalsC(methName, "of");
@@ -380,6 +408,19 @@ bool VexCheck_isBuiltinIntrinsicMethod(VexStr clsName, VexStr methName)
         return VexStr_equalsC(methName, "or") || VexStr_equalsC(methName, "and") ||
                VexStr_equalsC(methName, "none") || VexStr_equalsC(methName, "xor");
     }
+    if (VexStr_equalsC(clsName, "Number")) {
+        return VexStr_equalsC(methName, "are") || VexStr_equalsC(methName, "none") ||
+               VexStr_equalsC(methName, "between") || VexStr_equalsC(methName, "outside");
+    }
+    if (VexStr_equalsC(clsName, "Struct")) {
+        return VexStr_equalsC(methName, "innerJoin") || VexStr_equalsC(methName, "join") ||
+               VexStr_equalsC(methName, "leftJoin") || VexStr_equalsC(methName, "rightJoin") ||
+               VexStr_equalsC(methName, "fullJoin") || VexStr_equalsC(methName, "semiJoin") ||
+               VexStr_equalsC(methName, "antiJoin") || VexStr_equalsC(methName, "pairCount") ||
+               VexStr_equalsC(methName, "leftAt") || VexStr_equalsC(methName, "rightAt") ||
+               VexStr_equalsC(methName, "hasLeft") || VexStr_equalsC(methName, "hasRight") ||
+               VexStr_equalsC(methName, "groupCount") || VexStr_equalsC(methName, "distinctCount");
+    }
     return false;
 }
 
@@ -393,7 +434,9 @@ bool VexCheck_isBuiltinIntrinsicClassName(VexStr name)
            VexStr_equalsC(name, "Annotation") || VexStr_equalsC(name, "Math") ||
            VexStr_equalsC(name, "Memory") || VexStr_equalsC(name, "F16") ||
            VexStr_equalsC(name, "F32") || VexStr_equalsC(name, "F64") ||
-           VexStr_equalsC(name, "ObjC") || VexStr_equalsC(name, "Bool");
+           VexStr_equalsC(name, "ObjC") || VexStr_equalsC(name, "Bool") ||
+           VexStr_equalsC(name, "Number") || VexStr_equalsC(name, "Struct") ||
+           VexStr_equalsC(name, "Compiler");
 }
 
 
@@ -900,7 +943,8 @@ bool VexCheck_isDeclaredIdent(VexScope *sc, VexStr name)
         VexStr_equalsC(name, "Annotation") || VexStr_equalsC(name, "Enum") ||
         VexStr_equalsC(name, "Math") || VexStr_equalsC(name, "Arena") ||
         VexStr_equalsC(name, "Memory") || VexStr_equalsC(name, "ObjC") ||
-        VexStr_equalsC(name, "Bool")) {
+        VexStr_equalsC(name, "Bool") || VexStr_equalsC(name, "Number") ||
+        VexStr_equalsC(name, "Struct") || VexStr_equalsC(name, "Compiler")) {
         return true;
     }
     if (VexCheck_findClass((*sc).files, (*sc).fileCount, name) != nullptr) {
@@ -969,7 +1013,9 @@ readonly VexMethod *VexCheck_findMethodOverloadEx(VexScope *sc, readonly VexFile
         i32 score = 0;
         if ((*m).paramCount == argCount) {
             score = score + 20;
-        } else if ((*m).isVariadic && (*m).paramCount > 0u && argCount + 1u >= (*m).paramCount) {
+        } else if ((*m).isVariadic && (*m).paramCount > 0u && argCount + 1u >= (*m).paramCount &&
+                   ((*m).params[(*m).paramCount - 1u].variadicMax == 0u ||
+                    argCount <= ((*m).paramCount - 1u) + (bytes) (*m).params[(*m).paramCount - 1u].variadicMax)) {
             score = score + 10;
         } else {
             score = score - 50;
@@ -1458,11 +1504,30 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                         (VexStr_equalsC((*obj).as.lit, "System") &&
                          (VexStr_equalsC(mname, "osName") || VexStr_equalsC(mname, "arch") || VexStr_equalsC(mname, "env"))) ||
                         (VexStr_equalsC((*obj).as.lit, "Object") && VexStr_equalsC(mname, "typeName")) ||
-                        (VexStr_equalsC((*obj).as.lit, "Class") && VexStr_equalsC(mname, "name")) ||
+                        (VexStr_equalsC((*obj).as.lit, "Class") &&
+                         (VexStr_equalsC(mname, "name") || VexStr_equalsC(mname, "fullName") ||
+                          VexStr_equalsC(mname, "annotationName") || VexStr_equalsC(mname, "annotationArg") ||
+                          VexStr_equalsC(mname, "fieldAnnotationArg") || VexStr_equalsC(mname, "methodAnnotationArg"))) ||
                         (VexStr_equalsC((*obj).as.lit, "UTF8") && VexStr_equalsC(mname, "toString"))) {
                         t.name = VexStr_fromC("string");
                         t.isKnown = true;
                         return t;
+                    }
+                    if (VexStr_equalsC((*obj).as.lit, "Class")) {
+                        if (VexStr_equalsC(mname, "hasAnnotation") ||
+                            VexStr_equalsC(mname, "fieldHasAnnotation") ||
+                            VexStr_equalsC(mname, "methodHasAnnotation") ||
+                            VexStr_equalsC(mname, "isInstance")) {
+                            t.name = VexStr_fromC("bool");
+                            t.isKnown = true;
+                            return t;
+                        }
+                        if (VexStr_equalsC(mname, "annotationCount") ||
+                            VexStr_equalsC(mname, "size")) {
+                            t.name = VexStr_fromC("bytes");
+                            t.isKnown = true;
+                            return t;
+                        }
                     }
                     if (VexStr_equalsC((*obj).as.lit, "UTF8") && VexStr_equalsC(mname, "fromString")) {
                         t.name = VexStr_fromC("utf8");
@@ -1488,11 +1553,81 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                     if ((VexStr_equalsC((*obj).as.lit, "Bool") &&
                          (VexStr_equalsC(mname, "or") || VexStr_equalsC(mname, "and") ||
                           VexStr_equalsC(mname, "none") || VexStr_equalsC(mname, "xor"))) ||
+                        (VexStr_equalsC((*obj).as.lit, "Object") &&
+                         (VexStr_equalsC(mname, "anyNull") || VexStr_equalsC(mname, "allNull") ||
+                          VexStr_equalsC(mname, "allLive"))) ||
+                        (VexStr_equalsC((*obj).as.lit, "Number") &&
+                         (VexStr_equalsC(mname, "are") || VexStr_equalsC(mname, "none") ||
+                          VexStr_equalsC(mname, "between") || VexStr_equalsC(mname, "outside"))) ||
+                        (VexStr_equalsC((*obj).as.lit, "Array") &&
+                         (VexStr_equalsC(mname, "isEmpty") || VexStr_equalsC(mname, "hasItems") ||
+                          VexStr_equalsC(mname, "has"))) ||
+                        (VexStr_equalsC((*obj).as.lit, "UTF8") &&
+                         (VexStr_equalsC(mname, "are") || VexStr_equalsC(mname, "none") ||
+                          VexStr_equalsC(mname, "between") || VexStr_equalsC(mname, "isAlpha") ||
+                          VexStr_equalsC(mname, "isDigit") || VexStr_equalsC(mname, "isHex") ||
+                          VexStr_equalsC(mname, "isSpace") || VexStr_equalsC(mname, "isIdentStart") ||
+                          VexStr_equalsC(mname, "isIdentPart"))) ||
                         (VexStr_equalsC((*obj).as.lit, "String") &&
                          (VexStr_equalsC(mname, "equals") || VexStr_equalsC(mname, "equalsIgnoreCase") ||
                           VexStr_equalsC(mname, "are") || VexStr_equalsC(mname, "none") ||
-                          VexStr_equalsC(mname, "areIgnoreCase")))) {
+                          VexStr_equalsC(mname, "areIgnoreCase") || VexStr_equalsC(mname, "hasText") ||
+                          VexStr_equalsC(mname, "startsWithAny") || VexStr_equalsC(mname, "endsWithAny") ||
+                          VexStr_equalsC(mname, "containsAny")))) {
                         t.name = VexStr_fromC("bool");
+                        t.isKnown = true;
+                        return t;
+                    }
+                    if (VexStr_equalsC((*obj).as.lit, "Struct")) {
+                        if (VexStr_equalsC(mname, "innerJoin") || VexStr_equalsC(mname, "join") ||
+                            VexStr_equalsC(mname, "leftJoin") || VexStr_equalsC(mname, "rightJoin") ||
+                            VexStr_equalsC(mname, "fullJoin") || VexStr_equalsC(mname, "semiJoin") ||
+                            VexStr_equalsC(mname, "antiJoin")) {
+                            t.name = VexStr_fromC("i64");
+                            t.isSlice = true;
+                            t.isKnown = true;
+                            return t;
+                        }
+                        if (VexStr_equalsC(mname, "pairCount") || VexStr_equalsC(mname, "groupCount") ||
+                            VexStr_equalsC(mname, "distinctCount")) {
+                            t.name = VexStr_fromC("bytes");
+                            t.isKnown = true;
+                            return t;
+                        }
+                        if (VexStr_equalsC(mname, "leftAt") || VexStr_equalsC(mname, "rightAt")) {
+                            t.name = VexStr_fromC("i64");
+                            t.isKnown = true;
+                            return t;
+                        }
+                        if (VexStr_equalsC(mname, "hasLeft") || VexStr_equalsC(mname, "hasRight")) {
+                            t.name = VexStr_fromC("bool");
+                            t.isKnown = true;
+                            return t;
+                        }
+                    }
+                    if (VexStr_equalsC((*obj).as.lit, "Compiler")) {
+                        if (VexStr_equalsC(mname, "load") ||
+                            VexStr_equalsC(mname, "loadUntrusted") ||
+                            VexStr_equalsC(mname, "loadTrusted") ||
+                            VexStr_equalsC(mname, "loadSource") ||
+                            VexStr_equalsC(mname, "loadFile")) {
+                            t.name = VexStr_fromC("Class");
+                            t.isKnown = true;
+                            return t;
+                        }
+                        if (VexStr_equalsC(mname, "lastError")) {
+                            t.name = VexStr_fromC("string");
+                            t.isKnown = true;
+                            return t;
+                        }
+                        if (VexStr_equalsC(mname, "unload")) {
+                            t.name = VexStr_fromC("bool");
+                            t.isKnown = true;
+                            return t;
+                        }
+                    }
+                    if (VexStr_equalsC((*obj).as.lit, "Function") && VexStr_equalsC(mname, "get")) {
+                        t.name = VexStr_fromC("any");
                         t.isKnown = true;
                         return t;
                     }
@@ -1894,7 +2029,8 @@ fn VexCheck_checkGenericBounds(VexScope *sc, VexStr typeName, const VexStr *gene
         VexStr_equalsC(typeName, "transient") || VexStr_equalsC(typeName, "Transient")) {
         VexStr inner = genericArgs[0];
         if (VexStr_equalsC(inner, "fn") || VexStr_equalsC(inner, "void")) {
-            fprintf(stderr, "%s:%u:%u: error: [GENERIC-BOUND]: %.*s<%.*s> cannot store void/fn payload\n",
+            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)(line), (u32)(col),
+                    "%s:%u:%u: error: [GENERIC-BOUND]: %.*s<%.*s> cannot store void/fn payload\n",
                     (*sc).filename, (u32)(line), (u32)(col),
                     (i32) typeName.len, typeName.data,
                     (i32) inner.len, inner.data);
