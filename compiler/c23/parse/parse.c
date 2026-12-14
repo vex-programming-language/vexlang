@@ -1,6 +1,93 @@
 #include "parse/parse.h"
 #include "instance/instance.h"
 
+static bytes VexParser_skipDoc(readonly VexParser *p, bytes pos)
+{
+    while (pos < (*p).count && (*p).tokens[pos].kind == VEX_TOK_DOC_COMMENT) {
+        pos = pos + 1u;
+    }
+    return pos;
+}
+
+static VexStr VexParser_cleanDoc(VexCompilerArena *arena, VexStr raw)
+{
+    VexStr empty;
+    empty.data = nullptr;
+    empty.len = 0u;
+    if (raw.len < 5u || !raw.data) {
+        return empty;
+    }
+    string s = raw.data + 3;
+    bytes len = raw.len - 5u;
+    char *buf = (char*) VexCompilerArena_alloc(arena, len + 1u);
+    if (!buf) {
+        return empty;
+    }
+    bytes outLen = 0u;
+    bytes i = 0u;
+    bool started = false;
+    while (i < len) {
+        bytes lineStart = i;
+        while (i < len && s[i] != '\n') {
+            i = i + 1u;
+        }
+        bytes lineEnd = i;
+        if (i < len && s[i] == '\n') {
+            i = i + 1u;
+        }
+        while (lineStart < lineEnd && (s[lineStart] == ' ' || s[lineStart] == '\t' || s[lineStart] == '\r')) {
+            lineStart = lineStart + 1u;
+        }
+        if (lineStart < lineEnd && s[lineStart] == '*') {
+            lineStart = lineStart + 1u;
+            if (lineStart < lineEnd && (s[lineStart] == ' ' || s[lineStart] == '\t')) {
+                lineStart = lineStart + 1u;
+            }
+        }
+        while (lineEnd > lineStart && (s[lineEnd - 1u] == ' ' || s[lineEnd - 1u] == '\t' || s[lineEnd - 1u] == '\r')) {
+            lineEnd = lineEnd - 1u;
+        }
+        bytes segLen = lineEnd - lineStart;
+        if (!started && segLen == 0u) {
+            continue;
+        }
+        if (started) {
+            buf[outLen] = '\n';
+            outLen = outLen + 1u;
+        }
+        if (segLen > 0u) {
+            memcpy(buf + outLen, s + lineStart, segLen);
+            outLen = outLen + segLen;
+        }
+        started = true;
+    }
+    while (outLen > 0u && buf[outLen - 1u] == '\n') {
+        outLen = outLen - 1u;
+    }
+    buf[outLen] = '\0';
+    VexStr cleaned;
+    cleaned.data = buf;
+    cleaned.len = outLen;
+    return cleaned;
+}
+
+static VexStr VexParser_takeDoc(VexParser *p)
+{
+    VexStr lastRaw;
+    lastRaw.data = nullptr;
+    lastRaw.len = 0u;
+    while ((*p).pos < (*p).count && (*p).tokens[(*p).pos].kind == VEX_TOK_DOC_COMMENT) {
+        VexToken dt = (*p).tokens[(*p).pos];
+        lastRaw.data = dt.start;
+        lastRaw.len = dt.len;
+        (*p).pos = (*p).pos + 1u;
+    }
+    if (lastRaw.len == 0u) {
+        return lastRaw;
+    }
+    return VexParser_cleanDoc((*p).arena, lastRaw);
+}
+
 VexToken VexParser_peek(readonly VexParser *p)
 {
     if ((*p).count == 0u) {
@@ -9,8 +96,9 @@ VexToken VexParser_peek(readonly VexParser *p)
         eof.kind = VEX_TOK_EOF;
         return eof;
     }
-    if ((*p).pos < (*p).count) {
-        return (*p).tokens[(*p).pos];
+    bytes idx = VexParser_skipDoc(p, (*p).pos);
+    if (idx < (*p).count) {
+        return (*p).tokens[idx];
     }
     return (*p).tokens[(*p).count - 1u];
 }
@@ -23,15 +111,26 @@ VexToken VexParser_peekAt(readonly VexParser *p, bytes offset)
         eof.kind = VEX_TOK_EOF;
         return eof;
     }
-    if ((*p).pos < (*p).count && offset < (*p).count - (*p).pos) {
-        return (*p).tokens[(*p).pos + offset];
+    bytes idx = VexParser_skipDoc(p, (*p).pos);
+    for (bytes step = 0u; step < offset && idx + 1u < (*p).count; step++) {
+        idx = VexParser_skipDoc(p, idx + 1u);
+    }
+    if (idx < (*p).count) {
+        return (*p).tokens[idx];
     }
     return (*p).tokens[(*p).count - 1u];
 }
 
 VexToken VexParser_advance(VexParser *p)
 {
-    VexToken t = VexParser_peek(p);
+    if ((*p).count == 0u) {
+        VexToken eof;
+        memset(&eof, 0, sizeof(VexToken));
+        eof.kind = VEX_TOK_EOF;
+        return eof;
+    }
+    (*p).pos = VexParser_skipDoc(p, (*p).pos);
+    VexToken t = (*p).pos < (*p).count ? (*p).tokens[(*p).pos] : (*p).tokens[(*p).count - 1u];
     if ((*p).pos + 1u < (*p).count) {
         (*p).pos = (*p).pos + 1u;
     }
@@ -321,6 +420,34 @@ bool VexParser_isAssignOp(VexTokenKind kind)
 
 static fn VexParser_pushAnnot(VexCompilerArena *arena, VexAnnotUse **arr, bytes *count, VexAnnotUse use);
 
+static bool VexParser_parseU32Token(VexToken tok, u32 *outVal)
+{
+    if (tok.kind != VEX_TOK_INT || !tok.start || tok.len == 0u || !outVal) {
+        return false;
+    }
+    u64 acc = 0u;
+    bool sawDigit = false;
+    for (bytes i = 0u; i < tok.len; i++) {
+        char ch = tok.start[i];
+        if (ch == '_') {
+            continue;
+        }
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        sawDigit = true;
+        acc = acc * 10u + (u64) (ch - '0');
+        if (acc > 0xFFFFFFFFULL) {
+            return false;
+        }
+    }
+    if (!sawDigit) {
+        return false;
+    }
+    *outVal = (u32) acc;
+    return true;
+}
+
 static fn VexParser_paramList(VexParser *p, VexMethod *m)
 {
     (discard) VexParser_expect(p, VEX_TOK_LPAREN, "expected '(' for parameter list");
@@ -358,6 +485,8 @@ static fn VexParser_paramList(VexParser *p, VexMethod *m)
                             param.isNonZero = true;
                         } else if (aid == ANNOT_ABSOLUTE) {
                             param.isAbsolute = true;
+                        } else if (aid == ANNOT_BOUNDED) {
+                            param.isBounded = true;
                         } else if (aid == ANNOT_FINAL) {
                             param.isFinal = true;
                         } else if (aid == ANNOT_HANDLE) {
@@ -419,6 +548,15 @@ static fn VexParser_paramList(VexParser *p, VexMethod *m)
                     if (VexParser_match(p, VEX_TOK_ELLIPSIS)) {
                         param.isVariadic = true;
                         (*m).isVariadic = true;
+                        if (VexParser_check(p, VEX_TOK_INT)) {
+                            VexToken cntTok = VexParser_advance(p);
+                            u32 maxN = 0u;
+                            if (!VexParser_parseU32Token(cntTok, &maxN) || maxN == 0u) {
+                                VexParser_error(p, cntTok, "[VARARGS]: bounded variadic count must be >= 1");
+                            } else {
+                                param.variadicMax = maxN;
+                            }
+                        }
                         if (VexParser_check(p, VEX_TOK_IDENT)) {
                             VexToken nm = VexParser_advance(p);
                             param.name = VexParser_tokStr(nm);
@@ -429,6 +567,15 @@ static fn VexParser_paramList(VexParser *p, VexMethod *m)
                         if (VexParser_match(p, VEX_TOK_ELLIPSIS)) {
                             param.isVariadic = true;
                             (*m).isVariadic = true;
+                            if (VexParser_check(p, VEX_TOK_INT)) {
+                                VexToken cntTok = VexParser_advance(p);
+                                u32 maxN = 0u;
+                                if (!VexParser_parseU32Token(cntTok, &maxN) || maxN == 0u) {
+                                    VexParser_error(p, cntTok, "[VARARGS]: bounded variadic count must be >= 1");
+                                } else {
+                                    param.variadicMax = maxN;
+                                }
+                            }
                         }
                     }
                 }
@@ -522,14 +669,26 @@ static fn VexParser_annotationFieldDecl(VexParser *p, VexFile *f, bool isInterna
     if (!VexParser_check(p, VEX_TOK_RPAREN)) {
         do {
             VexToken ty = VexParser_expect(p, VEX_TOK_IDENT, "expected Annotation param type");
+            bool isSlice = false;
             bool isVar = VexParser_match(p, VEX_TOK_ELLIPSIS);
+            u32 varMax = 0u;
+            if (isVar && VexParser_check(p, VEX_TOK_INT)) {
+                VexToken cntTok = VexParser_advance(p);
+                if (!VexParser_parseU32Token(cntTok, &varMax) || varMax == 0u) {
+                    VexParser_error(p, cntTok, "[VARARGS]: bounded variadic count must be >= 1");
+                }
+            } else if (!isVar && VexParser_match(p, VEX_TOK_LBRACKET)) {
+                (discard) VexParser_expect(p, VEX_TOK_RBRACKET, "expected ']' in Annotation slice param type");
+                isSlice = true;
+            }
             VexToken pn = VexParser_expect(p, VEX_TOK_IDENT, "expected Annotation param name");
             VexParam pr;
             memset(&pr, 0, sizeof(VexParam));
             pr.typeName = VexParser_tokStr(ty);
             pr.name = VexParser_tokStr(pn);
             pr.isVariadic = isVar;
-            pr.isSlice = isVar;
+            pr.variadicMax = varMax;
+            pr.isSlice = isVar || isSlice;
             pr.line = ty.line;
             if (item.paramCount == cap) {
                 bytes next = cap > 0u ? cap * 2u : 4u;
@@ -543,6 +702,9 @@ static fn VexParser_annotationFieldDecl(VexParser *p, VexFile *f, bool isInterna
         } while (VexParser_match(p, VEX_TOK_COMMA));
     }
     (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after Annotation params");
+    if (VexParser_match(p, VEX_TOK_ASSIGN)) {
+        item.init = VexParser_expr(p);
+    }
     (discard) VexParser_expect(p, VEX_TOK_SEMI, "expected ';' after Annotation declaration");
 
     (*f).annotations = (VexAnnotationItem*) VexCompilerArena_grow(
@@ -635,10 +797,12 @@ static fn VexParser_fieldBlock(VexParser *p, VexFile *f)
 
     bytes fieldCap = (*f).fieldCount;
     while (!VexParser_check(p, VEX_TOK_RBRACE) && !VexParser_check(p, VEX_TOK_EOF)) {
+        VexStr fldDoc = VexParser_takeDoc(p);
         bytes startPos = (*p).pos;
         bool errBefore = (*p).hadError;
         VexField fld;
         memset(&fld, 0, sizeof(VexField));
+        fld.docComment = fldDoc;
         fld.line = VexParser_peek(p).line;
         fld.isPublic = true;
         while (VexParser_check(p, VEX_TOK_KW_PRIVATE) ||
@@ -650,15 +814,17 @@ static fn VexParser_fieldBlock(VexParser *p, VexFile *f)
             if (VexParser_check(p, VEX_TOK_DIR_ANNOTATION)) {
                 VexAnnotUse use = VexParser_parseAnnotationUse(p);
                 VexParser_pushAnnot((*p).arena, &fld.annots, &fld.annotCount, use);
-                AnnotationId aid = Annotation_findId(use.name);
-                if (aid == ANNOT_FINAL) {
-                    fld.isFinal = true;
-                } else if (aid == ANNOT_NOTNULL) {
-                    fld.isNotNull = true;
-                } else if (aid == ANNOT_NONZERO) {
-                    fld.isNonZero = true;
-                } else if (aid == ANNOT_ABSOLUTE) {
-                    fld.isAbsolute = true;
+                if (use.owner.len == 0u || VexStr_equalsC(use.owner, "Annotation")) {
+                    AnnotationId aid = Annotation_findId(use.name);
+                    if (aid == ANNOT_FINAL) {
+                        fld.isFinal = true;
+                    } else if (aid == ANNOT_NOTNULL) {
+                        fld.isNotNull = true;
+                    } else if (aid == ANNOT_NONZERO) {
+                        fld.isNonZero = true;
+                    } else if (aid == ANNOT_ABSOLUTE) {
+                        fld.isAbsolute = true;
+                    }
                 }
             }
             if (VexParser_check(p, VEX_TOK_KW_ATOMIC) && VexParser_peekAt(p, 1u).kind != VEX_TOK_LT) {
@@ -929,28 +1095,41 @@ VexAnnotUse VexParser_parseAnnotationUse(VexParser *p)
     }
     if (VexParser_match(p, VEX_TOK_LPAREN)) {
         use.hasArgs = true;
-        i32 depth = 1;
-        bool sawTok = false;
-        while (depth > 0 && !VexParser_check(p, VEX_TOK_EOF)) {
-            VexToken argTok = VexParser_advance(p);
-            VexTokenKind k = argTok.kind;
-            if (k == VEX_TOK_LPAREN) {
-                depth = depth + 1;
-                sawTok = true;
-            } else if (k == VEX_TOK_RPAREN) {
-                depth = depth - 1;
-            } else if (k == VEX_TOK_COMMA && depth == 1) {
-                use.argCount = use.argCount + 1u;
-            } else if (depth == 1) {
-                if (!sawTok && use.argCount == 0u && k == VEX_TOK_IDENT) {
-                    use.firstArg = VexParser_tokStr(argTok);
+        bytes cap = 0u;
+        if (!VexParser_check(p, VEX_TOK_RPAREN) && !VexParser_check(p, VEX_TOK_EOF)) {
+            do {
+                VexExpr *argExpr = VexParser_expr(p);
+                bytes ai = use.argCount;
+                if (ai == cap) {
+                    bytes next = cap > 0u ? cap * 2u : 4u;
+                    use.args = (VexExpr**) VexCompilerArena_grow(
+                        (*p).arena, use.args,
+                        cap * sizeof(VexExpr*),
+                        next * sizeof(VexExpr*));
+                    cap = next;
                 }
-                sawTok = true;
-            }
+                use.args[ai] = argExpr;
+                if (argExpr) {
+                    if (ai == 0u && (*argExpr).kind == VEX_EXPR_IDENT) {
+                        use.firstArg = (*argExpr).as.lit;
+                    }
+                    if (ai < 4u && (*argExpr).kind == VEX_EXPR_INT) {
+                        VexToken itok;
+                        memset(&itok, 0, sizeof(VexToken));
+                        itok.kind = VEX_TOK_INT;
+                        itok.start = (*argExpr).as.lit.data;
+                        itok.len = (*argExpr).as.lit.len;
+                        u32 iv = 0u;
+                        if (VexParser_parseU32Token(itok, &iv)) {
+                            use.intArgs[ai] = iv;
+                            use.intArgValid[ai] = true;
+                        }
+                    }
+                }
+                use.argCount = ai + 1u;
+            } while (VexParser_match(p, VEX_TOK_COMMA) && !VexParser_check(p, VEX_TOK_EOF));
         }
-        if (sawTok) {
-            use.argCount = use.argCount + 1u;
-        }
+        (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after annotation arguments");
     }
     return use;
 }
@@ -988,6 +1167,7 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
     (discard) VexParser_expect(p, VEX_TOK_LBRACE, "expected '{' to open class body");
 
     while (!VexParser_check(p, VEX_TOK_RBRACE) && !VexParser_check(p, VEX_TOK_EOF)) {
+        VexStr memDoc = VexParser_takeDoc(p);
         if (VexParser_check(p, VEX_TOK_IDENT) &&
             VexStr_equalsC(VexParser_tokStr(VexParser_peek(p)), "enum") &&
             VexParser_peekAt(p, 1u).kind == VEX_TOK_IDENT &&
@@ -1109,7 +1289,11 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
         bool isAtomic = false;
         bool isHotcode = false;
         bool isDiscrete = false;
+        u32 discreteLocalX = 0u;
+        u32 discreteLocalY = 0u;
+        u32 discreteLocalZ = 0u;
         bool isNotNull = false;
+        bool isExport = false;
         bool isPrimitive = false;
         bool isScalar = false;
         bool isCloseable = false;
@@ -1132,19 +1316,35 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
                     continue;
                 }
                 VexParser_pushAnnot(arena, &mAnnots, &mAnnotCount, use);
-                switch (Annotation_findId(use.name)) {
-                    case ANNOT_HOTCODE:   isHotcode = true; break;
-                    case ANNOT_DISCRETE:  isDiscrete = true; break;
-                    case ANNOT_NOTNULL:   isNotNull = true; break;
-                    case ANNOT_FINAL:
-                    case ANNOT_SEALED:    isFinal = true; break;
-                    case ANNOT_INTRINSIC: isIntrinsic = true; break;
-                    case ANNOT_GETTER:    isGetter = true; break;
-                    case ANNOT_SETTER:    isSetter = true; break;
-                    case ANNOT_PRIMITIVE: isPrimitive = true; break;
-                    case ANNOT_SCALAR:    isScalar = true; break;
-                    case ANNOT_CLOSEABLE: isCloseable = true; break;
-                    default: break;
+                if (use.owner.len == 0u || VexStr_equalsC(use.owner, "Annotation")) {
+                    switch (Annotation_findId(use.name)) {
+                        case ANNOT_HOTCODE:   isHotcode = true; break;
+                        case ANNOT_DISCRETE:
+                            isDiscrete = true;
+                            if (use.hasArgs && use.argCount > 0u) {
+                                if (use.argCount >= 1u && use.intArgValid[0]) {
+                                    discreteLocalX = use.intArgs[0];
+                                }
+                                if (use.argCount >= 2u && use.intArgValid[1]) {
+                                    discreteLocalY = use.intArgs[1];
+                                }
+                                if (use.argCount >= 3u && use.intArgValid[2]) {
+                                    discreteLocalZ = use.intArgs[2];
+                                }
+                            }
+                            break;
+                        case ANNOT_NOTNULL:   isNotNull = true; break;
+                        case ANNOT_EXPORT:    isExport = true; break;
+                        case ANNOT_FINAL:
+                        case ANNOT_SEALED:    isFinal = true; break;
+                        case ANNOT_INTRINSIC: isIntrinsic = true; break;
+                        case ANNOT_GETTER:    isGetter = true; break;
+                        case ANNOT_SETTER:    isSetter = true; break;
+                        case ANNOT_PRIMITIVE: isPrimitive = true; break;
+                        case ANNOT_SCALAR:    isScalar = true; break;
+                        case ANNOT_CLOSEABLE: isCloseable = true; break;
+                        default: break;
+                    }
                 }
             } else if (VexParser_match(p, VEX_TOK_KW_PRIVATE)) {
                 isPrivate = true;
@@ -1169,18 +1369,22 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
         if (VexParser_check(p, VEX_TOK_KW_CONSTRUCT)) {
             VexToken kw = VexParser_advance(p);
             if (isAbstract || isOverride || isFinal || isAtomic || isIntrinsic ||
-                isGetter || isSetter || isNotNull || isPrimitive || isScalar || isCloseable) {
+                isGetter || isSetter || isNotNull || isExport || isPrimitive || isScalar || isCloseable) {
                 vex_err_ctor_invalid_modifier_annotation_construct(filename, (u32)(kw.line), (u32)(kw.col));
                 (*p).hadError = true;
             }
             VexMethod m;
             memset(&m, 0, sizeof(VexMethod));
+            m.docComment = memDoc;
             m.name = VexParser_tokStr(kw);
             m.isConstruct = true;
             m.isPrivate = isPrivate;
             m.isInternal = isInternal;
             m.isHotcode = isHotcode;
             m.isDiscrete = isDiscrete;
+            m.discreteLocalX = discreteLocalX;
+            m.discreteLocalY = discreteLocalY;
+            m.discreteLocalZ = discreteLocalZ;
             m.annots = mAnnots;
             m.annotCount = mAnnotCount;
             m.line = kw.line;
@@ -1198,6 +1402,7 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
         if (VexParser_match(p, VEX_TOK_KW_CLASS)) {
             VexFile nested;
             memset(&nested, 0, sizeof(VexFile));
+            nested.docComment = memDoc;
             nested.filename = (*rootFile).filename;
             nested.source = (*rootFile).source;
             nested.packageName = (*rootFile).packageName;
@@ -1266,6 +1471,7 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
             VexToken nm = VexParser_expect(p, VEX_TOK_IDENT, "expected function name after 'fn'");
             VexMethod m;
             memset(&m, 0, sizeof(VexMethod));
+            m.docComment = memDoc;
             m.name = VexParser_tokStr(nm);
             m.isPrivate = isPrivate;
             m.isInternal = isInternal;
@@ -1280,7 +1486,11 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
             m.isSetter = isSetter;
             m.isHotcode = isHotcode;
             m.isDiscrete = isDiscrete;
+            m.discreteLocalX = discreteLocalX;
+            m.discreteLocalY = discreteLocalY;
+            m.discreteLocalZ = discreteLocalZ;
             m.isNotNull = isNotNull;
+            m.isExport = isExport;
             m.annots = mAnnots;
             m.annotCount = mAnnotCount;
             m.line = nm.line;
@@ -1328,6 +1538,7 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
             if (VexParser_check(p, VEX_TOK_LPAREN)) {
                 VexMethod m;
                 memset(&m, 0, sizeof(VexMethod));
+                m.docComment = memDoc;
                 m.returnType = VexParser_tokStr(ty);
                 m.returnGenericArgs = gargs;
                 m.returnGenericArgCount = gcount;
@@ -1346,7 +1557,11 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
                 m.isSetter = isSetter;
                 m.isHotcode = isHotcode;
                 m.isDiscrete = isDiscrete;
+                m.discreteLocalX = discreteLocalX;
+                m.discreteLocalY = discreteLocalY;
+                m.discreteLocalZ = discreteLocalZ;
                 m.isNotNull = isNotNull;
+                m.isExport = isExport;
                 m.annots = mAnnots;
                 m.annotCount = mAnnotCount;
                 m.line = ty.line;
@@ -1427,6 +1642,70 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
     (*p).depth = (*p).depth - 1u;
 }
 
+static fn VexParser_parseManifestBlock(VexParser *p, VexFile *out)
+{
+    (discard) VexParser_expect(p, VEX_TOK_LBRACE, "expected '{' after '#manifest'");
+    while (!VexParser_check(p, VEX_TOK_RBRACE) && !VexParser_check(p, VEX_TOK_EOF)) {
+        VexToken keyTok = VexParser_expect(p, VEX_TOK_IDENT, "expected field name inside '#manifest { ... }'");
+        VexStr key = VexParser_tokStr(keyTok);
+        (discard) VexParser_expect(p, VEX_TOK_ASSIGN, "expected '=' after manifest field name");
+        if (VexStr_equalsC(key, "name") || VexStr_equalsC(key, "package") ||
+            VexStr_equalsC(key, "version") || VexStr_equalsC(key, "mount") ||
+            VexStr_equalsC(key, "tier") || VexStr_equalsC(key, "min_vexc")) {
+            VexToken valTok = VexParser_expect(p, VEX_TOK_STRING, "expected string literal in '#manifest'");
+            VexStr val = VexParser_stripQuotes(valTok);
+            if (VexStr_equalsC(key, "name")) {
+                (*out).manifest.name = val;
+            } else if (VexStr_equalsC(key, "package")) {
+                (*out).manifest.package = val;
+            } else if (VexStr_equalsC(key, "version")) {
+                (*out).manifest.version = val;
+            } else if (VexStr_equalsC(key, "mount")) {
+                (*out).manifest.mount = val;
+            } else if (VexStr_equalsC(key, "tier")) {
+                (*out).manifest.tier = val;
+            } else {
+                (*out).manifest.minVexc = val;
+            }
+        } else if (VexStr_equalsC(key, "privileged")) {
+            if (VexParser_match(p, VEX_TOK_KW_TRUE)) {
+                (*out).manifest.privileged = true;
+                (*out).manifest.hasPrivileged = true;
+            } else if (VexParser_match(p, VEX_TOK_KW_FALSE)) {
+                (*out).manifest.privileged = false;
+                (*out).manifest.hasPrivileged = true;
+            } else {
+                VexParser_error(p, VexParser_peek(p), "[MANIFEST]: 'privileged' expects true or false");
+                (discard) VexParser_advance(p);
+            }
+        } else if (VexStr_equalsC(key, "deps")) {
+            (discard) VexParser_expect(p, VEX_TOK_LBRACKET, "expected '[' for manifest deps list");
+            if (!VexParser_check(p, VEX_TOK_RBRACKET)) {
+                do {
+                    VexToken depTok = VexParser_expect(p, VEX_TOK_STRING, "expected dependency string literal");
+                    VexStr depVal = VexParser_stripQuotes(depTok);
+                    (*out).manifest.deps = (VexStr*) VexCompilerArena_grow(
+                        (*p).arena, (*out).manifest.deps,
+                        (*out).manifest.depCount * sizeof(VexStr),
+                        ((*out).manifest.depCount + 1u) * sizeof(VexStr));
+                    (*out).manifest.deps[(*out).manifest.depCount] = depVal;
+                    (*out).manifest.depCount = (*out).manifest.depCount + 1u;
+                } while (VexParser_match(p, VEX_TOK_COMMA));
+            }
+            (discard) VexParser_expect(p, VEX_TOK_RBRACKET, "expected ']' after manifest deps list");
+        } else {
+            VexParser_error(p, keyTok, "[MANIFEST]: unknown field inside '#manifest'");
+            while (!VexParser_check(p, VEX_TOK_SEMI) &&
+                   !VexParser_check(p, VEX_TOK_RBRACE) &&
+                   !VexParser_check(p, VEX_TOK_EOF)) {
+                (discard) VexParser_advance(p);
+            }
+        }
+        (discard) VexParser_expect(p, VEX_TOK_SEMI, "expected ';' after manifest field");
+    }
+    (discard) VexParser_expect(p, VEX_TOK_RBRACE, "expected '}' to close '#manifest'");
+}
+
 /**
  * Parses a lexed token stream into a VexFile AST (including nested classes).
  * @param arena    compiler arena
@@ -1453,12 +1732,22 @@ bool vex_parse_file(VexCompilerArena *arena, readonly VexTokenList *tokens,
     p.filename = filename;
     p.hadError = false;
 
+    VexStr pendingDoc;
+    pendingDoc.data = nullptr;
+    pendingDoc.len = 0u;
+
     while (VexParser_check(&p, VEX_TOK_DIR_PACKAGE) ||
            VexParser_check(&p, VEX_TOK_DIR_IMPORT) ||
            VexParser_check(&p, VEX_TOK_DIR_ANNOTATION)) {
+        VexStr iterDoc = VexParser_takeDoc(&p);
+        if (iterDoc.len > 0u) {
+            pendingDoc = iterDoc;
+        }
         if (VexParser_match(&p, VEX_TOK_DIR_PACKAGE)) {
             (*out).packageName = VexParser_dottedPath(&p, nullptr);
             (discard) VexParser_match(&p, VEX_TOK_SEMI);
+            pendingDoc.data = nullptr;
+            pendingDoc.len = 0u;
         } else if (VexParser_match(&p, VEX_TOK_DIR_IMPORT)) {
             VexImport imp;
             memset(&imp, 0, sizeof(VexImport));
@@ -1499,21 +1788,60 @@ bool vex_parse_file(VexCompilerArena *arena, readonly VexTokenList *tokens,
                 ((*out).importCount + 1u) * sizeof(VexImport));
             (*out).imports[(*out).importCount] = imp;
             (*out).importCount = (*out).importCount + 1u;
+            pendingDoc.data = nullptr;
+            pendingDoc.len = 0u;
         } else {
             VexAnnotUse use = VexParser_parseAnnotationUse(&p);
+            AnnotationId aid = Annotation_findId(use.name);
+            if (use.owner.len == 0u && aid == ANNOT_DOCUMENT) {
+                (*out).isDocument = true;
+                if (pendingDoc.len > 0u) {
+                    (*out).packageDoc = pendingDoc;
+                }
+                pendingDoc.data = nullptr;
+                pendingDoc.len = 0u;
+                continue;
+            }
+            if (use.owner.len == 0u && aid == ANNOT_MANIFEST) {
+                (*out).isManifest = true;
+                if (pendingDoc.len > 0u) {
+                    (*out).packageDoc = pendingDoc;
+                }
+                pendingDoc.data = nullptr;
+                pendingDoc.len = 0u;
+                VexParser_parseManifestBlock(&p, out);
+                continue;
+            }
             VexParser_pushAnnot(arena, &(*out).annots, &(*out).annotCount, use);
-            switch (Annotation_findId(use.name)) {
-                case ANNOT_HOTCODE:   (*out).isHotcode = true; break;
-                case ANNOT_DISCRETE:  (*out).isDiscrete = true; break;
-                case ANNOT_FINAL:
-                case ANNOT_SEALED:    (*out).isFinal = true; break;
-                case ANNOT_PRIMITIVE: (*out).isPrimitive = true; break;
-                case ANNOT_SCALAR:    (*out).isScalar = true; break;
-                case ANNOT_CLOSEABLE: (*out).isCloseable = true; break;
-                default: break;
+            if (use.owner.len == 0u || VexStr_equalsC(use.owner, "Annotation")) {
+                switch (aid) {
+                    case ANNOT_HOTCODE:   (*out).isHotcode = true; break;
+                    case ANNOT_DISCRETE:  (*out).isDiscrete = true; break;
+                    case ANNOT_FINAL:
+                    case ANNOT_SEALED:    (*out).isFinal = true; break;
+                    case ANNOT_PRIMITIVE: (*out).isPrimitive = true; break;
+                    case ANNOT_SCALAR:    (*out).isScalar = true; break;
+                    case ANNOT_CLOSEABLE: (*out).isCloseable = true; break;
+                    default: break;
+                }
             }
         }
     }
+
+    VexStr postDoc = VexParser_takeDoc(&p);
+    if (postDoc.len > 0u) {
+        pendingDoc = postDoc;
+    }
+    if ((*out).isManifest) {
+        if (!VexParser_check(&p, VEX_TOK_EOF)) {
+            VexParser_error(&p, VexParser_peek(&p), "[MANIFEST]: manifest.vex cannot declare classes or extra top-level items");
+        }
+        return !p.hadError;
+    }
+    if ((*out).isDocument && VexParser_check(&p, VEX_TOK_EOF)) {
+        return !p.hadError;
+    }
+    (*out).docComment = pendingDoc;
 
     while (VexParser_check(&p, VEX_TOK_KW_PRIVATE) ||
            VexParser_check(&p, VEX_TOK_KW_INTERNAL) ||
