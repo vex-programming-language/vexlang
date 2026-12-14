@@ -184,8 +184,10 @@ bool vex_lex_all(VexCompilerArena *arena, string src, bytes srcLen, string filen
         }
 
         if (c == '/' && p + 1 < end && p[1] == '*') {
+            string openStart = p;
             u32 openLine = line;
             u32 openCol = col;
+            bool isDoc = (p + 2 < end && p[2] == '*' && !(p + 3 < end && p[3] == '/'));
             p = p + 2;
             col = col + 2u;
             bool closed = false;
@@ -211,6 +213,10 @@ bool vex_lex_all(VexCompilerArena *arena, string src, bytes srcLen, string filen
             if (!closed) {
                 vex_err_lex_010_unterminated_block_comment(filename, (u32)(openLine), (u32)(openCol));
                 ok = false;
+            } else if (isDoc) {
+                if (!VexLex_push(arena, out, VexLex_makeToken(VEX_TOK_DOC_COMMENT, openStart, (bytes) (p - openStart), openLine, openCol))) {
+                    return false;
+                }
             }
             continue;
         }
