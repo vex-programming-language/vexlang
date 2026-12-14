@@ -567,9 +567,58 @@ static VexStmt *VexParser_ifStmt(VexParser *p, VexToken kw)
     return s;
 }
 
+static bool VexParser_isPlatformAnnot(AnnotationId aid)
+{
+    return aid == ANNOT_PLATFORM_APPLE_SILICON ||
+           aid == ANNOT_PLATFORM_APPLE_X86 ||
+           aid == ANNOT_PLATFORM_WIN_ARM ||
+           aid == ANNOT_PLATFORM_WIN_X86 ||
+           aid == ANNOT_PLATFORM_LINUX_X86 ||
+           aid == ANNOT_PLATFORM_LINUX_ARM;
+}
+
+static bool VexParser_isActivePlatform(AnnotationId aid)
+{
+#if defined(__APPLE__) && defined(__aarch64__)
+    return aid == ANNOT_PLATFORM_APPLE_SILICON;
+#elif defined(__APPLE__) && defined(__x86_64__)
+    return aid == ANNOT_PLATFORM_APPLE_X86;
+#elif defined(_WIN32) && defined(_M_ARM64)
+    return aid == ANNOT_PLATFORM_WIN_ARM;
+#elif defined(_WIN32)
+    return aid == ANNOT_PLATFORM_WIN_X86;
+#elif defined(__linux__) && defined(__aarch64__)
+    return aid == ANNOT_PLATFORM_LINUX_ARM;
+#elif defined(__linux__)
+    return aid == ANNOT_PLATFORM_LINUX_X86;
+#else
+    (void) aid;
+    return false;
+#endif
+}
+
 static VexStmt *VexParser_stmtImpl(VexParser *p)
 {
     VexToken t = VexParser_peek(p);
+
+    if (VexParser_check(p, VEX_TOK_DIR_ANNOTATION)) {
+        AnnotationId pid = Annotation_findId(VexParser_tokStr(t));
+        if (VexParser_isPlatformAnnot(pid) && VexParser_peekAt(p, 1u).kind == VEX_TOK_LBRACE) {
+            (discard) VexParser_advance(p);
+            bytes pCount = 0u;
+            VexStmt **pStmts = VexParser_blockStmts(p, &pCount);
+            VexStmt *blk = VexParser_allocStmt(p, VEX_STMT_BLOCK, t);
+            (*blk).as.block.isFlatChain = true;
+            if (VexParser_isActivePlatform(pid)) {
+                (*blk).as.block.stmts = pStmts;
+                (*blk).as.block.count = pCount;
+            } else {
+                (*blk).as.block.stmts = nullptr;
+                (*blk).as.block.count = 0u;
+            }
+            return blk;
+        }
+    }
 
     if (VexParser_match(p, VEX_TOK_KW_RETURN)) {
         VexStmt *s = VexParser_allocStmt(p, VEX_STMT_RETURN, t);
