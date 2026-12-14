@@ -8,6 +8,7 @@ typedef TokenKind VexTokenKind;
 
 #define VEX_TOK_EOF            TOK_EOF
 #define VEX_TOK_ERROR          TOK_ERROR
+#define VEX_TOK_DOC_COMMENT    TOK_DOC_COMMENT
 #define VEX_TOK_DIR_PACKAGE    TOK_DIR_PACKAGE
 #define VEX_TOK_DIR_IMPORT     TOK_DIR_IMPORT
 #define VEX_TOK_DIR_OVERRIDE   TOK_DIR_OVERRIDE
