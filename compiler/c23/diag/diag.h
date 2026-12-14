@@ -420,11 +420,15 @@ typedef struct VexDiagMeta {
 } VexDiagMeta;
 
 typedef fn (*VexDiagWarnHook)(void);
+typedef fn (*VexDiagSinkFn)(VexDiagSeverity sev, string code, string file,
+                            u32 line, u32 col, string formattedLine, void *ud);
 
 extern const VexDiagMeta VEX_DIAG_TABLE[VEX_DIAG_COUNT];
 
 fn vex_diag_set_warn_hook(VexDiagWarnHook hook);
+fn vex_diag_set_sink(VexDiagSinkFn sink, void *ud);
 fn vex_diag_emit(VexDiagId id, string file, u32 line, u32 col, ...);
+fn vex_diag_emit_raw(VexDiagSeverity sev, string file, u32 line, u32 col, string fmt, ...);
 
 fn vex_err_lex_004_class_shadows_reserved_primitive_type(string file, VexStr a0);
 fn vex_err_lex_004_field_shadows_reserved_primitive(string file, u32 line, VexStr a0);
