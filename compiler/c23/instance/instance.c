@@ -40,6 +40,7 @@ readonly bytes GRAMMAR_DIRECTIVE_COUNT = sizeof(GRAMMAR_DIRECTIVES) / sizeof(GRA
 readonly TokenLabelRule GRAMMAR_TOKEN_LABELS[] = {
     { TOK_EOF,            "EOF"         },
     { TOK_ERROR,          "ERROR"       },
+    { TOK_DOC_COMMENT,    "DOC_COMMENT" },
     { TOK_DIR_PACKAGE,    "#package"    },
     { TOK_DIR_IMPORT,     "#import"     },
     { TOK_DIR_OVERRIDE,   "#override"   },
@@ -64,6 +65,15 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_DOCTOR | ANNOT_ROLE_EMIT
     },
     {
+        "bounded",
+        "#bounded",
+        ANNOT_BOUNDED,
+        ANNOT_TARGET_PARAM,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_DOCTOR
+    },
+    {
         "closeable",
         "#closeable",
         ANNOT_CLOSEABLE,
@@ -78,8 +88,26 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         ANNOT_DISCRETE,
         ANNOT_TARGET_CLASS | ANNOT_TARGET_METHOD | ANNOT_TARGET_CTOR | ANNOT_TARGET_FN_FIELD,
         0u,
-        0u,
+        3u,
         ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_EMIT | ANNOT_ROLE_GPU
+    },
+    {
+        "document",
+        "#document",
+        ANNOT_DOCUMENT,
+        ANNOT_TARGET_CLASS | ANNOT_TARGET_FILE,
+        0u,
+        0u,
+        ANNOT_ROLE_META | ANNOT_ROLE_PARSE
+    },
+    {
+        "export",
+        "#export",
+        ANNOT_EXPORT,
+        ANNOT_TARGET_METHOD,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_EMIT
     },
     {
         "final",
@@ -123,7 +151,7 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         ANNOT_INTENTION,
         ANNOT_TARGET_ANY,
         0u,
-        1u,
+        255u,
         ANNOT_ROLE_META | ANNOT_ROLE_PARSE
     },
     {
@@ -134,6 +162,15 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         0u,
         1u,
         ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_EMIT
+    },
+    {
+        "manifest",
+        "#manifest",
+        ANNOT_MANIFEST,
+        ANNOT_TARGET_FILE,
+        0u,
+        0u,
+        ANNOT_ROLE_META | ANNOT_ROLE_PARSE
     },
     {
         "nonzero",
@@ -154,6 +191,15 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_DOCTOR | ANNOT_ROLE_EMIT
     },
     {
+        "overload",
+        "#overload",
+        ANNOT_OVERLOAD,
+        ANNOT_TARGET_METHOD,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK
+    },
+    {
         "override",
         "#override",
         ANNOT_OVERRIDE,
@@ -161,6 +207,78 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         0u,
         0u,
         ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK
+    },
+    {
+        "packed",
+        "#packed",
+        ANNOT_PACKED,
+        ANNOT_TARGET_CLASS | ANNOT_TARGET_STRUCT,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_EMIT
+    },
+    {
+        "platform_apple_silicon",
+        "#platform_apple_silicon",
+        ANNOT_PLATFORM_APPLE_SILICON,
+        ANNOT_TARGET_STMT,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE
+    },
+    {
+        "platform_apple_x86",
+        "#platform_apple_x86",
+        ANNOT_PLATFORM_APPLE_X86,
+        ANNOT_TARGET_STMT,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE
+    },
+    {
+        "platform_win_arm",
+        "#platform_win_arm",
+        ANNOT_PLATFORM_WIN_ARM,
+        ANNOT_TARGET_STMT,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE
+    },
+    {
+        "platform_win_x86",
+        "#platform_win_x86",
+        ANNOT_PLATFORM_WIN_X86,
+        ANNOT_TARGET_STMT,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE
+    },
+    {
+        "platform_linux_x86",
+        "#platform_linux_x86",
+        ANNOT_PLATFORM_LINUX_X86,
+        ANNOT_TARGET_STMT,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE
+    },
+    {
+        "platform_linux_arm",
+        "#platform_linux_arm",
+        ANNOT_PLATFORM_LINUX_ARM,
+        ANNOT_TARGET_STMT,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE
+    },
+    {
+        "pragma",
+        "#pragma",
+        ANNOT_PRAGMA,
+        ANNOT_TARGET_ANY,
+        0u,
+        255u,
+        ANNOT_ROLE_META | ANNOT_ROLE_PARSE
     },
     {
         "primitive",
@@ -184,7 +302,7 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         "sealed",
         "#sealed",
         ANNOT_SEALED,
-        ANNOT_TARGET_CLASS,
+        ANNOT_TARGET_CLASS | ANNOT_TARGET_METHOD,
         0u,
         0u,
         ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK
@@ -325,7 +443,10 @@ readonly BuiltinClassRule BUILTIN_CLASS_TABLE[] = {
     { BUILTIN_CLASS_F32,        "F32",        true  },
     { BUILTIN_CLASS_F64,        "F64",        true  },
     { BUILTIN_CLASS_OBJC,       "ObjC",       true  },
-    { BUILTIN_CLASS_BOOL,       "Bool",       true  }
+    { BUILTIN_CLASS_BOOL,       "Bool",       true  },
+    { BUILTIN_CLASS_NUMBER,     "Number",     true  },
+    { BUILTIN_CLASS_STRUCT,     "Struct",     true  },
+    { BUILTIN_CLASS_COMPILER,   "Compiler",   true  }
 };
 
 readonly bytes BUILTIN_CLASS_TABLE_COUNT = sizeof(BUILTIN_CLASS_TABLE) / sizeof(BUILTIN_CLASS_TABLE[0]);
@@ -344,6 +465,9 @@ readonly BuiltinMethodRule BUILTIN_METHOD_TABLE[] = {
     { BUILTIN_CLASS_OBJECT,   "align",         "bytes",  false, METH_FLAG_PURE | METH_FLAG_NON_NEG },
     { BUILTIN_CLASS_OBJECT,   "typeName",      "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
     { BUILTIN_CLASS_OBJECT,   "address",       "u64",    false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_OBJECT,   "anyNull",       "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_OBJECT,   "allNull",       "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_OBJECT,   "allLive",       "bool",   false, METH_FLAG_PURE },
 
     { BUILTIN_CLASS_FUNCTION, "getName",       "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
     { BUILTIN_CLASS_FUNCTION, "getFullName",   "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
@@ -351,6 +475,13 @@ readonly BuiltinMethodRule BUILTIN_METHOD_TABLE[] = {
     { BUILTIN_CLASS_FUNCTION, "isHotcode",     "bool",   false, METH_FLAG_PURE },
     { BUILTIN_CLASS_FUNCTION, "isIntrinsic",   "bool",   false, METH_FLAG_PURE },
     { BUILTIN_CLASS_FUNCTION, "address",       "u64",    false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_FUNCTION, "get",           "any",    false, METH_FLAG_NO_HOTCODE },
+
+    { BUILTIN_CLASS_COMPILER, "load",          "Class",  false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE },
+    { BUILTIN_CLASS_COMPILER, "loadSource",    "Class",  false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE },
+    { BUILTIN_CLASS_COMPILER, "loadFile",      "Class",  false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE },
+    { BUILTIN_CLASS_COMPILER, "lastError",     "string", false, METH_FLAG_NONE },
+    { BUILTIN_CLASS_COMPILER, "unload",        "bool",   false, METH_FLAG_NO_HOTCODE },
 
     { BUILTIN_CLASS_SYSTEM,   "exit",          "fn",     false, METH_FLAG_TERMINATES },
     { BUILTIN_CLASS_SYSTEM,   "crash",         "fn",     false, METH_FLAG_TERMINATES },
@@ -363,10 +494,20 @@ readonly BuiltinMethodRule BUILTIN_METHOD_TABLE[] = {
     { BUILTIN_CLASS_SYSTEM,   "sleepMillis",   "fn",     false, METH_FLAG_NONE },
     { BUILTIN_CLASS_SYSTEM,   "lineSeparator", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
 
-    { BUILTIN_CLASS_CLASS,    "of",            "Class",  false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
-    { BUILTIN_CLASS_CLASS,    "equals",        "bool",   false, METH_FLAG_PURE },
-    { BUILTIN_CLASS_CLASS,    "name",          "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
-    { BUILTIN_CLASS_CLASS,    "fullName",      "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
+    { BUILTIN_CLASS_CLASS,    "of",                 "Class",  false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
+    { BUILTIN_CLASS_CLASS,    "equals",             "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_CLASS,    "name",               "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
+    { BUILTIN_CLASS_CLASS,    "fullName",           "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
+    { BUILTIN_CLASS_CLASS,    "size",               "bytes",  false, METH_FLAG_PURE | METH_FLAG_NON_NEG },
+    { BUILTIN_CLASS_CLASS,    "isInstance",         "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_CLASS,    "hasAnnotation",      "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_CLASS,    "annotationCount",    "bytes",  false, METH_FLAG_PURE | METH_FLAG_NON_NEG },
+    { BUILTIN_CLASS_CLASS,    "annotationName",     "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
+    { BUILTIN_CLASS_CLASS,    "annotationArg",      "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
+    { BUILTIN_CLASS_CLASS,    "fieldHasAnnotation", "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_CLASS,    "fieldAnnotationArg", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
+    { BUILTIN_CLASS_CLASS,    "methodHasAnnotation","bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_CLASS,    "methodAnnotationArg","string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
 
     { BUILTIN_CLASS_ARRAY,    "length",        "bytes",  false, METH_FLAG_PURE | METH_FLAG_NON_NEG },
     { BUILTIN_CLASS_ARRAY,    "copy",          "",       true,  METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE },
@@ -375,6 +516,9 @@ readonly BuiltinMethodRule BUILTIN_METHOD_TABLE[] = {
     { BUILTIN_CLASS_ARRAY,    "any",           "bool",   false, METH_FLAG_NONE },
     { BUILTIN_CLASS_ARRAY,    "all",           "bool",   false, METH_FLAG_NONE },
     { BUILTIN_CLASS_ARRAY,    "count",         "bytes",  false, METH_FLAG_NON_NEG },
+    { BUILTIN_CLASS_ARRAY,    "isEmpty",       "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_ARRAY,    "hasItems",      "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_ARRAY,    "has",           "bool",   false, METH_FLAG_PURE },
     { BUILTIN_CLASS_ARRAY,    "get",           "",       false, METH_FLAG_NONE },
     { BUILTIN_CLASS_ARRAY,    "set",           "fn",     false, METH_FLAG_NONE },
 
@@ -387,8 +531,12 @@ readonly BuiltinMethodRule BUILTIN_METHOD_TABLE[] = {
     { BUILTIN_CLASS_STRING,   "areIgnoreCase", "bool",   false, METH_FLAG_PURE },
     { BUILTIN_CLASS_STRING,   "concat",        "string", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE },
     { BUILTIN_CLASS_STRING,   "contains",      "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_STRING,   "hasText",       "bool",   false, METH_FLAG_PURE },
     { BUILTIN_CLASS_STRING,   "startsWith",    "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_STRING,   "startsWithAny", "bool",   false, METH_FLAG_PURE },
     { BUILTIN_CLASS_STRING,   "endsWith",      "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_STRING,   "endsWithAny",   "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_STRING,   "containsAny",   "bool",   false, METH_FLAG_PURE },
     { BUILTIN_CLASS_STRING,   "slice",         "string", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE },
 
     { BUILTIN_CLASS_BOOL,     "or",            "bool",   false, METH_FLAG_PURE },
@@ -396,9 +544,38 @@ readonly BuiltinMethodRule BUILTIN_METHOD_TABLE[] = {
     { BUILTIN_CLASS_BOOL,     "none",          "bool",   false, METH_FLAG_PURE },
     { BUILTIN_CLASS_BOOL,     "xor",           "bool",   false, METH_FLAG_PURE },
 
+    { BUILTIN_CLASS_NUMBER,   "are",           "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_NUMBER,   "none",          "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_NUMBER,   "between",       "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_NUMBER,   "outside",       "bool",   false, METH_FLAG_PURE },
+
+    { BUILTIN_CLASS_STRUCT,   "innerJoin",     "i64",    true,  METH_FLAG_ALLOCATES },
+    { BUILTIN_CLASS_STRUCT,   "join",          "i64",    true,  METH_FLAG_ALLOCATES },
+    { BUILTIN_CLASS_STRUCT,   "leftJoin",      "i64",    true,  METH_FLAG_ALLOCATES },
+    { BUILTIN_CLASS_STRUCT,   "rightJoin",     "i64",    true,  METH_FLAG_ALLOCATES },
+    { BUILTIN_CLASS_STRUCT,   "fullJoin",      "i64",    true,  METH_FLAG_ALLOCATES },
+    { BUILTIN_CLASS_STRUCT,   "semiJoin",      "i64",    true,  METH_FLAG_ALLOCATES },
+    { BUILTIN_CLASS_STRUCT,   "antiJoin",      "i64",    true,  METH_FLAG_ALLOCATES },
+    { BUILTIN_CLASS_STRUCT,   "pairCount",     "bytes",  false, METH_FLAG_PURE | METH_FLAG_NON_NEG },
+    { BUILTIN_CLASS_STRUCT,   "leftAt",        "i64",    false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_STRUCT,   "rightAt",       "i64",    false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_STRUCT,   "hasLeft",       "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_STRUCT,   "hasRight",      "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_STRUCT,   "groupCount",    "bytes",  false, METH_FLAG_PURE | METH_FLAG_NON_NEG },
+    { BUILTIN_CLASS_STRUCT,   "distinctCount", "bytes",  false, METH_FLAG_PURE | METH_FLAG_NON_NEG },
+
     { BUILTIN_CLASS_UTF8,     "fromString",    "utf8",   true,  METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE },
     { BUILTIN_CLASS_UTF8,     "toString",      "string", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE },
     { BUILTIN_CLASS_UTF8,     "length",        "bytes",  false, METH_FLAG_PURE | METH_FLAG_NON_NEG },
+    { BUILTIN_CLASS_UTF8,     "are",           "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_UTF8,     "none",          "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_UTF8,     "between",       "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_UTF8,     "isAlpha",       "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_UTF8,     "isDigit",       "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_UTF8,     "isHex",         "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_UTF8,     "isSpace",       "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_UTF8,     "isIdentStart",  "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_UTF8,     "isIdentPart",   "bool",   false, METH_FLAG_PURE },
 
     { BUILTIN_CLASS_RANGE,    "of",            "Range",  false, METH_FLAG_PURE },
 
