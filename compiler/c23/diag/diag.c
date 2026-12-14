@@ -7,7 +7,9 @@
 #include <unistd.h>
 #endif
 
-static VexDiagWarnHook g_vexDiagWarnHook = nullptr;
+static _Thread_local VexDiagWarnHook g_vexDiagWarnHook = nullptr;
+static _Thread_local VexDiagSinkFn g_vexDiagSink = nullptr;
+static _Thread_local void *g_vexDiagSinkUd = nullptr;
 
 static bool vex_diag_use_color(void)
 {
@@ -72,6 +74,12 @@ static string vex_diag_line_color_code(VexDiagSeverity sev)
 fn vex_diag_set_warn_hook(VexDiagWarnHook hook)
 {
     g_vexDiagWarnHook = hook;
+}
+
+fn vex_diag_set_sink(VexDiagSinkFn sink, void *ud)
+{
+    g_vexDiagSink = sink;
+    g_vexDiagSinkUd = ud;
 }
 
 const VexDiagMeta VEX_DIAG_TABLE[VEX_DIAG_COUNT] = {
@@ -3930,12 +3938,57 @@ const VexDiagMeta VEX_DIAG_TABLE[VEX_DIAG_COUNT] = {
 fn vex_diag_emit(VexDiagId id, string file, u32 line, u32 col, ...)
 {
     if ((u32) id >= (u32) VEX_DIAG_COUNT) {
-        fprintf(stderr, "vexc: internal error [INTERNAL]: unknown diagnostic id %u\n", (unsigned int) id);
+        if (g_vexDiagSink != nullptr) {
+            char errBuf[256];
+            snprintf(errBuf, sizeof(errBuf), "vexc: internal error [INTERNAL]: unknown diagnostic id %u\n", (unsigned int) id);
+            g_vexDiagSink(VEX_DIAG_ERR, "INTERNAL", file, line, col, errBuf, g_vexDiagSinkUd);
+        } else {
+            fprintf(stderr, "vexc: internal error [INTERNAL]: unknown diagnostic id %u\n", (unsigned int) id);
+        }
         return;
     }
     const VexDiagMeta *m = &VEX_DIAG_TABLE[id];
     if ((*m).severity == VEX_DIAG_WARN && g_vexDiagWarnHook != nullptr) {
         g_vexDiagWarnHook();
+    }
+    if (g_vexDiagSink != nullptr) {
+        char buf[2048];
+        int off = 0;
+        if ((*m).locMode == VEX_DIAG_LOC_NONE) {
+            if (strcmp((*m).category, "usage") == 0) {
+                off = 0;
+            } else if (strcmp((*m).category, "cli error") == 0 || strcmp((*m).category, "internal error") == 0) {
+                off = snprintf(buf, sizeof(buf), "vexc: ");
+            } else {
+                off = snprintf(buf, sizeof(buf), "vexc: %s [%s]: ", (*m).category, (*m).code);
+            }
+        } else if ((*m).locMode == VEX_DIAG_LOC_FILE) {
+            off = snprintf(buf, sizeof(buf), "%s: %s [%s]: ", file ? file : "<unknown>", (*m).category, (*m).code);
+        } else if ((*m).locMode == VEX_DIAG_LOC_FILE_LINE) {
+            off = snprintf(buf, sizeof(buf), "%s:%u: %s [%s]: ", file ? file : "<unknown>", (unsigned int) line, (*m).category, (*m).code);
+        } else {
+            off = snprintf(buf, sizeof(buf), "%s:%u:%u: %s [%s]: ", file ? file : "<unknown>", (unsigned int) line, (unsigned int) col, (*m).category, (*m).code);
+        }
+        if (off < 0) {
+            off = 0;
+        }
+        if ((size_t) off < sizeof(buf) - 1u) {
+            va_list ap;
+            va_start(ap, col);
+            int n = vsnprintf(buf + off, sizeof(buf) - (size_t) off, (*m).fmt, ap);
+            va_end(ap);
+            size_t end = (size_t) off + (n > 0 ? (size_t) n : 0u);
+            if (end >= sizeof(buf) - 1u) {
+                end = sizeof(buf) - 2u;
+            }
+            buf[end] = '\n';
+            buf[end + 1u] = '\0';
+        } else {
+            buf[sizeof(buf) - 2u] = '\n';
+            buf[sizeof(buf) - 1u] = '\0';
+        }
+        g_vexDiagSink((*m).severity, (*m).code, file, line, col, buf, g_vexDiagSinkUd);
+        return;
     }
     bool useColor = vex_diag_use_color();
     string lineCol = useColor ? vex_diag_line_color_code((*m).severity) : "";
@@ -3965,6 +4018,26 @@ fn vex_diag_emit(VexDiagId id, string file, u32 line, u32 col, ...)
         fputs(colOff, stderr);
     }
     fputc('\n', stderr);
+}
+
+fn vex_diag_emit_raw(VexDiagSeverity sev, string file, u32 line, u32 col, string fmt, ...)
+{
+    if (sev == VEX_DIAG_WARN && g_vexDiagWarnHook != nullptr) {
+        g_vexDiagWarnHook();
+    }
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        buf[0] = '\0';
+    }
+    if (g_vexDiagSink != nullptr) {
+        g_vexDiagSink(sev, "", file, line, col, buf, g_vexDiagSinkUd);
+    } else {
+        fputs(buf, stderr);
+    }
 }
 
 fn vex_err_lex_004_class_shadows_reserved_primitive_type(string file, VexStr a0)
