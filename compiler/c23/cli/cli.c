@@ -98,6 +98,7 @@ static char *VexCli_readFile(VexCompilerArena *arena, string path, bytes *outLen
 static bool VexCli_isBuiltinSkip(VexStr name)
 {
     return VexStr_equalsC(name, "Class") ||
+           VexStr_equalsC(name, "Type") ||
            VexStr_equalsC(name, "Console") ||
            VexStr_equalsC(name, "System") ||
            VexStr_equalsC(name, "Range") ||
@@ -1268,7 +1269,7 @@ i32 VexCli_run(int argc, char **argv)
 
     if (ok) {
         static readonly string preludeNames[] = {
-            "Primitive", "AnnotationTarget", "AnnotationRetention", "Annotation", "Array", "Atomic", "Final", "Future",
+            "Primitive", "AnnotationTarget", "AnnotationRetention", "Annotation", "Array", "Atomic", "Coexist", "Final", "Future",
             "Lazy", "Mail", "Maybe", "Parallel", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual",
         };
         bytes preludeCount = sizeof(preludeNames) / sizeof(preludeNames[0]);
