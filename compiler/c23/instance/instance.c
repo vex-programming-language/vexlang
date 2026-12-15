@@ -446,7 +446,8 @@ readonly BuiltinClassRule BUILTIN_CLASS_TABLE[] = {
     { BUILTIN_CLASS_BOOL,       "Bool",       true  },
     { BUILTIN_CLASS_NUMBER,     "Number",     true  },
     { BUILTIN_CLASS_STRUCT,     "Struct",     true  },
-    { BUILTIN_CLASS_COMPILER,   "Compiler",   true  }
+    { BUILTIN_CLASS_COMPILER,   "Compiler",   true  },
+    { BUILTIN_CLASS_TYPE,       "Type",       true  }
 };
 
 readonly bytes BUILTIN_CLASS_TABLE_COUNT = sizeof(BUILTIN_CLASS_TABLE) / sizeof(BUILTIN_CLASS_TABLE[0]);
@@ -584,7 +585,16 @@ readonly BuiltinMethodRule BUILTIN_METHOD_TABLE[] = {
     { BUILTIN_CLASS_F32,      "toBits",        "u32",    false, METH_FLAG_PURE },
     { BUILTIN_CLASS_F32,      "fromBits",      "f32",    false, METH_FLAG_PURE },
     { BUILTIN_CLASS_F64,      "toBits",        "u64",    false, METH_FLAG_PURE },
-    { BUILTIN_CLASS_F64,      "fromBits",      "f64",    false, METH_FLAG_PURE }
+    { BUILTIN_CLASS_F64,      "fromBits",      "f64",    false, METH_FLAG_PURE },
+
+    { BUILTIN_CLASS_TYPE,     "of",            "Type",   false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
+    { BUILTIN_CLASS_TYPE,     "is",            "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_TYPE,     "name",          "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
+    { BUILTIN_CLASS_TYPE,     "size",          "bytes",  false, METH_FLAG_PURE | METH_FLAG_NON_NEG },
+    { BUILTIN_CLASS_TYPE,     "isClass",       "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_TYPE,     "isPrimitive",   "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_TYPE,     "asClass",       "Class",  false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_TYPE,     "equals",        "bool",   false, METH_FLAG_PURE }
 };
 
 readonly bytes BUILTIN_METHOD_TABLE_COUNT = sizeof(BUILTIN_METHOD_TABLE) / sizeof(BUILTIN_METHOD_TABLE[0]);
