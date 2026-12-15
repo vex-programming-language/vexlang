@@ -187,6 +187,9 @@ bool VexCheck_stmtsAllocate(readonly VexFile *files, bytes fileCount,
 bool VexCheck_stmtsAlwaysExit(VexScope *sc, VexStmt *readonly *stmts, bytes count, bool allowLoopCtrl);
 bool VexCheck_stmtsMutatesState(readonly VexFile *cls, VexStmt *readonly *stmts, bytes count);
 fn VexCheck_switchExhaustive(VexScope *sc, readonly VexStmt *s);
+bool VexCheck_isCoexistType(VexStr ty);
+bool VexCheck_coexistAccepts(readonly VexScope *sc, const VexStr *arms, bytes armCount, VexInferredType src);
+bool VexCheck_resolveExprGenericArgs(VexScope *sc, readonly VexExpr *e, const VexStr **outArgs, bytes *outCount);
 bool VexCheck_typesCompatible(readonly VexScope *sc, VexStr dstTy, bool dstSlice, VexInferredType src);
 fn VexScope_add(VexScope *sc, VexStr name, VexStr typeName, bool isSlice,
                        bool isFinal, bool isAtomic, bool isNotNull, bool isNullKnown,

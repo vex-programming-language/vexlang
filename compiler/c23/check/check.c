@@ -132,7 +132,14 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                     VexCheck_checkFloatLitInf(sc, (*s).as.varDecl.typeName, (*s).as.varDecl.isSlice,
                                               (*s).as.varDecl.init, (*s).line, (*s).col);
                     VexInferredType rhsTy = VexCheck_inferType(sc, (*s).as.varDecl.init);
-                    if (!VexCheck_typesCompatible(sc, (*s).as.varDecl.typeName, (*s).as.varDecl.isSlice, rhsTy)) {
+                    bool initCompat = (!(*s).as.varDecl.isSlice &&
+                                       VexCheck_isCoexistType((*s).as.varDecl.typeName) &&
+                                       (*s).as.varDecl.genericArgCount > 0u)
+                                          ? VexCheck_coexistAccepts(sc, (*s).as.varDecl.genericArgs,
+                                                                    (*s).as.varDecl.genericArgCount, rhsTy)
+                                          : VexCheck_typesCompatible(sc, (*s).as.varDecl.typeName,
+                                                                     (*s).as.varDecl.isSlice, rhsTy);
+                    if (!initCompat) {
                         bool isEnumErr = VexCheck_isEnumType(sc, (*s).as.varDecl.typeName) ||
                                          VexCheck_isEnumType(sc, rhsTy.name);
                         if (isEnumErr) { vex_err_enum_explicit_cast_required((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*s).as.varDecl.typeName.data, (bytes)((i32) (*s).as.varDecl.typeName.len)), (*s).as.varDecl.isSlice ? "[]" : "", VexStr_fromParts(rhsTy.name.data, (bytes)((i32) rhsTy.name.len)), rhsTy.isSlice ? "[]" : ""); } else { vex_err_cast_explicit_cast_required((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*s).as.varDecl.typeName.data, (bytes)((i32) (*s).as.varDecl.typeName.len)), (*s).as.varDecl.isSlice ? "[]" : "", VexStr_fromParts(rhsTy.name.data, (bytes)((i32) rhsTy.name.len)), rhsTy.isSlice ? "[]" : ""); }
@@ -302,7 +309,12 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                             VexCheck_checkFloatLitInf(sc, (*v).typeName, (*v).isSlice,
                                                       (*s).as.assign.value, (*s).line, (*s).col);
                             VexInferredType rhsTy = VexCheck_inferType(sc, (*s).as.assign.value);
-                            if (!VexCheck_typesCompatible(sc, (*v).typeName, (*v).isSlice, rhsTy)) {
+                            bool assignCompat = (!(*v).isSlice && VexCheck_isCoexistType((*v).typeName) &&
+                                                 (*v).genericArgCount > 0u)
+                                                    ? VexCheck_coexistAccepts(sc, (*v).genericArgs,
+                                                                              (*v).genericArgCount, rhsTy)
+                                                    : VexCheck_typesCompatible(sc, (*v).typeName, (*v).isSlice, rhsTy);
+                            if (!assignCompat) {
                                 bool isEnumErr = VexCheck_isEnumType(sc, (*v).typeName) ||
                                                  VexCheck_isEnumType(sc, rhsTy.name);
                                 if (isEnumErr) { vex_err_enum_explicit_cast_required((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*v).typeName.data, (bytes)((i32) (*v).typeName.len)), (*v).isSlice ? "[]" : "", VexStr_fromParts(rhsTy.name.data, (bytes)((i32) rhsTy.name.len)), rhsTy.isSlice ? "[]" : ""); } else { vex_err_cast_explicit_cast_required((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*v).typeName.data, (bytes)((i32) (*v).typeName.len)), (*v).isSlice ? "[]" : "", VexStr_fromParts(rhsTy.name.data, (bytes)((i32) rhsTy.name.len)), rhsTy.isSlice ? "[]" : ""); }
@@ -481,8 +493,14 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                             VexCheck_checkIntLitRange(sc, rty, rsl, (*s).as.ret.value, (*s).line, (*s).col);
                             VexCheck_checkFloatLitInf(sc, rty, rsl, (*s).as.ret.value, (*s).line, (*s).col);
                             VexInferredType vt = VexCheck_inferType(sc, (*s).as.ret.value);
-                            if (vt.isKnown && !VexCheck_typesCompatible(sc, rty, rsl, vt) &&
-                                !(!rsl && !vt.isSlice && VexCheck_isSubclassOf(sc, vt.name, rty))) {
+                            bool retCompat = (!rsl && VexCheck_isCoexistType(rty) &&
+                                              (*(*sc).currentMethod).returnGenericArgCount > 0u)
+                                                 ? VexCheck_coexistAccepts(
+                                                       sc, (*(*sc).currentMethod).returnGenericArgs,
+                                                       (*(*sc).currentMethod).returnGenericArgCount, vt)
+                                                 : (VexCheck_typesCompatible(sc, rty, rsl, vt) ||
+                                                    (!rsl && !vt.isSlice && VexCheck_isSubclassOf(sc, vt.name, rty)));
+                            if (vt.isKnown && !retCompat) {
                                 vex_err_return_return_type_mismatch_expected_got((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*(*sc).currentMethod).name.data, (bytes)((i32) (*(*sc).currentMethod).name.len)), VexStr_fromParts(rty.data, (bytes)((i32) rty.len)), rsl ? "[]" : "", VexStr_fromParts(vt.name.data, (bytes)((i32) vt.name.len)), vt.isSlice ? "[]" : "");
                                 (*sc).hadError = true;
                             }
@@ -822,6 +840,7 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                                       !VexStr_equalsC(swTy.name, "string") &&
                                       !VexStr_equalsC(swTy.name, "any") &&
                                       !VexCheck_isEnumType(sc, swTy.name) &&
+                                      !VexCheck_isCoexistType(swTy.name) &&
                                       !VexCheck_isPrimWrapperType(sc, swTy.name)))) {
                     vex_err_switch_switch_expression_must_integer_utf8((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts(swTy.name.data, (bytes)((i32) swTy.name.len)), swTy.isSlice ? "[]" : "");
                     (*sc).hadError = true;
@@ -853,7 +872,26 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                     for (bytes vi = 0u; vi < (*s).as.switchStmt.cases[c].valueCount; vi++) {
                         VexCheck_exprLiveness(sc, (*s).as.switchStmt.cases[c].values[vi]);
                     }
+                    bytes caseScopeStart = (*sc).count;
+                    if ((*s).as.switchStmt.cases[c].isTypeCase &&
+                        (*s).as.switchStmt.cases[c].caseVarName.len > 0u) {
+                        (*sc).scopeDepth = (*sc).scopeDepth + 1u;
+                        VexScope_add(sc, (*s).as.switchStmt.cases[c].caseVarName,
+                                     (*s).as.switchStmt.cases[c].caseTypeName,
+                                     (*s).as.switchStmt.cases[c].caseIsSlice,
+                                     false, false, false, false, VexScope_nextGroup(sc),
+                                     (*s).as.switchStmt.cases[c].line);
+                        VexLocalVar *cv = &(*sc).vars[(*sc).count - 1u];
+                        (*cv).genericArgs = (*s).as.switchStmt.cases[c].caseGenericArgs;
+                        (*cv).genericArgCount = (*s).as.switchStmt.cases[c].caseGenericArgCount;
+                        (*cv).wasRead = true;
+                    }
                     VexCheck_stmts(sc, (*s).as.switchStmt.cases[c].body, (*s).as.switchStmt.cases[c].bodyCount);
+                    if ((*s).as.switchStmt.cases[c].isTypeCase &&
+                        (*s).as.switchStmt.cases[c].caseVarName.len > 0u) {
+                        (*sc).count = caseScopeStart;
+                        (*sc).scopeDepth = (*sc).scopeDepth - 1u;
+                    }
                     bool caseExits = VexCheck_stmtsAlwaysExit(
                         sc, (*s).as.switchStmt.cases[c].body, (*s).as.switchStmt.cases[c].bodyCount, false);
                     if (!caseExits) {
@@ -948,7 +986,8 @@ static bool VexCheck_isNonAbiSafeType(VexStr ty)
            VexStr_equalsC(ty, "mail") || VexStr_equalsC(ty, "Mail") ||
            VexStr_equalsC(ty, "secure") || VexStr_equalsC(ty, "Secure") ||
            VexStr_equalsC(ty, "transient") || VexStr_equalsC(ty, "Transient") ||
-           VexStr_equalsC(ty, "parallel") || VexStr_equalsC(ty, "Parallel");
+           VexStr_equalsC(ty, "parallel") || VexStr_equalsC(ty, "Parallel") ||
+           VexStr_equalsC(ty, "coexist") || VexStr_equalsC(ty, "Coexist");
 }
 
 static bool VexCheck_endsWithC(VexStr s, const char *suffix)
@@ -1336,6 +1375,12 @@ static fn VexPlanned_walkStmts(VexPlannedCtx *pc, VexStmt *readonly *stmts, byte
             case VEX_STMT_SWITCH:
                 VexPlanned_walkExpr(pc, (*s).as.switchStmt.expr);
                 for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
+                    if ((*s).as.switchStmt.cases[c].isTypeCase) {
+                        VexPlanned_markImportType(pc, (*s).as.switchStmt.cases[c].caseTypeName);
+                        for (bytes g = 0u; g < (*s).as.switchStmt.cases[c].caseGenericArgCount; g++) {
+                            VexPlanned_markImportType(pc, (*s).as.switchStmt.cases[c].caseGenericArgs[g]);
+                        }
+                    }
                     VexPlanned_walkStmts(pc, (*s).as.switchStmt.cases[c].body, (*s).as.switchStmt.cases[c].bodyCount);
                 }
                 break;
@@ -1412,12 +1457,18 @@ static fn VexCheck_runPlannedChecks(readonly VexOverseer *ov, readonly VexFile *
     for (bytes mi = 0u; mi < (*f).methodCount; mi++) {
         readonly VexMethod *meth = &(*f).methods[mi];
         VexPlanned_markImportType(&pc, (*meth).returnType);
+        for (bytes g = 0u; g < (*meth).returnGenericArgCount; g++) {
+            VexPlanned_markImportType(&pc, (*meth).returnGenericArgs[g]);
+        }
         pc.localCount = 0u;
         pc.inHotcode = (*f).isHotcode || (*meth).isHotcode;
         pc.inTaskLambda = false;
         pc.loopDepth = 0u;
         for (bytes pi = 0u; pi < (*meth).paramCount; pi++) {
             VexPlanned_markImportType(&pc, (*meth).params[pi].typeName);
+            for (bytes g = 0u; g < (*meth).params[pi].genericArgCount; g++) {
+                VexPlanned_markImportType(&pc, (*meth).params[pi].genericArgs[g]);
+            }
             if (pc.localCount < 128u && (*meth).params[pi].name.len > 0u) {
                 VexPlannedLocal *loc = &pc.locals[pc.localCount];
                 memset(loc, 0, sizeof(VexPlannedLocal));

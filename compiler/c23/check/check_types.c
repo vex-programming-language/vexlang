@@ -359,6 +359,15 @@ bool VexCheck_isBuiltinIntrinsicMethod(VexStr clsName, VexStr methName)
                VexStr_equalsC(methName, "methodHasAnnotation") ||
                VexStr_equalsC(methName, "methodAnnotationArg");
     }
+    if (VexStr_equalsC(clsName, "Type")) {
+        return VexStr_equalsC(methName, "of") || VexStr_equalsC(methName, "is") ||
+               VexStr_equalsC(methName, "name") || VexStr_equalsC(methName, "size") ||
+               VexStr_equalsC(methName, "isClass") || VexStr_equalsC(methName, "isPrimitive") ||
+               VexStr_equalsC(methName, "asClass") || VexStr_equalsC(methName, "equals");
+    }
+    if (VexStr_equalsC(clsName, "Coexist")) {
+        return VexStr_equalsC(methName, "is") || VexStr_equalsC(methName, "typeOf");
+    }
     if (VexStr_equalsC(clsName, "Array")) {
         return VexStr_equalsC(methName, "length") || VexStr_equalsC(methName, "copy") ||
                VexStr_equalsC(methName, "filter") || VexStr_equalsC(methName, "forEach") ||
@@ -428,7 +437,8 @@ bool VexCheck_isBuiltinIntrinsicClassName(VexStr name)
 {
     return VexStr_equalsC(name, "Console") || VexStr_equalsC(name, "Object") ||
            VexStr_equalsC(name, "Function") || VexStr_equalsC(name, "System") ||
-           VexStr_equalsC(name, "Class") || VexStr_equalsC(name, "Array") ||
+           VexStr_equalsC(name, "Class") || VexStr_equalsC(name, "Type") ||
+           VexStr_equalsC(name, "Array") ||
            VexStr_equalsC(name, "String") || VexStr_equalsC(name, "UTF8") ||
            VexStr_equalsC(name, "Range") || VexStr_equalsC(name, "Enum") ||
            VexStr_equalsC(name, "Annotation") || VexStr_equalsC(name, "Math") ||
@@ -515,7 +525,8 @@ bool VexCheck_isClassTypeName(VexScope *sc, VexStr typeName)
 {
     if (typeName.len == 0u ||
         VexStr_equalsC(typeName, "string") ||
-        VexStr_equalsC(typeName, "Class")) {
+        VexStr_equalsC(typeName, "Class") ||
+        VexStr_equalsC(typeName, "Type")) {
         return false;
     }
     readonly VexFile *cls = VexCheck_findClass((*sc).files, (*sc).fileCount, typeName);
@@ -938,6 +949,7 @@ bool VexCheck_isDeclaredIdent(VexScope *sc, VexStr name)
         VexStr_equalsC(name, "String") || VexStr_equalsC(name, "Array") ||
         VexStr_equalsC(name, "Console") || VexStr_equalsC(name, "System") ||
         VexStr_equalsC(name, "Object") || VexStr_equalsC(name, "Class") ||
+        VexStr_equalsC(name, "Type") || VexStr_equalsC(name, "Coexist") ||
         VexStr_equalsC(name, "Function") || VexStr_equalsC(name, "Range") ||
         VexStr_equalsC(name, "UTF8") || VexStr_equalsC(name, "File") ||
         VexStr_equalsC(name, "Annotation") || VexStr_equalsC(name, "Enum") ||
@@ -1529,6 +1541,46 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                             return t;
                         }
                     }
+                    if (VexStr_equalsC((*obj).as.lit, "Type")) {
+                        if (VexStr_equalsC(mname, "of")) {
+                            t.name = VexStr_fromC("Type");
+                            t.isKnown = true;
+                            return t;
+                        }
+                        if (VexStr_equalsC(mname, "is") || VexStr_equalsC(mname, "isClass") ||
+                            VexStr_equalsC(mname, "isPrimitive") || VexStr_equalsC(mname, "equals")) {
+                            t.name = VexStr_fromC("bool");
+                            t.isKnown = true;
+                            return t;
+                        }
+                        if (VexStr_equalsC(mname, "name")) {
+                            t.name = VexStr_fromC("string");
+                            t.isKnown = true;
+                            return t;
+                        }
+                        if (VexStr_equalsC(mname, "size")) {
+                            t.name = VexStr_fromC("bytes");
+                            t.isKnown = true;
+                            return t;
+                        }
+                        if (VexStr_equalsC(mname, "asClass")) {
+                            t.name = VexStr_fromC("Class");
+                            t.isKnown = true;
+                            return t;
+                        }
+                    }
+                    if (VexStr_equalsC((*obj).as.lit, "Coexist")) {
+                        if (VexStr_equalsC(mname, "is")) {
+                            t.name = VexStr_fromC("bool");
+                            t.isKnown = true;
+                            return t;
+                        }
+                        if (VexStr_equalsC(mname, "typeOf")) {
+                            t.name = VexStr_fromC("Type");
+                            t.isKnown = true;
+                            return t;
+                        }
+                    }
                     if (VexStr_equalsC((*obj).as.lit, "UTF8") && VexStr_equalsC(mname, "fromString")) {
                         t.name = VexStr_fromC("utf8");
                         t.isSlice = true;
@@ -1806,10 +1858,10 @@ bool VexCheck_typesCompatible(readonly VexScope *sc, VexStr dstTy, bool dstSlice
         if (dc && dc == scCls) {
             return true;
         }
-        if (dc && (*dc).isPrimitive && (*dc).primitiveFieldCount > 0u) {
+        if (dc && (*dc).isPrimitive && (*dc).primitiveFieldCount > 0u && !VexCheck_isCoexistType(dstTy)) {
             return true;
         }
-        if (scCls && (*scCls).isPrimitive && (*scCls).primitiveFieldCount > 0u) {
+        if (scCls && (*scCls).isPrimitive && (*scCls).primitiveFieldCount > 0u && !VexCheck_isCoexistType(src.name)) {
             return true;
         }
     }
@@ -1885,8 +1937,156 @@ fn VexCheck_checkIntLitRange(VexScope *sc, VexStr dstTy, bool dstSlice,
     }
 }
 
+bool VexCheck_isCoexistType(VexStr ty)
+{
+    return VexStr_equalsC(ty, "coexist") || VexStr_equalsC(ty, "Coexist");
+}
+
+bool VexCheck_coexistAccepts(readonly VexScope *sc, const VexStr *arms, bytes armCount, VexInferredType src)
+{
+    if (!src.isKnown) {
+        return true;
+    }
+    if (!src.isSlice && VexCheck_isCoexistType(src.name)) {
+        return true;
+    }
+    for (bytes i = 0u; i < armCount; i++) {
+        VexStr armBase = arms[i];
+        bool armSlice = false;
+        if (armBase.len >= 2u && armBase.data[armBase.len - 2u] == '[' && armBase.data[armBase.len - 1u] == ']') {
+            armBase.len = armBase.len - 2u;
+            armSlice = true;
+        }
+        if (VexCheck_typesCompatible(sc, armBase, armSlice, src)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool VexCheck_resolveExprGenericArgs(VexScope *sc, readonly VexExpr *e, const VexStr **outArgs, bytes *outCount)
+{
+    if (outArgs) {
+        *outArgs = nullptr;
+    }
+    if (outCount) {
+        *outCount = 0u;
+    }
+    if (!sc || !e) {
+        return false;
+    }
+    if ((*e).kind == VEX_EXPR_IDENT) {
+        VexLocalVar *v = VexScope_find(sc, (*e).as.lit);
+        if (v && (*v).genericArgCount > 0u) {
+            if (outArgs) {
+                *outArgs = (*v).genericArgs;
+            }
+            if (outCount) {
+                *outCount = (*v).genericArgCount;
+            }
+            return true;
+        }
+        if ((*sc).currentFile) {
+            readonly VexModuleVar *mv = VexCheck_findModVar((*sc).currentFile, (*e).as.lit);
+            if (mv && (*mv).genericArgCount > 0u) {
+                if (outArgs) {
+                    *outArgs = (*mv).genericArgs;
+                }
+                if (outCount) {
+                    *outCount = (*mv).genericArgCount;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+    if ((*e).kind == VEX_EXPR_MEMBER && (*e).as.member.object) {
+        readonly VexExpr *obj = (*e).as.member.object;
+        VexStr fld = (*e).as.member.field;
+        if ((*obj).kind == VEX_EXPR_SELF && (*sc).currentFile) {
+            readonly VexField *f = VexCheck_findField(sc, (*sc).currentFile, fld);
+            if (f && (*f).genericArgCount > 0u) {
+                if (outArgs) {
+                    *outArgs = (*f).genericArgs;
+                }
+                if (outCount) {
+                    *outCount = (*f).genericArgCount;
+                }
+                return true;
+            }
+        } else if ((*obj).kind == VEX_EXPR_IDENT) {
+            VexLocalVar *v = VexScope_find(sc, (*obj).as.lit);
+            if (v) {
+                readonly VexFile *cls = VexCheck_findClass((*sc).files, (*sc).fileCount, (*v).typeName);
+                readonly VexField *f = cls ? VexCheck_findField(sc, cls, fld) : nullptr;
+                if (f && (*f).genericArgCount > 0u) {
+                    if (outArgs) {
+                        *outArgs = (*f).genericArgs;
+                    }
+                    if (outCount) {
+                        *outCount = (*f).genericArgCount;
+                    }
+                    return true;
+                }
+            } else {
+                readonly VexFile *cls = VexCheck_findClass((*sc).files, (*sc).fileCount, (*obj).as.lit);
+                readonly VexModuleVar *mv = cls ? VexCheck_findModVar(cls, fld) : nullptr;
+                if (mv && (*mv).genericArgCount > 0u) {
+                    if (outArgs) {
+                        *outArgs = (*mv).genericArgs;
+                    }
+                    if (outCount) {
+                        *outCount = (*mv).genericArgCount;
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if ((*e).kind == VEX_EXPR_CALL && (*e).as.call.callee) {
+        readonly VexExpr *cal = (*e).as.call.callee;
+        readonly VexFile *targetCls = nullptr;
+        VexStr mname = VexStr_fromC("");
+        if ((*cal).kind == VEX_EXPR_IDENT && (*sc).currentFile) {
+            targetCls = (*sc).currentFile;
+            mname = (*cal).as.lit;
+        } else if ((*cal).kind == VEX_EXPR_MEMBER && (*cal).as.member.object) {
+            mname = (*cal).as.member.field;
+            readonly VexExpr *obj = (*cal).as.member.object;
+            if ((*obj).kind == VEX_EXPR_SELF) {
+                targetCls = (*sc).currentFile;
+            } else if ((*obj).kind == VEX_EXPR_IDENT) {
+                VexLocalVar *v = VexScope_find(sc, (*obj).as.lit);
+                targetCls = v ? VexCheck_findClass((*sc).files, (*sc).fileCount, (*v).typeName)
+                              : VexCheck_findClass((*sc).files, (*sc).fileCount, (*obj).as.lit);
+            }
+        }
+        if (targetCls && mname.len > 0u) {
+            readonly VexMethod *m = VexCheck_findMethodOverload(
+                sc, targetCls, mname, (*e).as.call.args, (*e).as.call.argCount);
+            if (!m) {
+                m = VexCheck_findMethod(targetCls, mname);
+            }
+            if (m && (*m).returnGenericArgCount > 0u) {
+                if (outArgs) {
+                    *outArgs = (*m).returnGenericArgs;
+                }
+                if (outCount) {
+                    *outCount = (*m).returnGenericArgCount;
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool VexCheck_isPrimWrapperType(readonly VexScope *sc, VexStr ty)
 {
+    if (VexCheck_isCoexistType(ty)) {
+        return false;
+    }
     readonly VexFile *cls = VexCheck_findClass((*sc).files, (*sc).fileCount, ty);
     return cls && (*cls).isPrimitive && (*cls).primitiveFieldCount > 0u;
 }
@@ -1946,6 +2146,26 @@ fn VexCheck_checkGenericBounds(VexScope *sc, VexStr typeName, const VexStr *gene
             vex_err_generic_any_opaque_pointer_not_concrete((*sc).filename, (u32)(line), (u32)(col), VexStr_fromParts(typeName.data, (bytes)((i32) typeName.len)));
             (*sc).hadError = true;
             return;
+        }
+    }
+    if (VexCheck_isCoexistType(typeName)) {
+        if (genericArgCount < 2u) {
+            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)(line), (u32)(col),
+                    "%s:%u:%u: error: [COEXIST-ARITY]: coexist<T...> requires at least 2 distinct type arms (got %zu)\n",
+                    (*sc).filename, (u32)(line), (u32)(col), genericArgCount);
+            (*sc).hadError = true;
+        }
+        for (bytes i = 0u; i < genericArgCount; i++) {
+            for (bytes j = i + 1u; j < genericArgCount; j++) {
+                if (VexStr_equals(genericArgs[i], genericArgs[j]) ||
+                    Primitive_areEquivalent(genericArgs[i], genericArgs[j])) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)(line), (u32)(col),
+                            "%s:%u:%u: error: [COEXIST-DUP]: duplicate type '%.*s' in coexist<...>\n",
+                            (*sc).filename, (u32)(line), (u32)(col),
+                            (i32) genericArgs[j].len, genericArgs[j].data);
+                    (*sc).hadError = true;
+                }
+            }
         }
     }
     readonly VexFile *targetCls = VexCheck_findClass((*sc).files, (*sc).fileCount, typeName);
