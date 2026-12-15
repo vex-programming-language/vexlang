@@ -755,7 +755,7 @@ fn VexDoctor_addSumRel(VexDocState *st, u16 slotA, u16 slotB, u16 arrSlot, i64 o
     }
 }
 
-bool VexDoctor_hasSumRelLtLen(readonly VexDocState *st, bytes slotA, bytes slotB, bytes arrIdx, i64 offset)
+static bool VexDoctor_hasSumRelLtLenDirect(readonly VexDocState *st, bytes slotA, bytes slotB, bytes arrIdx, i64 offset)
 {
     if (slotA > slotB) {
         bytes tmp = slotA;
@@ -772,6 +772,37 @@ bool VexDoctor_hasSumRelLtLen(readonly VexDocState *st, bytes slotA, bytes slotB
         }
         if (sf.isLe && offset < sf.offset) {
             return true;
+        }
+    }
+    return false;
+}
+
+bool VexDoctor_hasSumRelLtLen(readonly VexDocState *st, bytes slotA, bytes slotB, bytes arrIdx, i64 offset)
+{
+    if (VexDoctor_hasSumRelLtLenDirect(st, slotA, slotB, arrIdx, offset)) {
+        return true;
+    }
+    for (u32 i = 0u; i < (*st).relCount; i++) {
+        VexRelFact rf = (*st).rels[i];
+        if ((bytes) rf.lhsSlot == slotB && rf.kind == VEX_REL_LT_SLOT) {
+            if (VexDoctor_hasSumRelLtLenDirect(st, slotA, (bytes) rf.rhsSlot, arrIdx, offset - rf.offset - 1LL)) {
+                return true;
+            }
+        }
+        if ((bytes) rf.lhsSlot == slotA && rf.kind == VEX_REL_LT_SLOT) {
+            if (VexDoctor_hasSumRelLtLenDirect(st, (bytes) rf.rhsSlot, slotB, arrIdx, offset - rf.offset - 1LL)) {
+                return true;
+            }
+        }
+        if ((bytes) rf.lhsSlot == slotB && rf.kind == VEX_REL_LE_SLOT) {
+            if (VexDoctor_hasSumRelLtLenDirect(st, slotA, (bytes) rf.rhsSlot, arrIdx, offset - rf.offset)) {
+                return true;
+            }
+        }
+        if ((bytes) rf.lhsSlot == slotA && rf.kind == VEX_REL_LE_SLOT) {
+            if (VexDoctor_hasSumRelLtLenDirect(st, (bytes) rf.rhsSlot, slotB, arrIdx, offset - rf.offset)) {
+                return true;
+            }
         }
     }
     return false;

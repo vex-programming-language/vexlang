@@ -971,6 +971,7 @@ static fn VexDoctor_checkIndexProof(VexDocMethodCtx *mc, readonly VexDocState *s
         }
         return;
     }
+
     if ((*mc).curSummary && (*mc).slots[objIdx].isParam && (*mc).slots[objIdx].isBounded &&
         (*st).paramModified[objIdx] == 0u) {
         u16 arrP = (*mc).slots[objIdx].nonSelfParamIdx;
@@ -1485,9 +1486,9 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                 (*st).ival[idx] = (*s).as.varDecl.init
                                       ? VexDoctor_evalInterval(mc, st, (*s).as.varDecl.init)
                                       : VexDoctor_intervalExact(0LL);
-                if ((*mc).slots[idx].isAbsolute) {
-                    i64 minLo = (*mc).slots[idx].isNonZero ? 1LL : 0LL;
-                    if (!(*st).ival[idx].hasRange) {
+                if ((*mc).slots[idx].isUnsigned || (*mc).slots[idx].isAbsolute) {
+                    i64 minLo = ((*mc).slots[idx].isAbsolute && (*mc).slots[idx].isNonZero) ? 1LL : 0LL;
+                    if (!(*st).ival[idx].hasRange || (*st).ival[idx].hi < minLo) {
                         (*st).ival[idx] = VexDoctor_intervalRange(minLo, (*mc).slots[idx].typeHi);
                     } else if ((*st).ival[idx].lo < minLo) {
                         (*st).ival[idx].lo = minLo;
@@ -1680,9 +1681,9 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                         } else {
                             (*st).ival[idx] = VexDoctor_intervalUnknown();
                         }
-                        if ((*mc).slots[idx].isAbsolute) {
-                            i64 minLo = (*mc).slots[idx].isNonZero ? 1LL : 0LL;
-                            if (!(*st).ival[idx].hasRange) {
+                        if ((*mc).slots[idx].isUnsigned || (*mc).slots[idx].isAbsolute) {
+                            i64 minLo = ((*mc).slots[idx].isAbsolute && (*mc).slots[idx].isNonZero) ? 1LL : 0LL;
+                            if (!(*st).ival[idx].hasRange || (*st).ival[idx].hi < minLo) {
                                 (*st).ival[idx] = VexDoctor_intervalRange(minLo, (*mc).slots[idx].typeHi);
                             } else if ((*st).ival[idx].lo < minLo) {
                                 (*st).ival[idx].lo = minLo;
