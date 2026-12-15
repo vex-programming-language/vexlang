@@ -64,7 +64,8 @@ bool vex_overseer_is_known_type(readonly VexOverseer *ov, readonly VexFile *ctxF
             return true;
         }
     }
-    if (VexStr_equalsC(name, "Class") || VexStr_equalsC(name, "Console") ||
+    if (VexStr_equalsC(name, "Class") || VexStr_equalsC(name, "Type") ||
+        VexStr_equalsC(name, "Console") ||
         VexStr_equalsC(name, "System") || VexStr_equalsC(name, "Range") ||
         VexStr_equalsC(name, "Object") || VexStr_equalsC(name, "Enum") ||
         VexStr_equalsC(name, "ObjC") || VexStr_equalsC(name, "String") ||
