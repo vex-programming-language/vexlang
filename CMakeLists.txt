@@ -5,7 +5,65 @@ set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
-add_executable(vexc
+add_library(vex_rt STATIC
+    runtime/vex_runtime.c
+    runtime/vex_os_shim.c
+    runtime/vex_crypto.c
+    runtime/vex_cap.c
+    runtime/vex_vm.c
+    runtime/vex_arm64_enc.c
+    runtime/vex_jit_arm64.c
+    runtime/vex_macho_arm64.c
+)
+target_include_directories(vex_rt PUBLIC runtime)
+target_compile_options(vex_rt PRIVATE -Os -Wall -Wextra -Wpedantic)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(vex_rt PUBLIC m pthread)
+else()
+    target_link_libraries(vex_rt PUBLIC m)
+endif()
+
+add_executable(vexrun
+    runtime/vexrun_main.c
+)
+target_link_libraries(vexrun PRIVATE vex_rt)
+target_compile_options(vexrun PRIVATE -Os -Wall -Wextra -Wpedantic)
+if(APPLE)
+    target_link_options(vexrun PRIVATE -Wl,-dead_strip)
+endif()
+
+if(APPLE)
+    enable_language(OBJC)
+    add_executable(vexrun-gpu
+        runtime/vexrun_gpu_main.c
+        ../core/shim/metal.m
+        ../core/shim/vulkan.c
+        ../core/shim/discovery.m
+    )
+    target_include_directories(vexrun-gpu PRIVATE runtime ../core ../core/shim)
+    target_link_libraries(vexrun-gpu PRIVATE
+        vex_rt
+        "-framework Foundation"
+        "-framework Metal"
+        "-framework QuartzCore"
+        "-framework IOSurface"
+        "-framework AppKit"
+        "-framework CoreGraphics"
+        "-framework IOKit"
+    )
+    target_compile_options(vexrun-gpu PRIVATE -Os $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Wpedantic>)
+    target_link_options(vexrun-gpu PRIVATE -Wl,-dead_strip)
+else()
+    add_executable(vexrun-gpu
+        runtime/vexrun_gpu_main.c
+        ../core/shim/vulkan.c
+    )
+    target_include_directories(vexrun-gpu PRIVATE runtime ../core ../core/shim)
+    target_link_libraries(vexrun-gpu PRIVATE vex_rt dl)
+    target_compile_options(vexrun-gpu PRIVATE -Os -Wall -Wextra -Wpedantic)
+endif()
+
+add_library(vex_front STATIC
     compiler/c23/base/base.c
     compiler/c23/instance/instance.c
     compiler/c23/diag/diag.c
@@ -23,11 +81,23 @@ add_executable(vexc
     compiler/c23/check/check_expr.c
     compiler/c23/check/check.c
     compiler/c23/substrate/substrate.c
+    compiler/c23/emit/emit_gpu.c
     compiler/c23/compactor/compactor_write.c
     compiler/c23/compactor/compactor_read.c
+    compiler/c23/front/vex_front.c
+)
+target_include_directories(vex_front PUBLIC compiler/c23/front PRIVATE compiler/c23 runtime)
+target_compile_options(vex_front PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(vexrun-script
+    runtime/vexrun_script_main.c
+)
+target_link_libraries(vexrun-script PRIVATE vex_rt vex_front)
+target_compile_options(vexrun-script PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(vexc
     compiler/c23/compactor/compactor_emit.c
     compiler/c23/compactor/vex_emit_arm64_macos.c
-    compiler/c23/emit/emit_gpu.c
     compiler/c23/emit/emit_c_types.c
     compiler/c23/emit/emit_c_expr.c
     compiler/c23/emit/emit_c.c
@@ -36,4 +106,5 @@ add_executable(vexc
 )
 
 target_include_directories(vexc PRIVATE compiler/c23 runtime)
+target_link_libraries(vexc PRIVATE vex_front vex_rt)
 target_compile_options(vexc PRIVATE -Wall -Wextra -Wpedantic)
