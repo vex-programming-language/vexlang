@@ -8,15 +8,17 @@
  * Local variable type entry tracked during C23 emission.
  */
 typedef struct VexEmitLocal {
-    VexStr  name;
-    VexStr  typeName;
-    VexStr  mangledType;
-    VexStr  arrayLen;
-    bool    isSlice;
-    bool    isAtomic;
-    bool    isFnVar;
-    bool    fnVariadic;
-    VexStr  fnVarParam0;
+    VexStr        name;
+    VexStr        typeName;
+    VexStr        mangledType;
+    VexStr        arrayLen;
+    const VexStr *genericArgs;
+    bytes         genericArgCount;
+    bool          isSlice;
+    bool          isAtomic;
+    bool          isFnVar;
+    bool          fnVariadic;
+    VexStr        fnVarParam0;
 } VexEmitLocal;
 
 /**
@@ -66,6 +68,9 @@ typedef struct VexEmitCtx {
     bytes                 activePackStartIdx;
     VexStr                activeMangledClass;
     VexStr                activeReturnType;
+    VexStr                activeReturnMangled;
+    const VexStr         *activeReturnGenericArgs;
+    bytes                 activeReturnGenericArgCount;
     bool                  activeReturnIsSlice;
     u32                   ctxDepth;
     u32                   ctxIds[32];
@@ -153,5 +158,13 @@ fn VexEmit_stmts(VexEmitCtx *ctx, VexStmt *readonly *stmts, bytes count, i32 dep
 VexStr VexEmit_substType(readonly VexEmitCtx *ctx, VexStr ty);
 fn VexEmit_typeCtx(readonly VexEmitCtx *ctx, FILE *out, VexStr rawTy);
 fn VexEmit_typeSpec(readonly VexEmitCtx *ctx, FILE *out, VexStr rawTy, bool isSlice);
+bool VexEmit_isCoexistType(VexStr ty);
+u64 VexEmit_typeId64(VexStr name);
+fn VexEmit_emitTypeDescriptorRef(readonly VexEmitCtx *ctx, FILE *out, VexStr rawTy);
+bool VexEmit_resolveExprGenericArgs(readonly VexEmitCtx *ctx, readonly VexExpr *e,
+                                    const VexStr **outArgs, bytes *outCount, VexStr *outMangled);
+bool VexEmit_resolveCoexistArmIndex(readonly VexEmitCtx *ctx, const VexStr *arms, bytes armCount,
+                                    VexStr valTy, bool valIsSlice, bytes *outIdx);
+fn VexEmit_setLastLocalGenericArgs(VexEmitCtx *ctx, const VexStr *args, bytes count);
 
 #endif
