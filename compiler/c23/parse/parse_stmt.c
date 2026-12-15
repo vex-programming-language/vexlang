@@ -465,6 +465,41 @@ static VexStmt *VexParser_forStmt(VexParser *p, VexToken kw)
     return s;
 }
 
+static bool VexParser_looksLikeTypeCase(readonly VexParser *p)
+{
+    if (VexParser_peekAt(p, 0u).kind != VEX_TOK_IDENT) {
+        return false;
+    }
+    bytes off = 1u;
+    if (VexParser_peekAt(p, off).kind == VEX_TOK_LT) {
+        i32 depth = 1;
+        off = off + 1u;
+        while (depth > 0 && VexParser_peekAt(p, off).kind != VEX_TOK_EOF) {
+            VexTokenKind k = VexParser_peekAt(p, off).kind;
+            if (k == VEX_TOK_LT) {
+                depth = depth + 1;
+            } else if (k == VEX_TOK_GT) {
+                depth = depth - 1;
+            } else if (k == VEX_TOK_SHR) {
+                depth = depth - 2;
+            } else if (k != VEX_TOK_IDENT && k != VEX_TOK_COMMA &&
+                       k != VEX_TOK_LBRACKET && k != VEX_TOK_RBRACKET) {
+                return false;
+            }
+            off = off + 1u;
+        }
+        if (depth != 0) {
+            return false;
+        }
+    }
+    if (VexParser_peekAt(p, off).kind == VEX_TOK_LBRACKET &&
+        VexParser_peekAt(p, off + 1u).kind == VEX_TOK_RBRACKET) {
+        off = off + 2u;
+    }
+    return VexParser_peekAt(p, off).kind == VEX_TOK_IDENT &&
+           VexParser_peekAt(p, off + 1u).kind == VEX_TOK_COLON;
+}
+
 static VexStmt *VexParser_switchStmt(VexParser *p, VexToken kw)
 {
     VexStmt *s = VexParser_allocStmt(p, VEX_STMT_SWITCH, kw);
@@ -479,24 +514,37 @@ static VexStmt *VexParser_switchStmt(VexParser *p, VexToken kw)
         memset(&arm, 0, sizeof(VexSwitchCase));
         arm.line = VexParser_peek(p).line;
         if (VexParser_match(p, VEX_TOK_KW_CASE)) {
-            bytes valCap = 2u;
-            arm.values = (VexExpr**) VexCompilerArena_alloc((*p).arena, valCap * sizeof(VexExpr*));
-            arm.values[0] = VexParser_expr(p);
-            arm.valueCount = 1u;
-            while (VexParser_match(p, VEX_TOK_COMMA)) {
-                if (arm.valueCount == valCap) {
-                    bytes nextValCap = valCap * 2u;
-                    arm.values = (VexExpr**) VexCompilerArena_grow(
-                        (*p).arena,
-                        arm.values,
-                        valCap * sizeof(VexExpr*),
-                        nextValCap * sizeof(VexExpr*));
-                    valCap = nextValCap;
+            if (VexParser_looksLikeTypeCase(p)) {
+                arm.isTypeCase = true;
+                VexToken ty = VexParser_advance(p);
+                arm.caseTypeName = VexParser_tokStr(ty);
+                if (VexParser_check(p, VEX_TOK_LT)) {
+                    (discard) VexParser_parseGenericArgs(p, &arm.caseGenericArgs, &arm.caseGenericArgCount);
                 }
-                arm.values[arm.valueCount] = VexParser_expr(p);
-                arm.valueCount = arm.valueCount + 1u;
+                arm.caseIsSlice = VexParser_parsePostfixBlock(p);
+                VexToken varTok = VexParser_expect(p, VEX_TOK_IDENT, "expected binding variable name in typed case arm");
+                arm.caseVarName = VexParser_tokStr(varTok);
+                (discard) VexParser_expect(p, VEX_TOK_COLON, "expected ':' after typed case arm");
+            } else {
+                bytes valCap = 2u;
+                arm.values = (VexExpr**) VexCompilerArena_alloc((*p).arena, valCap * sizeof(VexExpr*));
+                arm.values[0] = VexParser_expr(p);
+                arm.valueCount = 1u;
+                while (VexParser_match(p, VEX_TOK_COMMA)) {
+                    if (arm.valueCount == valCap) {
+                        bytes nextValCap = valCap * 2u;
+                        arm.values = (VexExpr**) VexCompilerArena_grow(
+                            (*p).arena,
+                            arm.values,
+                            valCap * sizeof(VexExpr*),
+                            nextValCap * sizeof(VexExpr*));
+                        valCap = nextValCap;
+                    }
+                    arm.values[arm.valueCount] = VexParser_expr(p);
+                    arm.valueCount = arm.valueCount + 1u;
+                }
+                (discard) VexParser_expect(p, VEX_TOK_COLON, "expected ':' after case label");
             }
-            (discard) VexParser_expect(p, VEX_TOK_COLON, "expected ':' after case label");
         } else if (VexParser_match(p, VEX_TOK_KW_DEFAULT)) {
             arm.isDefault = true;
             (discard) VexParser_expect(p, VEX_TOK_COLON, "expected ':' after 'default'");
