@@ -141,6 +141,27 @@ i32 vex_os_file_open(string path, i32 mode)
     return (i32) open(path, flags, 0644);
 }
 
+i32 vex_os_file_last_error(void)
+{
+    int e = errno;
+    if (e == ENOENT) {
+        return 0;
+    }
+    if (e == EACCES || e == EPERM || e == EROFS) {
+        return 1;
+    }
+    if (e == EEXIST) {
+        return 2;
+    }
+    if (e == EISDIR || e == ENOTDIR) {
+        return 3;
+    }
+    if (e == EINVAL || e == ENAMETOOLONG) {
+        return 5;
+    }
+    return 4;
+}
+
 i64 vex_os_file_read(i32 fd, VexSlice_utf8 buf, bytes maxBytes)
 {
     if (fd < 0 || !buf.ptr || maxBytes == 0u) {

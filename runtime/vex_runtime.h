@@ -172,11 +172,118 @@ typedef struct VexAny {
 
 typedef VexAny any;
 
+/**
+ * Universal runtime type identity descriptor returned by Type.of(val).
+ * Covers primitives, classes, enums, slices, function pointers, and coexist unions.
+ * @field id          stable 64-bit type identity hash/id
+ * @field name        human-readable type name
+ * @field size        byte size of values of this type
+ * @field isClass     true when this type is a heap-backed class
+ * @field isPrimitive true when this type is a built-in scalar/value primitive
+ * @field cls         associated VexClass descriptor, or nullptr for non-class types
+ */
+typedef struct VexType {
+    u64             id;
+    string          name;
+    bytes           size;
+    bool            isClass;
+    bool            isPrimitive;
+    const VexClass *cls;
+} VexType;
+
 #define VEX_SLICE_TYPEDEF(ElemType, SliceName) \
     typedef struct SliceName { \
         ElemType *ptr; \
         bytes     len; \
     } SliceName
+
+VEX_SLICE_TYPEDEF(const VexType*, VexSlice_Type);
+VEX_SLICE_TYPEDEF(const VexClass*, VexSlice_Class);
+
+[[maybe_unused]] static const VexType VEX_TYPE_i8      = { 1u,  "i8",      sizeof(i8),            false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_i16     = { 2u,  "i16",     sizeof(i16),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_i32     = { 3u,  "i32",     sizeof(i32),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_i64     = { 4u,  "i64",     sizeof(i64),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_i128    = { 5u,  "i128",    sizeof(i128),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_u8      = { 6u,  "u8",      sizeof(u8),            false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_u16     = { 7u,  "u16",     sizeof(u16),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_u32     = { 8u,  "u32",     sizeof(u32),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_u64     = { 9u,  "u64",     sizeof(u64),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_u128    = { 10u, "u128",    sizeof(u128),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bytes   = { 11u, "bytes",   sizeof(bytes),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_f16     = { 12u, "f16",     sizeof(f16),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_b16     = { 13u, "b16",     sizeof(b16),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_f32     = { 14u, "f32",     sizeof(f32),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_f64     = { 15u, "f64",     sizeof(f64),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bool    = { 16u, "bool",    sizeof(bool),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_utf8    = { 17u, "utf8",    sizeof(utf8),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_string  = { 18u, "string",  sizeof(string),        false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_any     = { 19u, "any",     sizeof(VexAny),        false, false, nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_fn      = { 20u, "fn",      sizeof(void*),         false, false, nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_void    = { 21u, "void",    0u,                    false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_rgba8   = { 22u, "rgba8",   sizeof(rgba8),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_color   = { 23u, "color",   sizeof(VexColor),      false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bit8    = { 24u, "bit8",    sizeof(bit8),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bit16   = { 25u, "bit16",   sizeof(bit16),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bit32   = { 26u, "bit32",   sizeof(bit32),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bit64   = { 27u, "bit64",   sizeof(bit64),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_Class   = { 28u, "Class",   sizeof(const VexClass*), false, false, nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_Type    = { 29u, "Type",    sizeof(const VexType*),  false, false, nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_Range   = { 30u, "Range",   sizeof(i64) * 2u,      false, false, nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec2f   = { 31u, "vec2f",   sizeof(vec2f),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec3f   = { 32u, "vec3f",   sizeof(vec3f),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec4f   = { 33u, "vec4f",   sizeof(vec4f),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec2d   = { 34u, "vec2d",   sizeof(vec2d),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec3d   = { 35u, "vec3d",   sizeof(vec3d),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec4d   = { 36u, "vec4d",   sizeof(vec4d),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec2i   = { 37u, "vec2i",   sizeof(vec2i),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec3i   = { 38u, "vec3i",   sizeof(vec3i),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec4i   = { 39u, "vec4i",   sizeof(vec4i),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec2u   = { 40u, "vec2u",   sizeof(vec2u),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec3u   = { 41u, "vec3u",   sizeof(vec3u),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec4u   = { 42u, "vec4u",   sizeof(vec4u),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_mat2f   = { 43u, "mat2f",   sizeof(mat2f),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_mat3f   = { 44u, "mat3f",   sizeof(mat3f),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_mat4f   = { 45u, "mat4f",   sizeof(mat4f),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_mat2d   = { 46u, "mat2d",   sizeof(mat2d),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_mat3d   = { 47u, "mat3d",   sizeof(mat3d),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_mat4d   = { 48u, "mat4d",   sizeof(mat4d),         false, true,  nullptr };
+
+static inline string VexType_name(const VexType *t)
+{
+    return t ? (*t).name : "";
+}
+
+static inline bytes VexType_size(const VexType *t)
+{
+    return t ? (*t).size : 0u;
+}
+
+static inline bool VexType_isClass(const VexType *t)
+{
+    return t ? (*t).isClass : false;
+}
+
+static inline bool VexType_isPrimitive(const VexType *t)
+{
+    return t ? (*t).isPrimitive : false;
+}
+
+static inline const VexClass *VexType_asClass(const VexType *t)
+{
+    return t ? (*t).cls : nullptr;
+}
+
+static inline bool VexType_equals(const VexType *a, const VexType *b)
+{
+    if (a == b) {
+        return true;
+    }
+    if (!a || !b) {
+        return false;
+    }
+    return (*a).id == (*b).id;
+}
 
 VEX_SLICE_TYPEDEF(i8, VexSlice_i8);
 VEX_SLICE_TYPEDEF(i16, VexSlice_i16);
@@ -1078,6 +1185,11 @@ static inline fn vex_print_class_stream(FILE *out, const VexClass *c)
     fputs(c ? (*c).name : "null", out);
 }
 
+static inline fn vex_print_type_stream(FILE *out, const VexType *t)
+{
+    fputs(t ? (*t).name : "null", out);
+}
+
 static inline fn vex_print_vec2f_stream(FILE *out, vec2f v)
 {
     fprintf(out, "(%g, %g)", (f64) v.x, (f64) v.y);
@@ -1108,6 +1220,7 @@ static inline fn vex_print_nl(void)
     const char *: vex_print_str_stream, \
     VexSlice_utf8: vex_print_utf8_slice_stream, \
     const VexClass *: vex_print_class_stream, \
+    const VexType *: vex_print_type_stream, \
     bool: vex_print_bool_stream, \
     char: vex_print_char_stream, \
     i8: vex_print_i64_stream, \
@@ -1199,6 +1312,11 @@ static inline string vex_string_parse_utf8_slice(VexArena *arena, VexSlice_utf8 
 static inline string vex_string_parse_class(VexArena *arena, const VexClass *c)
 {
     return vex_string_parse_str(arena, c ? (*c).name : "null");
+}
+
+static inline string vex_string_parse_type(VexArena *arena, const VexType *t)
+{
+    return vex_string_parse_str(arena, t ? (*t).name : "null");
 }
 
 static inline string vex_string_parse_bool(VexArena *arena, bool v)
@@ -1457,6 +1575,7 @@ static inline string vex_string_parse_mat4d(VexArena *arena, mat4d m)
     const char *: vex_string_parse_str, \
     VexSlice_utf8: vex_string_parse_utf8_slice, \
     const VexClass *: vex_string_parse_class, \
+    const VexType *: vex_string_parse_type, \
     bool: vex_string_parse_bool, \
     char: vex_string_parse_char, \
     i8: vex_string_parse_i64, \

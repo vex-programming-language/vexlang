@@ -21,6 +21,7 @@ fn vex_os_atomic_store_u64(u64 rawAddr, u64 val);
 bool vex_os_atomic_cas_u32(u64 rawAddr, u32 expected, u32 desired);
 
 i32 vex_os_file_open(string path, i32 mode);
+i32 vex_os_file_last_error(void);
 i64 vex_os_file_read(i32 fd, VexSlice_utf8 buf, bytes maxBytes);
 i64 vex_os_file_read_u8(i32 fd, VexSlice_u8 buf, bytes maxBytes);
 i64 vex_os_file_pread_u8(i32 fd, VexSlice_u8 buf, bytes maxBytes, i64 offset);
