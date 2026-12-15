@@ -179,6 +179,12 @@ typedef struct VexSwitchCase {
     VexExpr **values;
     bytes     valueCount;
     bool      isDefault;
+    bool      isTypeCase;
+    VexStr    caseTypeName;
+    VexStr   *caseGenericArgs;
+    bytes     caseGenericArgCount;
+    bool      caseIsSlice;
+    VexStr    caseVarName;
     VexStmt **body;
     bytes     bodyCount;
     u32       line;
