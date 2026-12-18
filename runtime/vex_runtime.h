@@ -13,6 +13,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <os/lock.h>
+#endif
 #if defined(__APPLE__) || defined(__unix__)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -55,10 +58,15 @@ typedef char                utf8;
 typedef const char         *str;
 typedef const char         *string;
 typedef u32                 rgba8;
+typedef u8                  bit1;
+typedef u8                  bit2;
+typedef u8                  bit4;
 typedef u8                  bit8;
 typedef u16                 bit16;
 typedef u32                 bit32;
 typedef u64                 bit64;
+typedef i64                 fix64;
+typedef i128                fix128;
 
 #define VEX_BITCAST(DstType, expr) \
     __extension__ ({ \
@@ -100,6 +108,9 @@ typedef i32 vec4i __attribute__((ext_vector_type(4)));
 typedef u32 vec2u __attribute__((ext_vector_type(2)));
 typedef u32 vec3u __attribute__((ext_vector_type(3)));
 typedef u32 vec4u __attribute__((ext_vector_type(4)));
+typedef fix64 vec2q __attribute__((ext_vector_type(2)));
+typedef fix64 vec3q __attribute__((ext_vector_type(3)));
+typedef fix64 vec4q __attribute__((ext_vector_type(4)));
 
 /**
  * 2x2 single-precision column-major matrix.
@@ -149,14 +160,28 @@ typedef struct mat4d {
     vec4d col[4];
 } mat4d;
 
+typedef struct VexField VexField;
+
 /**
  * Runtime class metadata descriptor returned by Class.of(any).
- * @field name class name
- * @field size byte size of class instance
+ * @field name           class name
+ * @field size           byte size of class instance
+ * @field fields         array of public/internal struct field descriptors
+ * @field fieldCount     number of entries in fields
+ * @field functions      array of public method names declared on this class
+ * @field functionCount  number of entries in functions
+ * @field interfaces     array of adopted Owner::method interface names
+ * @field interfaceCount number of entries in interfaces
  */
 typedef struct VexClass {
-    string name;
-    bytes  size;
+    string                 name;
+    bytes                  size;
+    const VexField *const *fields;
+    bytes                  fieldCount;
+    const string          *functions;
+    bytes                  functionCount;
+    const string          *interfaces;
+    bytes                  interfaceCount;
 } VexClass;
 
 /**
@@ -191,6 +216,20 @@ typedef struct VexType {
     const VexClass *cls;
 } VexType;
 
+/**
+ * Runtime field metadata descriptor returned by Class.fields(cls).
+ * @field name    declared field name
+ * @field type    runtime VexType descriptor of the field
+ * @field offset  byte offset of the field inside the class data struct
+ * @field isFinal true when the field is declared #final
+ */
+struct VexField {
+    string         name;
+    const VexType *type;
+    bytes          offset;
+    bool           isFinal;
+};
+
 #define VEX_SLICE_TYPEDEF(ElemType, SliceName) \
     typedef struct SliceName { \
         ElemType *ptr; \
@@ -199,6 +238,7 @@ typedef struct VexType {
 
 VEX_SLICE_TYPEDEF(const VexType*, VexSlice_Type);
 VEX_SLICE_TYPEDEF(const VexClass*, VexSlice_Class);
+VEX_SLICE_TYPEDEF(const VexField*, VexSlice_Field);
 
 [[maybe_unused]] static const VexType VEX_TYPE_i8      = { 1u,  "i8",      sizeof(i8),            false, true,  nullptr };
 [[maybe_unused]] static const VexType VEX_TYPE_i16     = { 2u,  "i16",     sizeof(i16),           false, true,  nullptr };
@@ -248,6 +288,15 @@ VEX_SLICE_TYPEDEF(const VexClass*, VexSlice_Class);
 [[maybe_unused]] static const VexType VEX_TYPE_mat2d   = { 46u, "mat2d",   sizeof(mat2d),         false, true,  nullptr };
 [[maybe_unused]] static const VexType VEX_TYPE_mat3d   = { 47u, "mat3d",   sizeof(mat3d),         false, true,  nullptr };
 [[maybe_unused]] static const VexType VEX_TYPE_mat4d   = { 48u, "mat4d",   sizeof(mat4d),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_Field   = { 49u, "Field",   sizeof(const VexField*), false, false, nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bit1    = { 50u, "bit1",    sizeof(bit1),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bit4    = { 51u, "bit4",    sizeof(bit4),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_fix64   = { 52u, "fix64",   sizeof(fix64),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_fix128  = { 53u, "fix128",  sizeof(fix128),        false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bit2    = { 54u, "bit2",    sizeof(bit2),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec2q   = { 55u, "vec2q",   sizeof(vec2q),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec3q   = { 56u, "vec3q",   sizeof(vec3q),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec4q   = { 57u, "vec4q",   sizeof(vec4q),         false, true,  nullptr };
 
 static inline string VexType_name(const VexType *t)
 {
@@ -300,10 +349,18 @@ VEX_SLICE_TYPEDEF(bool, VexSlice_bool);
 VEX_SLICE_TYPEDEF(utf8, VexSlice_utf8);
 VEX_SLICE_TYPEDEF(string, VexSlice_string);
 VEX_SLICE_TYPEDEF(rgba8, VexSlice_rgba8);
+VEX_SLICE_TYPEDEF(bit1, VexSlice_bit1);
+VEX_SLICE_TYPEDEF(bit2, VexSlice_bit2);
+VEX_SLICE_TYPEDEF(bit4, VexSlice_bit4);
 VEX_SLICE_TYPEDEF(bit8, VexSlice_bit8);
 VEX_SLICE_TYPEDEF(bit16, VexSlice_bit16);
 VEX_SLICE_TYPEDEF(bit32, VexSlice_bit32);
 VEX_SLICE_TYPEDEF(bit64, VexSlice_bit64);
+VEX_SLICE_TYPEDEF(fix64, VexSlice_fix64);
+VEX_SLICE_TYPEDEF(fix128, VexSlice_fix128);
+VEX_SLICE_TYPEDEF(vec2q, VexSlice_vec2q);
+VEX_SLICE_TYPEDEF(vec3q, VexSlice_vec3q);
+VEX_SLICE_TYPEDEF(vec4q, VexSlice_vec4q);
 VEX_SLICE_TYPEDEF(VexColor, VexSlice_color);
 VEX_SLICE_TYPEDEF(VexAny, VexSlice_any);
 
@@ -648,11 +705,350 @@ VEX_SLICE_COPY_HELPER(bool, VexSlice_bool)
 VEX_SLICE_COPY_HELPER(utf8, VexSlice_utf8)
 VEX_SLICE_COPY_HELPER(string, VexSlice_string)
 VEX_SLICE_COPY_HELPER(rgba8, VexSlice_rgba8)
+VEX_SLICE_COPY_HELPER(bit1, VexSlice_bit1)
+VEX_SLICE_COPY_HELPER(bit2, VexSlice_bit2)
+VEX_SLICE_COPY_HELPER(bit4, VexSlice_bit4)
 VEX_SLICE_COPY_HELPER(bit8, VexSlice_bit8)
 VEX_SLICE_COPY_HELPER(bit16, VexSlice_bit16)
 VEX_SLICE_COPY_HELPER(bit32, VexSlice_bit32)
 VEX_SLICE_COPY_HELPER(bit64, VexSlice_bit64)
+VEX_SLICE_COPY_HELPER(fix64, VexSlice_fix64)
+VEX_SLICE_COPY_HELPER(fix128, VexSlice_fix128)
+VEX_SLICE_COPY_HELPER(vec2q, VexSlice_vec2q)
+VEX_SLICE_COPY_HELPER(vec3q, VexSlice_vec3q)
+VEX_SLICE_COPY_HELPER(vec4q, VexSlice_vec4q)
 VEX_SLICE_COPY_HELPER(VexColor, VexSlice_color)
+
+static inline fix64 vex_fix64_from_i64(i64 v)
+{
+    return (fix64)((u64) v << 32u);
+}
+
+static inline fix64 vex_fix64_from_f64(f64 v)
+{
+    f64 scaled = v * 4294967296.0;
+    return (fix64)(scaled >= 0.0 ? (scaled + 0.5) : (scaled - 0.5));
+}
+
+static inline f32 vex_fix64_to_f32(fix64 v)
+{
+    return (f32)((f64) v * (1.0 / 4294967296.0));
+}
+
+static inline f64 vex_fix64_to_f64(fix64 v)
+{
+    return (f64) v * (1.0 / 4294967296.0);
+}
+
+static inline i32 vex_fix64_to_i32(fix64 v)
+{
+    return (i32)(v >> 32);
+}
+
+static inline i64 vex_fix64_to_i64(fix64 v)
+{
+    return (i64)(v >> 32);
+}
+
+static inline fix64 vex_fix64_mul(fix64 a, fix64 b)
+{
+    return (fix64)(((i128) a * (i128) b) >> 32);
+}
+
+static inline fix64 vex_fix64_div(fix64 a, fix64 b, string file, u32 line)
+{
+    if (b == 0) {
+        fprintf(stderr, "[vex] %s:%u: fix64 division by zero\n", file ? file : "?", line);
+        abort();
+    }
+    return (fix64)(((i128) a << 32) / (i128) b);
+}
+
+static inline vec2q vex_vec2q_mul(vec2q a, vec2q b)
+{
+    return (vec2q){ vex_fix64_mul(a.x, b.x), vex_fix64_mul(a.y, b.y) };
+}
+
+static inline vec3q vex_vec3q_mul(vec3q a, vec3q b)
+{
+    return (vec3q){ vex_fix64_mul(a.x, b.x), vex_fix64_mul(a.y, b.y), vex_fix64_mul(a.z, b.z) };
+}
+
+static inline vec4q vex_vec4q_mul(vec4q a, vec4q b)
+{
+    return (vec4q){ vex_fix64_mul(a.x, b.x), vex_fix64_mul(a.y, b.y), vex_fix64_mul(a.z, b.z), vex_fix64_mul(a.w, b.w) };
+}
+
+static inline vec2q vex_vec2q_scale(vec2q a, fix64 s)
+{
+    return (vec2q){ vex_fix64_mul(a.x, s), vex_fix64_mul(a.y, s) };
+}
+
+static inline vec3q vex_vec3q_scale(vec3q a, fix64 s)
+{
+    return (vec3q){ vex_fix64_mul(a.x, s), vex_fix64_mul(a.y, s), vex_fix64_mul(a.z, s) };
+}
+
+static inline vec4q vex_vec4q_scale(vec4q a, fix64 s)
+{
+    return (vec4q){ vex_fix64_mul(a.x, s), vex_fix64_mul(a.y, s), vex_fix64_mul(a.z, s), vex_fix64_mul(a.w, s) };
+}
+
+static inline vec2f vex_vec2q_to_vec2f(vec2q v)
+{
+    return (vec2f){ vex_fix64_to_f32(v.x), vex_fix64_to_f32(v.y) };
+}
+
+static inline vec3f vex_vec3q_to_vec3f(vec3q v)
+{
+    return (vec3f){ vex_fix64_to_f32(v.x), vex_fix64_to_f32(v.y), vex_fix64_to_f32(v.z) };
+}
+
+static inline vec4f vex_vec4q_to_vec4f(vec4q v)
+{
+    return (vec4f){ vex_fix64_to_f32(v.x), vex_fix64_to_f32(v.y), vex_fix64_to_f32(v.z), vex_fix64_to_f32(v.w) };
+}
+
+static inline vec2d vex_vec2q_to_vec2d(vec2q v)
+{
+    return (vec2d){ vex_fix64_to_f64(v.x), vex_fix64_to_f64(v.y) };
+}
+
+static inline vec3d vex_vec3q_to_vec3d(vec3q v)
+{
+    return (vec3d){ vex_fix64_to_f64(v.x), vex_fix64_to_f64(v.y), vex_fix64_to_f64(v.z) };
+}
+
+static inline vec4d vex_vec4q_to_vec4d(vec4q v)
+{
+    return (vec4d){ vex_fix64_to_f64(v.x), vex_fix64_to_f64(v.y), vex_fix64_to_f64(v.z), vex_fix64_to_f64(v.w) };
+}
+
+static inline vec2q vex_vec2q_from_vec2f(vec2f v)
+{
+    return (vec2q){ vex_fix64_from_f64((f64) v.x), vex_fix64_from_f64((f64) v.y) };
+}
+
+static inline vec3q vex_vec3q_from_vec3f(vec3f v)
+{
+    return (vec3q){ vex_fix64_from_f64((f64) v.x), vex_fix64_from_f64((f64) v.y), vex_fix64_from_f64((f64) v.z) };
+}
+
+static inline vec4q vex_vec4q_from_vec4f(vec4f v)
+{
+    return (vec4q){ vex_fix64_from_f64((f64) v.x), vex_fix64_from_f64((f64) v.y), vex_fix64_from_f64((f64) v.z), vex_fix64_from_f64((f64) v.w) };
+}
+
+static inline vec2q vex_vec2q_from_vec2d(vec2d v)
+{
+    return (vec2q){ vex_fix64_from_f64(v.x), vex_fix64_from_f64(v.y) };
+}
+
+static inline vec3q vex_vec3q_from_vec3d(vec3d v)
+{
+    return (vec3q){ vex_fix64_from_f64(v.x), vex_fix64_from_f64(v.y), vex_fix64_from_f64(v.z) };
+}
+
+static inline vec4q vex_vec4q_from_vec4d(vec4d v)
+{
+    return (vec4q){ vex_fix64_from_f64(v.x), vex_fix64_from_f64(v.y), vex_fix64_from_f64(v.z), vex_fix64_from_f64(v.w) };
+}
+
+static inline vec2f vex_vec2q_rebase_f32(vec2q pos, vec2q origin)
+{
+    vec2q d = pos - origin;
+    return (vec2f){ (f32) ((f64) d.x * (1.0 / 4294967296.0)), (f32) ((f64) d.y * (1.0 / 4294967296.0)) };
+}
+
+static inline vec3f vex_vec3q_rebase_f32(vec3q pos, vec3q origin)
+{
+    vec3q d = pos - origin;
+    return (vec3f){ (f32) ((f64) d.x * (1.0 / 4294967296.0)), (f32) ((f64) d.y * (1.0 / 4294967296.0)), (f32) ((f64) d.z * (1.0 / 4294967296.0)) };
+}
+
+static inline vec4f vex_vec4q_rebase_f32(vec4q pos, vec4q origin)
+{
+    vec4q d = pos - origin;
+    return (vec4f){ (f32) ((f64) d.x * (1.0 / 4294967296.0)), (f32) ((f64) d.y * (1.0 / 4294967296.0)), (f32) ((f64) d.z * (1.0 / 4294967296.0)), (f32) ((f64) d.w * (1.0 / 4294967296.0)) };
+}
+
+static inline fix128 vex_fix128_from_i64(i64 v)
+{
+    return (fix128)((u128)(i128) v << 64u);
+}
+
+static inline fix128 vex_fix128_from_f64(f64 v)
+{
+    i64 whole = (i64) v;
+    f64 frac = v - (f64) whole;
+    if (frac < 0.0) {
+        whole = whole - 1;
+        frac = frac + 1.0;
+    }
+    u64 fracBits = (u64)(frac * 18446744073709551616.0);
+    return (fix128)(((u128)(u64) whole << 64u) | (u128) fracBits);
+}
+
+static inline f64 vex_fix128_to_f64(fix128 v)
+{
+    i64 whole = (i64)(v >> 64);
+    u64 fracBits = (u64) v;
+    return (f64) whole + ((f64) fracBits * (1.0 / 18446744073709551616.0));
+}
+
+static inline f32 vex_fix128_to_f32(fix128 v)
+{
+    return (f32) vex_fix128_to_f64(v);
+}
+
+static inline i64 vex_fix128_to_i64(fix128 v)
+{
+    return (i64)(v >> 64);
+}
+
+static inline i32 vex_fix128_to_i32(fix128 v)
+{
+    return (i32)(v >> 64);
+}
+
+static inline fix128 vex_fix128_mul(fix128 a, fix128 b)
+{
+    return vex_fix128_from_f64(vex_fix128_to_f64(a) * vex_fix128_to_f64(b));
+}
+
+static inline fix128 vex_fix128_div(fix128 a, fix128 b, string file, u32 line)
+{
+    if (b == 0) {
+        fprintf(stderr, "[vex] %s:%u: fix128 division by zero\n", file ? file : "?", line);
+        abort();
+    }
+    return vex_fix128_from_f64(vex_fix128_to_f64(a) / vex_fix128_to_f64(b));
+}
+
+static inline fn vex_varutf8_copy(u8 *dst, u16 *outLen, u32 cap, string src, string file, u32 line)
+{
+    bytes slen = src ? vex_str_len(src) : 0u;
+    if (slen > (bytes) cap) {
+        fprintf(stderr, "[vex] %s:%u: varutf8(%u) capacity exceeded (got %zu bytes)\n",
+                file ? file : "?", line, cap, slen);
+        abort();
+    }
+    if (slen > 0u) {
+        memcpy(dst, src, slen);
+    }
+    dst[slen] = 0u;
+    *outLen = (u16) slen;
+}
+
+static inline fn vex_varutf16_copy(u16 *dst, u16 *outLen, u32 cap, string src, string file, u32 line)
+{
+    bytes slen = src ? vex_str_len(src) : 0u;
+    bytes i = 0u;
+    u32 out = 0u;
+    while (i < slen) {
+        u8 b0 = (u8) src[i];
+        u32 cp = 0u;
+        if (b0 < 0x80u) {
+            cp = b0;
+            i = i + 1u;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1u < slen) {
+            cp = ((u32)(b0 & 0x1Fu) << 6u) | (u32)((u8) src[i + 1u] & 0x3Fu);
+            i = i + 2u;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < slen) {
+            cp = ((u32)(b0 & 0x0Fu) << 12u) | ((u32)((u8) src[i + 1u] & 0x3Fu) << 6u) |
+                 (u32)((u8) src[i + 2u] & 0x3Fu);
+            i = i + 3u;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3u < slen) {
+            cp = ((u32)(b0 & 0x07u) << 18u) | ((u32)((u8) src[i + 1u] & 0x3Fu) << 12u) |
+                 ((u32)((u8) src[i + 2u] & 0x3Fu) << 6u) | (u32)((u8) src[i + 3u] & 0x3Fu);
+            i = i + 4u;
+        } else {
+            cp = 0xFFFDu;
+            i = i + 1u;
+        }
+        if (cp <= 0xFFFFu) {
+            if (out >= cap) {
+                fprintf(stderr, "[vex] %s:%u: varutf16(%u) capacity exceeded\n", file ? file : "?", line, cap);
+                abort();
+            }
+            dst[out] = (u16) cp;
+            out = out + 1u;
+        } else {
+            if (out + 2u > cap) {
+                fprintf(stderr, "[vex] %s:%u: varutf16(%u) capacity exceeded\n", file ? file : "?", line, cap);
+                abort();
+            }
+            u32 adj = cp - 0x10000u;
+            dst[out] = (u16)(0xD800u | (adj >> 10u));
+            dst[out + 1u] = (u16)(0xDC00u | (adj & 0x3FFu));
+            out = out + 2u;
+        }
+    }
+    dst[out] = 0u;
+    *outLen = (u16) out;
+}
+
+static inline string vex_varutf16_to_string(VexArena *arena, const u16 *src, u16 len)
+{
+    if (!src || len == 0u) {
+        return "";
+    }
+    bytes maxBytes = (bytes) len * 3u + 1u;
+    u8 *buf = (u8*) vex_slice_alloc_raw(arena, 1u, maxBytes);
+    bytes pos = 0u;
+    for (u16 i = 0u; i < len; i++) {
+        u32 cp = src[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu && (u16)(i + 1u) < len) {
+            u32 lo = src[i + 1u];
+            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10u) | (lo - 0xDC00u));
+                i = (u16)(i + 1u);
+            }
+        }
+        if (cp < 0x80u) {
+            buf[pos] = (u8) cp;
+            pos = pos + 1u;
+        } else if (cp < 0x800u) {
+            buf[pos] = (u8)(0xC0u | (cp >> 6u));
+            buf[pos + 1u] = (u8)(0x80u | (cp & 0x3Fu));
+            pos = pos + 2u;
+        } else if (cp < 0x10000u) {
+            buf[pos] = (u8)(0xE0u | (cp >> 12u));
+            buf[pos + 1u] = (u8)(0x80u | ((cp >> 6u) & 0x3Fu));
+            buf[pos + 2u] = (u8)(0x80u | (cp & 0x3Fu));
+            pos = pos + 3u;
+        } else {
+            buf[pos] = (u8)(0xF0u | (cp >> 18u));
+            buf[pos + 1u] = (u8)(0x80u | ((cp >> 12u) & 0x3Fu));
+            buf[pos + 2u] = (u8)(0x80u | ((cp >> 6u) & 0x3Fu));
+            buf[pos + 3u] = (u8)(0x80u | (cp & 0x3Fu));
+            pos = pos + 4u;
+        }
+    }
+    buf[pos] = 0u;
+    return (string) buf;
+}
+
+static inline VexSlice_utf8 vex_str_view_slice(string s, i64 start, i64 end, string file, u32 line)
+{
+    bytes slen = s ? vex_str_len(s) : 0u;
+    if (start < 0 || end < start || (bytes) end > slen) {
+        fprintf(stderr, "[vex] %s:%u: utf8[] substring view [%lld, %lld] out of bounds (len=%zu)\n",
+                file ? file : "?", line, (long long) start, (long long) end, slen);
+        abort();
+    }
+    return (VexSlice_utf8){ (utf8*)(s + start), (bytes)(end - start) };
+}
+
+static inline VexSlice_utf8 vex_varutf8_view_slice(const u8 *data, u16 len, i64 start, i64 end, string file, u32 line)
+{
+    if (start < 0 || end < start || (u64) end > (u64) len) {
+        fprintf(stderr, "[vex] %s:%u: varutf8 substring view [%lld, %lld] out of bounds (len=%u)\n",
+                file ? file : "?", line, (long long) start, (long long) end, (u32) len);
+        abort();
+    }
+    return (VexSlice_utf8){ (utf8*)(data + start), (bytes)(end - start) };
+}
 VEX_SLICE_COPY_HELPER(VexAny, VexSlice_any)
 
 VexColor vex_color_from_rgba8(u32 hex);
@@ -668,6 +1064,65 @@ static inline const VexClass *VexClass_of(VexAny val)
 static inline string VexClass_name(const VexClass *cls)
 {
     return cls ? (*cls).name : "";
+}
+
+static inline VexSlice_Field VexClass_fields(const VexClass *cls)
+{
+    VexSlice_Field out;
+    if (!cls || !(*cls).fields || (*cls).fieldCount == 0u) {
+        out.ptr = nullptr;
+        out.len = 0u;
+        return out;
+    }
+    out.ptr = (const VexField**) (uintptr_t) (*cls).fields;
+    out.len = (*cls).fieldCount;
+    return out;
+}
+
+static inline VexSlice_string VexClass_functions(const VexClass *cls)
+{
+    VexSlice_string out;
+    if (!cls || !(*cls).functions || (*cls).functionCount == 0u) {
+        out.ptr = nullptr;
+        out.len = 0u;
+        return out;
+    }
+    out.ptr = (string*) (uintptr_t) (*cls).functions;
+    out.len = (*cls).functionCount;
+    return out;
+}
+
+static inline VexSlice_string VexClass_interfaces(const VexClass *cls)
+{
+    VexSlice_string out;
+    if (!cls || !(*cls).interfaces || (*cls).interfaceCount == 0u) {
+        out.ptr = nullptr;
+        out.len = 0u;
+        return out;
+    }
+    out.ptr = (string*) (uintptr_t) (*cls).interfaces;
+    out.len = (*cls).interfaceCount;
+    return out;
+}
+
+static inline string VexField_name(const VexField *f)
+{
+    return f ? (*f).name : "";
+}
+
+static inline const VexType *VexField_type(const VexField *f)
+{
+    return f ? (*f).type : nullptr;
+}
+
+static inline bytes VexField_offset(const VexField *f)
+{
+    return f ? (*f).offset : 0u;
+}
+
+static inline bool VexField_isFinal(const VexField *f)
+{
+    return f ? (*f).isFinal : false;
 }
 
 static inline VexAny vex_any_naked(void *ptr)
@@ -1508,6 +1963,27 @@ static inline string vex_string_parse_vec4u(VexArena *arena, vec4u v)
     return vex_string_copy_cstr(arena, tmp, n > 0 ? (bytes) n : 0u);
 }
 
+static inline string vex_string_parse_vec2q(VexArena *arena, vec2q v)
+{
+    char tmp[128];
+    int n = snprintf(tmp, sizeof(tmp), "[%.9g, %.9g]", vex_fix64_to_f64(v.x), vex_fix64_to_f64(v.y));
+    return vex_string_copy_cstr(arena, tmp, n > 0 ? (bytes) n : 0u);
+}
+
+static inline string vex_string_parse_vec3q(VexArena *arena, vec3q v)
+{
+    char tmp[192];
+    int n = snprintf(tmp, sizeof(tmp), "[%.9g, %.9g, %.9g]", vex_fix64_to_f64(v.x), vex_fix64_to_f64(v.y), vex_fix64_to_f64(v.z));
+    return vex_string_copy_cstr(arena, tmp, n > 0 ? (bytes) n : 0u);
+}
+
+static inline string vex_string_parse_vec4q(VexArena *arena, vec4q v)
+{
+    char tmp[256];
+    int n = snprintf(tmp, sizeof(tmp), "[%.9g, %.9g, %.9g, %.9g]", vex_fix64_to_f64(v.x), vex_fix64_to_f64(v.y), vex_fix64_to_f64(v.z), vex_fix64_to_f64(v.w));
+    return vex_string_copy_cstr(arena, tmp, n > 0 ? (bytes) n : 0u);
+}
+
 static inline string vex_string_parse_mat2f(VexArena *arena, mat2f m)
 {
     char tmp[192];
@@ -1604,6 +2080,9 @@ static inline string vex_string_parse_mat4d(VexArena *arena, mat4d m)
     vec2u: vex_string_parse_vec2u, \
     vec3u: vex_string_parse_vec3u, \
     vec4u: vex_string_parse_vec4u, \
+    vec2q: vex_string_parse_vec2q, \
+    vec3q: vex_string_parse_vec3q, \
+    vec4q: vex_string_parse_vec4q, \
     mat2f: vex_string_parse_mat2f, \
     mat3f: vex_string_parse_mat3f, \
     mat4f: vex_string_parse_mat4f, \
@@ -1966,6 +2445,37 @@ static inline void vex_transient_free(u64 handle)
 }
 
 /**
+ * Zero-initializable hybrid spin-then-park lock backing sync<T>.
+ * Zero initialization ({0}) is the unlocked state so sync<T> remains
+ * a stack #primitive with no deconstruct() lifecycle.
+ */
+#if defined(__APPLE__)
+typedef struct VexSyncLock {
+    os_unfair_lock raw;
+} VexSyncLock;
+#elif defined(_WIN32)
+typedef struct VexSyncLock {
+    void *ptr;
+} VexSyncLock;
+#else
+typedef struct VexSyncLock {
+    _Atomic u32 state;
+} VexSyncLock;
+#endif
+
+/**
+ * Acquires a VexSyncLock using a short bounded spin followed by OS-level parking.
+ * @param lock pointer to the VexSyncLock to acquire
+ */
+void vex_sync_lock(VexSyncLock *lock);
+
+/**
+ * Releases a VexSyncLock and wakes a parked waiter if contended.
+ * @param lock pointer to the VexSyncLock to release
+ */
+void vex_sync_unlock(VexSyncLock *lock);
+
+/**
  * Chunk callback invoked by vex_parallel_dispatch across CPU worker lanes.
  * @param startGid inclusive starting invocation index
  * @param endGid   exclusive ending invocation index
@@ -1994,5 +2504,7 @@ u32 vex_parallel_cpu_lanes(void);
  * @param ud    opaque user context
  */
 void vex_parallel_dispatch(u32 total, VexParallelChunkFn fnPtr, void *ud);
+
+#include "vex_relational.h"
 
 #endif
