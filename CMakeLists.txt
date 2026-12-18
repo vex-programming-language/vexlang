@@ -14,6 +14,7 @@ add_library(vex_rt STATIC
     runtime/vex_arm64_enc.c
     runtime/vex_jit_arm64.c
     runtime/vex_macho_arm64.c
+    runtime/vex_relational.c
 )
 target_include_directories(vex_rt PUBLIC runtime)
 target_compile_options(vex_rt PRIVATE -Os -Wall -Wextra -Wpedantic)
@@ -108,3 +109,15 @@ add_executable(vexc
 target_include_directories(vexc PRIVATE compiler/c23 runtime)
 target_link_libraries(vexc PRIVATE vex_front vex_rt)
 target_compile_options(vexc PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(vex-lsp
+    lsp/lsp_json.c
+    lsp/lsp_server.c
+    lsp/vex_lsp_main.c
+)
+target_include_directories(vex-lsp PRIVATE lsp)
+target_link_libraries(vex-lsp PRIVATE vex_front)
+target_compile_options(vex-lsp PRIVATE -Os -Wall -Wextra -Wpedantic)
+if(APPLE)
+    target_link_options(vex-lsp PRIVATE -Wl,-dead_strip)
+endif()
