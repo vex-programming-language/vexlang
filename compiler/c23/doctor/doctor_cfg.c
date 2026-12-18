@@ -445,7 +445,7 @@ bytes VexDoctor_addSlot(VexDocMethodCtx *mc, VexStr name, VexStr typeName,
     (*sl).typeName = typeName;
     (*sl).isSlice = isSlice;
     (*sl).isString = !isSlice && VexStr_equalsC(typeName, "string");
-    (*sl).isFloat = !isSlice && (vex_prim_is_float(typeName) || vex_prim_is_vec(typeName) || vex_prim_is_mat(typeName));
+    (*sl).isFloat = !isSlice && (vex_prim_is_float(typeName) || vex_prim_is_fixed(typeName) || vex_prim_is_vec(typeName) || vex_prim_is_mat(typeName));
     (*sl).isSelfField = isSelfField;
     (*sl).isHandle = VexDoctor_isClassHandleType((*mc).ov, typeName, isSlice);
     (*sl).isNotNull = isNotNull;
@@ -456,14 +456,18 @@ bytes VexDoctor_addSlot(VexDocMethodCtx *mc, VexStr name, VexStr typeName,
                     (VexStr_equalsC(typeName, "maybe") || VexStr_equalsC(typeName, "Maybe"));
     (*sl).isSync = !isSlice &&
                    (VexStr_equalsC(typeName, "sync") || VexStr_equalsC(typeName, "Sync"));
+    (*sl).isSecure = !isSlice &&
+                     (VexStr_equalsC(typeName, "secure") ||
+                      VexStr_equalsC(typeName, "Secure"));
+    (*sl).isTransient = !isSlice &&
+                        (VexStr_equalsC(typeName, "transient") ||
+                         VexStr_equalsC(typeName, "Transient"));
     (*sl).isOwnedAlloc = !isSlice && !isSelfField &&
                          ((*sl).isLocalArray ||
                           VexStr_equalsC(typeName, "virtual") ||
                           VexStr_equalsC(typeName, "Virtual") ||
-                          VexStr_equalsC(typeName, "secure") ||
-                          VexStr_equalsC(typeName, "Secure") ||
-                          VexStr_equalsC(typeName, "transient") ||
-                          VexStr_equalsC(typeName, "Transient"));
+                          (*sl).isSecure ||
+                          (*sl).isTransient);
     if (!isSlice && !isSelfField) {
         readonly VexFile *ccls = vex_overseer_find_class((*mc).ov, typeName);
         if (ccls && (*ccls).isCloseable) {
@@ -1685,6 +1689,7 @@ bool VexDoctor_isFloatOrVecExpr(readonly VexDocMethodCtx *mc, readonly VexExpr *
         case VEX_EXPR_CAST:
             return !(*e).as.cast.isSlice &&
                    (vex_prim_is_float((*e).as.cast.typeName) ||
+                    vex_prim_is_fixed((*e).as.cast.typeName) ||
                     vex_prim_is_vec((*e).as.cast.typeName) ||
                     vex_prim_is_mat((*e).as.cast.typeName));
         case VEX_EXPR_UNARY:
