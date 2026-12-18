@@ -57,6 +57,7 @@ typedef struct SubstrateFieldLayout {
  * bool  isRecursive      - true when call graph contains a cycle reachable from this method
  * bool  hasUnboundedHeap - true when loop or dynamic-sized allocation occurs
  * bool  isHotcode        - true when method carries #hotcode
+ * bool  isColdcode       - true when method carries #coldcode
  * u8    visitState       - internal DFS state (0 = unvisited, 1 = active, 2 = done)
  */
 typedef struct SubstrateMethodFootprint {
@@ -72,6 +73,7 @@ typedef struct SubstrateMethodFootprint {
     bool   isRecursive;
     bool   hasUnboundedHeap;
     bool   isHotcode;
+    bool   isColdcode;
     u8     visitState;
 } SubstrateMethodFootprint;
 
