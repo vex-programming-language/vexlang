@@ -210,9 +210,15 @@ static bool vex_vm_is_unsigned_type(string t)
     return vex_str_eq(t, "u8") || vex_str_eq(t, "u16") ||
            vex_str_eq(t, "u32") || vex_str_eq(t, "u64") ||
            vex_str_eq(t, "u128") || vex_str_eq(t, "bytes") ||
-           vex_str_eq(t, "bit8") || vex_str_eq(t, "bit16") ||
-           vex_str_eq(t, "bit32") || vex_str_eq(t, "bit64") ||
-           vex_str_eq(t, "rgba8");
+           vex_str_eq(t, "bit1") || vex_str_eq(t, "bit2") ||
+           vex_str_eq(t, "bit4") || vex_str_eq(t, "bit8") ||
+           vex_str_eq(t, "bit16") || vex_str_eq(t, "bit32") ||
+           vex_str_eq(t, "bit64") || vex_str_eq(t, "rgba8");
+}
+
+static bool vex_vm_is_fix64_type(string t)
+{
+    return t && vex_str_eq(t, "fix64");
 }
 
 static bool vex_vm_is_bool_type(string t)
@@ -371,7 +377,8 @@ static bytes vex_vm_type_size_bytes(string t, bool isSlice)
         return sizeof(VexVmSliceVal);
     }
     if (vex_str_eq(t, "i8") || vex_str_eq(t, "u8") || vex_str_eq(t, "bool") ||
-        vex_str_eq(t, "utf8") || vex_str_eq(t, "bit8")) {
+        vex_str_eq(t, "utf8") || vex_str_eq(t, "bit1") || vex_str_eq(t, "bit2") ||
+        vex_str_eq(t, "bit4") || vex_str_eq(t, "bit8")) {
         return 1u;
     }
     if (vex_str_eq(t, "i16") || vex_str_eq(t, "u16") || vex_str_eq(t, "f16") ||
@@ -459,12 +466,17 @@ static u8 vex_vm_verify_kind(const VexVmUnit *unit, const VexVmMethod *cm, u16 r
     }
     if (vex_str_eq(tn, "i8") || vex_str_eq(tn, "i16") || vex_str_eq(tn, "i32") ||
         vex_str_eq(tn, "i64") || vex_str_eq(tn, "i128") || vex_str_eq(tn, "char") ||
-        vex_str_eq(tn, "enum")) {
+        vex_str_eq(tn, "enum") || vex_str_eq(tn, "fix64") || vex_str_eq(tn, "fix128")) {
         return 0u;
     }
     if (vex_str_eq(tn, "color") || vex_str_eq(tn, "any") ||
         vex_str_eq(tn, "vec2f") || vex_str_eq(tn, "vec3f") || vex_str_eq(tn, "vec4f") ||
-        vex_str_eq(tn, "mat2f") || vex_str_eq(tn, "mat3f") || vex_str_eq(tn, "mat4f")) {
+        vex_str_eq(tn, "vec2d") || vex_str_eq(tn, "vec3d") || vex_str_eq(tn, "vec4d") ||
+        vex_str_eq(tn, "vec2i") || vex_str_eq(tn, "vec3i") || vex_str_eq(tn, "vec4i") ||
+        vex_str_eq(tn, "vec2u") || vex_str_eq(tn, "vec3u") || vex_str_eq(tn, "vec4u") ||
+        vex_str_eq(tn, "vec2q") || vex_str_eq(tn, "vec3q") || vex_str_eq(tn, "vec4q") ||
+        vex_str_eq(tn, "mat2f") || vex_str_eq(tn, "mat3f") || vex_str_eq(tn, "mat4f") ||
+        vex_str_eq(tn, "mat2d") || vex_str_eq(tn, "mat3d") || vex_str_eq(tn, "mat4d")) {
         return 7u;
     }
     return 5u;
@@ -1413,6 +1425,8 @@ fn vex_vm_exec_print_val(const VexVmUnit *unit, const VexVmMethod *cm, u16 reg, 
         fputs(v.s ? v.s : "", stdout);
     } else if (vex_vm_is_bool_type(tn)) {
         fputs(v.b ? "true" : "false", stdout);
+    } else if (vex_vm_is_fix64_type(tn)) {
+        fprintf(stdout, "%.15g", vex_fix64_to_f64(v.i));
     } else if (vex_vm_is_float_type(tn)) {
         fprintf(stdout, "%.15g", v.f);
     } else if (vex_vm_is_unsigned_type(tn)) {
@@ -1429,6 +1443,35 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
     string objName = vex_vm_name_str((*t).unit, (*ins).a);
     string methName = vex_vm_name_str((*t).unit, (*ins).b);
     memset(outDst, 0, sizeof(VexVmVal));
+
+    if (vex_str_eq(objName, "Relational")) {
+        if (vex_str_eq(methName, "define") && argc >= 2u) {
+            string key = args[0].s ? args[0].s : "";
+            (*outDst).b = vex_rel_define(key, args[1].u, "");
+            return true;
+        }
+        if (vex_str_eq(methName, "get") && argc >= 1u) {
+            string key = args[0].s ? args[0].s : "";
+            (*outDst).u = vex_rel_get(key);
+            return true;
+        }
+        if (vex_str_eq(methName, "set") && argc >= 2u) {
+            string key = args[0].s ? args[0].s : "";
+            (*outDst).b = vex_rel_set(key, args[1].u);
+            return true;
+        }
+        if (vex_str_eq(methName, "has") && argc >= 1u) {
+            string key = args[0].s ? args[0].s : "";
+            (*outDst).b = vex_rel_has(key);
+            return true;
+        }
+        if (vex_str_eq(methName, "fields") && argc >= 1u) {
+            string tn = args[0].s ? args[0].s : "";
+            (*outDst).s = vex_rel_fields(tn);
+            return true;
+        }
+        return true;
+    }
 
     if (vex_str_eq(objName, "Console")) {
         if (!vex_vm_check_cap_gate(t, VEX_CAP_IO, "Console")) {
@@ -2822,7 +2865,37 @@ fn vex_vm_do_cast(const VexVmUnit *unit, const VexVmMethod *cm,
     bool srcF = vex_vm_is_float_type(st);
     bool dstU = vex_vm_is_unsigned_type(dt);
     bool srcU = vex_vm_is_unsigned_type(st);
+    bool dstQ = vex_vm_is_fix64_type(dt);
+    bool srcQ = vex_vm_is_fix64_type(st);
 
+    if (dstQ && !srcQ) {
+        if (srcF) {
+            (*outDst).i = vex_fix64_from_f64(srcVal.f);
+        } else if (srcU) {
+            (*outDst).i = vex_fix64_from_i64((i64) srcVal.u);
+        } else {
+            (*outDst).i = vex_fix64_from_i64(srcVal.i);
+        }
+        return;
+    }
+    if (srcQ && !dstQ) {
+        if (dstF) {
+            f64 fv = vex_fix64_to_f64(srcVal.i);
+            (*outDst).f = vex_str_eq(dt, "f32") ? (f64) ((f32) fv) : fv;
+            return;
+        }
+        if (vex_vm_is_bool_type(dt)) {
+            (*outDst).b = (srcVal.i != 0);
+            return;
+        }
+        i64 whole = vex_fix64_to_i64(srcVal.i);
+        if (dstU) {
+            (*outDst).u = (u64) whole;
+        } else {
+            (*outDst).i = whole;
+        }
+        return;
+    }
     if (dstF) {
         f64 fv = srcF ? srcVal.f : (srcU ? (f64) srcVal.u : (f64) srcVal.i);
         (*outDst).f = vex_str_eq(dt, "f32") ? (f64) ((f32) fv) : fv;
@@ -2830,7 +2903,13 @@ fn vex_vm_do_cast(const VexVmUnit *unit, const VexVmMethod *cm,
     }
     if (dstU) {
         u64 uv = srcF ? (u64) srcVal.f : srcVal.u;
-        if (vex_str_eq(dt, "u8") || vex_str_eq(dt, "bit8")) {
+        if (vex_str_eq(dt, "bit1")) {
+            uv = uv & 1u;
+        } else if (vex_str_eq(dt, "bit2")) {
+            uv = uv & 3u;
+        } else if (vex_str_eq(dt, "bit4")) {
+            uv = uv & 15u;
+        } else if (vex_str_eq(dt, "u8") || vex_str_eq(dt, "bit8")) {
             uv = (u64) ((u8) uv);
         } else if (vex_str_eq(dt, "u16") || vex_str_eq(dt, "bit16")) {
             uv = (u64) ((u16) uv);
@@ -3108,7 +3187,10 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
 
             case VEX_OP_MUL_VAL:
                 if (dst < regCount && a < regCount && b < regCount) {
-                    if (vex_vm_reg_is_float(unit, method, dst) || vex_vm_reg_is_float(unit, method, a)) {
+                    if (vex_vm_is_fix64_type(vex_vm_reg_type_name(unit, method, dst)) ||
+                        vex_vm_is_fix64_type(vex_vm_reg_type_name(unit, method, a))) {
+                        regs[dst].i = vex_fix64_mul(regs[a].i, regs[b].i);
+                    } else if (vex_vm_reg_is_float(unit, method, dst) || vex_vm_reg_is_float(unit, method, a)) {
                         regs[dst].f = vex_vm_val_as_f64(unit, method, a, regs[a]) *
                                       vex_vm_val_as_f64(unit, method, b, regs[b]);
                     } else if (vex_vm_reg_is_unsigned(unit, method, dst)) {
@@ -3128,7 +3210,10 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                     if (needCheck) {
                         vex_vm_method_loc(unit, method, pc, (*t).sourceTag, &locFile, &locLine, nullptr);
                     }
-                    if (vex_vm_reg_is_float(unit, method, dst) || vex_vm_reg_is_float(unit, method, a)) {
+                    if (vex_vm_is_fix64_type(vex_vm_reg_type_name(unit, method, dst)) ||
+                        vex_vm_is_fix64_type(vex_vm_reg_type_name(unit, method, a))) {
+                        regs[dst].i = vex_fix64_div(regs[a].i, regs[b].i, locFile, locLine);
+                    } else if (vex_vm_reg_is_float(unit, method, dst) || vex_vm_reg_is_float(unit, method, a)) {
                         f64 fa = vex_vm_val_as_f64(unit, method, a, regs[a]);
                         f64 fb = vex_vm_val_as_f64(unit, method, b, regs[b]);
                         regs[dst].f = needCheck
@@ -3329,6 +3414,14 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                         regs[dst].u = vex_vm_f64_to_bits(regs[a].f);
                     } else {
                         regs[dst] = regs[a];
+                        string dt = vex_vm_reg_type_name(unit, method, dst);
+                        if (vex_str_eq(dt, "bit1")) {
+                            regs[dst].u = regs[dst].u & 1u;
+                        } else if (vex_str_eq(dt, "bit2")) {
+                            regs[dst].u = regs[dst].u & 3u;
+                        } else if (vex_str_eq(dt, "bit4")) {
+                            regs[dst].u = regs[dst].u & 15u;
+                        }
                     }
                 }
                 break;
