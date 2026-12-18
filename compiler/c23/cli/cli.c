@@ -12,9 +12,16 @@
 #include "vex_vm_host.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#endif
 
 
 static bool VexCli_compileSourceAdapter(const char *src, size_t srcLen, const char *virtualName,
@@ -99,6 +106,7 @@ static bool VexCli_isBuiltinSkip(VexStr name)
 {
     return VexStr_equalsC(name, "Class") ||
            VexStr_equalsC(name, "Type") ||
+           VexStr_equalsC(name, "Field") ||
            VexStr_equalsC(name, "Console") ||
            VexStr_equalsC(name, "System") ||
            VexStr_equalsC(name, "Range") ||
@@ -569,9 +577,214 @@ static bool VexCli_compileObj(VexCompilerArena *arena, string srcPath, string hd
     return true;
 }
 
+static string VexCli_detectExePath(VexCompilerArena *arena)
+{
+    char raw[PATH_MAX];
+    memset(raw, 0, sizeof(raw));
+#if defined(__APPLE__)
+    uint32_t sz = (uint32_t) sizeof(raw);
+    if (_NSGetExecutablePath(raw, &sz) != 0) {
+        return nullptr;
+    }
+    char resolved[PATH_MAX];
+    if (realpath(raw, resolved) != nullptr) {
+        return VexCli_dupStr(arena, resolved);
+    }
+    return VexCli_dupStr(arena, raw);
+#elif defined(_WIN32)
+    DWORD n = GetModuleFileNameA(NULL, raw, (DWORD) sizeof(raw));
+    if (n == 0u || n >= (DWORD) sizeof(raw)) {
+        return nullptr;
+    }
+    return VexCli_dupStr(arena, raw);
+#else
+    ssize_t n = readlink("/proc/self/exe", raw, sizeof(raw) - 1u);
+    if (n <= 0) {
+        return nullptr;
+    }
+    raw[n] = '\0';
+    char resolved[PATH_MAX];
+    if (realpath(raw, resolved) != nullptr) {
+        return VexCli_dupStr(arena, resolved);
+    }
+    return VexCli_dupStr(arena, raw);
+#endif
+}
+
+/**
+ * Detects the active macOS SDK root without invoking clang.
+ * @param arena compiler arena for path duplication
+ * @return SDK path string, or nullptr if not found
+ */
+static string VexCli_detectMacSdk(VexCompilerArena *arena)
+{
+    string envSdk = getenv("SDKROOT");
+    if (envSdk && envSdk[0] != '\0' && VexCli_fileExists(envSdk)) {
+        return VexCli_dupStr(arena, envSdk);
+    }
+    static readonly string knownSdks[] = {
+        "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+    };
+    for (bytes i = 0u; i < sizeof(knownSdks) / sizeof(knownSdks[0]); i++) {
+        if (VexCli_fileExists(knownSdks[i])) {
+            return knownSdks[i];
+        }
+    }
+    FILE *pipe = popen("xcrun --show-sdk-path 2>/dev/null", "r");
+    if (!pipe) {
+        return nullptr;
+    }
+    char buf[PATH_MAX];
+    memset(buf, 0, sizeof(buf));
+    char *line = fgets(buf, (i32) sizeof(buf), pipe);
+    (discard) pclose(pipe);
+    if (!line) {
+        return nullptr;
+    }
+    bytes len = strlen(buf);
+    while (len > 0u && (buf[len - 1u] == '\n' || buf[len - 1u] == '\r')) {
+        buf[len - 1u] = '\0';
+        len = len - 1u;
+    }
+    if (len == 0u || !VexCli_fileExists(buf)) {
+        return nullptr;
+    }
+    return VexCli_dupStr(arena, buf);
+}
+
+static string VexCli_detectVexHome(VexCompilerArena *arena)
+{
+    string envHome = getenv("VEX_HOME");
+    if (envHome && envHome[0] != '\0') {
+        return VexCli_dupStr(arena, envHome);
+    }
+    string exePath = VexCli_detectExePath(arena);
+    if (!exePath) {
+        return nullptr;
+    }
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", exePath);
+    for (bytes step = 0u; step < 6u; step++) {
+        char *sl = strrchr(dir, '/');
+        char *bs = strrchr(dir, '\\');
+        if (bs && (!sl || bs > sl)) {
+            sl = bs;
+        }
+        if (!sl) {
+            break;
+        }
+        if (sl == dir) {
+            dir[1] = '\0';
+        } else {
+            *sl = '\0';
+        }
+        char probeCore[PATH_MAX];
+        char probeRt[PATH_MAX];
+        char probeRt2[PATH_MAX];
+        snprintf(probeCore, sizeof(probeCore), "%s/core/lang/Console.vex", dir);
+        snprintf(probeRt, sizeof(probeRt), "%s/language/runtime/vex_runtime.h", dir);
+        snprintf(probeRt2, sizeof(probeRt2), "%s/runtime/vex_runtime.h", dir);
+        if (VexCli_fileExists(probeCore) && (VexCli_fileExists(probeRt) || VexCli_fileExists(probeRt2))) {
+            return VexCli_dupStr(arena, dir);
+        }
+        if (dir[0] == '/' && dir[1] == '\0') {
+            break;
+        }
+    }
+    return nullptr;
+}
+
+static i32 VexCli_runInstall(VexCompilerArena *arena)
+{
+    string exePath = VexCli_detectExePath(arena);
+    if (!exePath) {
+        fprintf(stderr, "vexc: could not locate own executable path\n");
+        return 1;
+    }
+#if defined(_WIN32)
+    char exeDir[PATH_MAX];
+    snprintf(exeDir, sizeof(exeDir), "%s", exePath);
+    char *sl = strrchr(exeDir, '\\');
+    if (!sl) {
+        sl = strrchr(exeDir, '/');
+    }
+    if (!sl) {
+        fprintf(stderr, "vexc: invalid executable directory\n");
+        return 1;
+    }
+    *sl = '\0';
+    HKEY hKey = NULL;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, "Environment", 0, KEY_READ | KEY_WRITE, &hKey) != ERROR_SUCCESS) {
+        fprintf(stderr, "vexc: failed to open HKCU\\Environment registry key\n");
+        return 1;
+    }
+    char curPath[32768];
+    DWORD curLen = (DWORD) sizeof(curPath);
+    DWORD regType = REG_EXPAND_SZ;
+    if (RegQueryValueExA(hKey, "Path", NULL, &regType, (LPBYTE) curPath, &curLen) != ERROR_SUCCESS) {
+        curPath[0] = '\0';
+    }
+    if (strstr(curPath, exeDir) == nullptr) {
+        char nextPath[32768];
+        if (curPath[0] != '\0') {
+            snprintf(nextPath, sizeof(nextPath), "%s;%s", curPath, exeDir);
+        } else {
+            snprintf(nextPath, sizeof(nextPath), "%s", exeDir);
+        }
+        RegSetValueExA(hKey, "Path", 0, REG_EXPAND_SZ, (const BYTE *) nextPath, (DWORD) strlen(nextPath) + 1u);
+        SendMessageTimeoutA(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM) "Environment", SMTO_ABORTIFHUNG, 3000, NULL);
+        printf("vexc: added '%s' to user PATH (open a new terminal to use 'vexc')\n", exeDir);
+    } else {
+        printf("vexc: '%s' is already on user PATH\n", exeDir);
+    }
+    RegCloseKey(hKey);
+    return 0;
+#else
+    string home = getenv("HOME");
+    if (!home || home[0] == '\0') {
+        fprintf(stderr, "vexc: HOME environment variable is not set\n");
+        return 1;
+    }
+    char binDir[PATH_MAX];
+    char linkPath[PATH_MAX];
+    snprintf(binDir, sizeof(binDir), "%s/.local/bin", home);
+    snprintf(linkPath, sizeof(linkPath), "%s/vexc", binDir);
+    VexCli_mkdirRecursive(binDir);
+    (discard) unlink(linkPath);
+    if (symlink(exePath, linkPath) != 0) {
+        fprintf(stderr, "vexc: failed to link '%s' -> '%s'\n", linkPath, exePath);
+        return 1;
+    }
+    string pathEnv = getenv("PATH");
+    bool inPath = (pathEnv != nullptr) && (strstr(pathEnv, binDir) != nullptr);
+    if (!inPath) {
+        char rcPath[PATH_MAX];
+#if defined(__APPLE__)
+        snprintf(rcPath, sizeof(rcPath), "%s/.zshrc", home);
+#else
+        snprintf(rcPath, sizeof(rcPath), "%s/.bashrc", home);
+#endif
+        bytes rcLen = 0u;
+        char *rcBuf = VexCli_readFile(arena, rcPath, &rcLen);
+        bool alreadyInRc = (rcBuf != nullptr) && (strstr(rcBuf, ".local/bin") != nullptr);
+        if (!alreadyInRc) {
+            FILE *fp = fopen(rcPath, "ab");
+            if (fp) {
+                fprintf(fp, "\nexport PATH=\"$HOME/.local/bin:$PATH\"\n");
+                fclose(fp);
+                printf("vexc: added ~/.local/bin to '%s'\n", rcPath);
+            }
+        }
+    }
+    printf("vexc: installed '%s' -> '%s'\n", linkPath, exePath);
+    return 0;
+#endif
+}
+
 i32 VexCli_run(int argc, char **argv)
 {
-    if (argc < 3) {
+    if (argc < 2) {
         VexCli_printUsage();
         return 1;
     }
@@ -583,6 +796,16 @@ i32 VexCli_run(int argc, char **argv)
     }
 
     string cmd = argv[1];
+    if (strcmp(cmd, "install") == 0) {
+        i32 rc = VexCli_runInstall(&arena);
+        VexCompilerArena_destroy(&arena);
+        return rc;
+    }
+    if (argc < 3) {
+        VexCli_printUsage();
+        VexCompilerArena_destroy(&arena);
+        return 1;
+    }
 
     if (strcmp(cmd, "lex") == 0) {
         bytes srcLen = 0u;
@@ -923,6 +1146,38 @@ i32 VexCli_run(int argc, char **argv)
         return ok ? 0 : 1;
     }
 
+    if (strcmp(cmd, "obj") == 0) {
+        string vexcPath = nullptr;
+        string outPath = nullptr;
+        bool untrusted = false;
+        const char *extras[32];
+        const char *searchDirs[32];
+        uint32_t extraCount = 0u;
+        uint32_t searchDirCount = 0u;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+                outPath = argv[++i];
+            } else if (strcmp(argv[i], "--untrusted") == 0) {
+                untrusted = true;
+            } else if (strncmp(argv[i], "--load=", 7) == 0 && extraCount < 32u) {
+                extras[extraCount++] = argv[i] + 7;
+            } else if (strcmp(argv[i], "-L") == 0 && i + 1 < argc && searchDirCount < 32u) {
+                searchDirs[searchDirCount++] = argv[++i];
+            } else if (!vexcPath) {
+                vexcPath = argv[i];
+            }
+        }
+        if (!vexcPath || !outPath) {
+            fprintf(stderr, "usage: vexc obj <file.vexc> -o <out.o> [--load=<dep.vexc>] [-L <dir>]\n");
+            VexCompilerArena_destroy(&arena);
+            return 1;
+        }
+        bool ok = vex_macho_emit_obj_file_ex(vexcPath, outPath, untrusted,
+                                             extras, extraCount, searchDirs, searchDirCount);
+        VexCompilerArena_destroy(&arena);
+        return ok ? 0 : 1;
+    }
+
     if (strcmp(cmd, "vm") == 0) {
         string vexcPath = nullptr;
         uint64_t enabledCaps = VEX_CAP_ALL;
@@ -998,10 +1253,27 @@ i32 VexCli_run(int argc, char **argv)
     string outArg = nullptr;
     string emitDir = nullptr;
     string objDir = nullptr;
+    string vexHome = VexCli_detectVexHome(&arena);
     string runtimeDir = VexCli_fileExists("language/runtime/vex_runtime.h")
                             ? "language/runtime"
                             : (VexCli_fileExists("../language/runtime/vex_runtime.h")
                                ? "../language/runtime" : "runtime");
+    if (vexHome) {
+        char rtCand[PATH_MAX];
+        snprintf(rtCand, sizeof(rtCand), "%s/language/runtime/vex_runtime.h", vexHome);
+        if (VexCli_fileExists(rtCand)) {
+            char rtDirBuf[PATH_MAX];
+            snprintf(rtDirBuf, sizeof(rtDirBuf), "%s/language/runtime", vexHome);
+            runtimeDir = VexCli_dupStr(&arena, rtDirBuf);
+        } else {
+            snprintf(rtCand, sizeof(rtCand), "%s/runtime/vex_runtime.h", vexHome);
+            if (VexCli_fileExists(rtCand)) {
+                char rtDirBuf[PATH_MAX];
+                snprintf(rtDirBuf, sizeof(rtDirBuf), "%s/runtime", vexHome);
+                runtimeDir = VexCli_dupStr(&arena, rtDirBuf);
+            }
+        }
+    }
     bool isDebug = false;
     bool isSanitize = false;
     bool isLib = false;
@@ -1011,6 +1283,7 @@ i32 VexCli_run(int argc, char **argv)
     bool isForceMetal = false;
     bool showSubstrate = (strcmp(cmd, "footprint") == 0);
     bool stripDocs = false;
+    bool isNative = false;
 
     VexStrVec stdlibDirs;
     VexStrVec incDirs;
@@ -1092,6 +1365,8 @@ i32 VexCli_run(int argc, char **argv)
                 showSubstrate = true;
             } else if (strcmp(arg, "--strip-docs") == 0) {
                 stripDocs = true;
+            } else if (strcmp(arg, "--native") == 0) {
+                isNative = true;
             } else if (strcmp(arg, "--strict") == 0 || strcmp(arg, "-Werror") == 0) {
                 vex_check_set_strict(true);
             } else {
@@ -1104,6 +1379,41 @@ i32 VexCli_run(int argc, char **argv)
         }
     }
 
+    if (vexHome) {
+        if (!VexStrVec_contains(&stdlibDirs, vexHome)) {
+            VexStrVec_push(&arena, &stdlibDirs, vexHome);
+        }
+        char volDir[PATH_MAX];
+        snprintf(volDir, sizeof(volDir), "%s/volatile", vexHome);
+        char volProbe[PATH_MAX];
+        snprintf(volProbe, sizeof(volProbe), "%s/volatile/manifest.vex", vexHome);
+        if (VexCli_fileExists(volProbe)) {
+            string volDup = VexCli_dupStr(&arena, volDir);
+            if (!VexStrVec_contains(&stdlibDirs, volDup)) {
+                VexStrVec_push(&arena, &stdlibDirs, volDup);
+            }
+        }
+        char coreInc[PATH_MAX];
+        snprintf(coreInc, sizeof(coreInc), "%s/core", vexHome);
+        char coreProbe[PATH_MAX];
+        snprintf(coreProbe, sizeof(coreProbe), "%s/core/lang/Console.vex", vexHome);
+        if (VexCli_fileExists(coreProbe)) {
+            string coreIncDup = VexCli_dupStr(&arena, coreInc);
+            if (!VexStrVec_contains(&incDirs, coreIncDup)) {
+                VexStrVec_push(&arena, &incDirs, coreIncDup);
+            }
+        }
+        char shimInc[PATH_MAX];
+        snprintf(shimInc, sizeof(shimInc), "%s/volatile/shim", vexHome);
+        char shimProbe[PATH_MAX];
+        snprintf(shimProbe, sizeof(shimProbe), "%s/volatile/shim/tty_os.c", vexHome);
+        if (VexCli_fileExists(shimProbe)) {
+            string shimIncDup = VexCli_dupStr(&arena, shimInc);
+            if (!VexStrVec_contains(&incDirs, shimIncDup)) {
+                VexStrVec_push(&arena, &incDirs, shimIncDup);
+            }
+        }
+    }
     if (stdlibDirs.count == 0u) {
         string defStdlib = "core";
         if (VexCli_fileExists("core/lang/Console.vex")) {
@@ -1114,10 +1424,6 @@ i32 VexCli_run(int argc, char **argv)
             defStdlib = "language/vex";
         }
         VexStrVec_push(&arena, &stdlibDirs, defStdlib);
-    }
-    string vexHomeEnv = getenv("VEX_HOME");
-    if (vexHomeEnv && vexHomeEnv[0] != '\0' && !VexStrVec_contains(&stdlibDirs, vexHomeEnv)) {
-        VexStrVec_push(&arena, &stdlibDirs, vexHomeEnv);
     }
 
     if (inputPaths.count == 0u) {
@@ -1239,6 +1545,64 @@ i32 VexCli_run(int argc, char **argv)
                             }
                         }
                     }
+                } else if (VexCli_strEndsWithC(imp.path, ".rs")) {
+                    string resolvedRs = nullptr;
+                    if (!VexCli_resolveVexcPath(&arena, path, &stdlibDirs, imp.path, &resolvedRs)) {
+                        fprintf(stderr, "%s:%u:1: error: [RUSTC]: cannot resolve Rust extern '%.*s'\n",
+                                path, (u32)(imp.line), (i32) imp.path.len, imp.path.data);
+                        ok = false;
+                    } else {
+                        string rustOutDir = objDir ? objDir : "build/obj";
+                        VexCli_mkdirRecursive(rustOutDir);
+                        string base = strrchr(resolvedRs, '/');
+                        base = base ? (base + 1) : resolvedRs;
+                        string dot = strrchr(base, '.');
+                        bytes stemLen = dot ? (bytes) (dot - base) : strlen(base);
+                        char outDynBuf[1024];
+                        snprintf(outDynBuf, sizeof(outDynBuf), "%s/libvex_rs_%.*s.dylib",
+                                 rustOutDir, (i32) stemLen, base);
+                        string outDyn = VexCli_dupStr(&arena, outDynBuf);
+                        string rustcBin = "rustc";
+                        if (VexCli_fileExists("/opt/homebrew/bin/rustc")) {
+                            rustcBin = "/opt/homebrew/bin/rustc";
+                        } else if (VexCli_fileExists("/usr/local/bin/rustc")) {
+                            rustcBin = "/usr/local/bin/rustc";
+                        }
+                        char *const rsArgs[] = {
+                            (char *) rustcBin, "--crate-type=cdylib", "-C", "opt-level=2",
+                            (char *) resolvedRs, "-o", (char *) outDyn, nullptr
+                        };
+                        i32 rsRc = VexCli_execExact(rsArgs);
+                        if (rsRc != 0) {
+                            fprintf(stderr, "%s:%u:1: error: [RUSTC]: failed to compile Rust cdylib '%s' (exit %d)\n",
+                                    path, (u32)(imp.line), resolvedRs, (i32) rsRc);
+                            ok = false;
+                        } else {
+                            if (!VexStrVec_contains(&dynLibs, outDyn)) {
+                                VexStrVec_push(&arena, &dynLibs, outDyn);
+                            }
+                            if (!VexStrVec_contains(&dynDirs, rustOutDir)) {
+                                VexStrVec_push(&arena, &dynDirs, rustOutDir);
+                            }
+                        }
+                    }
+                } else if (VexCli_strEndsWithC(imp.path, ".framework")) {
+                    bytes flen = imp.path.len - 10u;
+                    string fstart = imp.path.data;
+                    for (bytes fi2 = 0u; fi2 < flen; fi2++) {
+                        if (imp.path.data[fi2] == '/') {
+                            fstart = imp.path.data + fi2 + 1u;
+                        }
+                    }
+                    bytes nameLen = (bytes) ((imp.path.data + flen) - fstart);
+                    if (nameLen > 0u) {
+                        char *fbuf = (char *) VexCompilerArena_alloc(&arena, nameLen + 1u);
+                        memcpy(fbuf, fstart, nameLen);
+                        fbuf[nameLen] = '\0';
+                        if (!VexStrVec_contains(&frameworks, fbuf)) {
+                            VexStrVec_push(&arena, &frameworks, fbuf);
+                        }
+                    }
                 }
                 continue;
             }
@@ -1267,6 +1631,7 @@ i32 VexCli_run(int argc, char **argv)
         }
     }
 
+    bytes userFileCount = fileCount;
     if (ok) {
         static readonly string preludeNames[] = {
             "Primitive", "AnnotationTarget", "AnnotationRetention", "Annotation", "Array", "Atomic", "Coexist", "Final", "Future",
@@ -1426,6 +1791,130 @@ i32 VexCli_run(int argc, char **argv)
         if (ok) {
             printf("vexc: emitted C23 for %zu file(s) into '%s'\n", fileCount, dir);
         }
+    } else if (ok && isNative && !isLib && !isDylib && (strcmp(cmd, "build") == 0 || strcmp(cmd, "run") == 0)) {
+        string bin = outArg ? outArg : "build/vex_out";
+        string oDir = objDir ? objDir : "build/obj/native_arm64";
+        VexCli_mkdirRecursive(oDir);
+        string binSlash = strrchr(bin, '/');
+        if (binSlash && binSlash > bin) {
+            bytes dirLen = (bytes) (binSlash - bin);
+            char *binParent = (char *) VexCompilerArena_alloc(&arena, dirLen + 1u);
+            memcpy(binParent, bin, dirLen);
+            binParent[dirLen] = '\0';
+            VexCli_mkdirRecursive(binParent);
+        }
+        char mainVexcBuf[1024];
+        string mainVexc = nullptr;
+        if (files[0].isFromVexc) {
+            mainVexc = inputPaths.items[0];
+        } else {
+            VexCompUnit unit;
+            snprintf(mainVexcBuf, sizeof(mainVexcBuf), "%s/native_main.vexc", oDir);
+            ok = vex_compactor_pack_file(&arena, &overseer, &mir, &files[0], &unit) &&
+                 vex_compactor_write_file(&arena, &unit, mainVexcBuf);
+            mainVexc = VexCli_dupStr(&arena, mainVexcBuf);
+        }
+        const char *extras[32];
+        uint32_t extraCount = 0u;
+        for (bytes vi = 0u; vi < vexcTab.count && extraCount < 32u; vi++) {
+            if (mainVexc && strcmp(vexcTab.paths[vi], mainVexc) == 0) {
+                continue;
+            }
+            extras[extraCount++] = vexcTab.paths[vi];
+        }
+        for (bytes fi = 1u; fi < userFileCount && ok && extraCount < 32u; fi++) {
+            if (VexCli_isBuiltinSkip(files[fi].className) ||
+                files[fi].isManifest ||
+                files[fi].isFromVexc ||
+                (files[fi].isDocument && files[fi].className.len == 0u)) {
+                continue;
+            }
+            VexCompUnit depUnit;
+            char depVexcBuf[1024];
+            snprintf(depVexcBuf, sizeof(depVexcBuf), "%s/native_dep_%zu.vexc", oDir, fi);
+            if (!vex_compactor_pack_file(&arena, &overseer, &mir, &files[fi], &depUnit) ||
+                !vex_compactor_write_file(&arena, &depUnit, depVexcBuf)) {
+                ok = false;
+                break;
+            }
+            extras[extraCount++] = VexCli_dupStr(&arena, depVexcBuf);
+        }
+        char objPathBuf[1024];
+        snprintf(objPathBuf, sizeof(objPathBuf), "%s/native_main.o", oDir);
+        if (ok) {
+            ok = vex_macho_emit_obj_file_ex(mainVexc, objPathBuf, false,
+                                            extras, extraCount,
+                                            stdlibDirs.items, (uint32_t) stdlibDirs.count);
+        }
+        if (ok) {
+#if defined(__APPLE__) && defined(__aarch64__)
+            string sdkPath = VexCli_detectMacSdk(&arena);
+            if (!sdkPath) {
+                fprintf(stderr, "vexc: native arm64 link failed: macOS SDK not found (set SDKROOT)\n");
+                ok = false;
+            } else {
+                VexStrVec ldArgs;
+                memset(&ldArgs, 0, sizeof(VexStrVec));
+                VexStrVec_push(&arena, &ldArgs, "/usr/bin/ld");
+                VexStrVec_push(&arena, &ldArgs, "-arch");
+                VexStrVec_push(&arena, &ldArgs, "arm64");
+                VexStrVec_push(&arena, &ldArgs, "-platform_version");
+                VexStrVec_push(&arena, &ldArgs, "macos");
+                VexStrVec_push(&arena, &ldArgs, "14.0.0");
+                VexStrVec_push(&arena, &ldArgs, "14.0.0");
+                VexStrVec_push(&arena, &ldArgs, "-syslibroot");
+                VexStrVec_push(&arena, &ldArgs, sdkPath);
+                VexStrVec_push(&arena, &ldArgs, "-o");
+                VexStrVec_push(&arena, &ldArgs, VexCli_safePathArg(&arena, bin));
+                VexStrVec_push(&arena, &ldArgs, VexCli_safePathArg(&arena, objPathBuf));
+                for (bytes i = 0u; i < dynLibs.count; i++) {
+                    VexStrVec_push(&arena, &ldArgs, VexCli_safePathArg(&arena, dynLibs.items[i]));
+                }
+                if (dynLibs.count > 0u) {
+                    VexStrVec_push(&arena, &ldArgs, "-rpath");
+                    VexStrVec_push(&arena, &ldArgs, "@executable_path");
+                    for (bytes i = 0u; i < dynDirs.count; i++) {
+                        VexStrVec_push(&arena, &ldArgs, "-rpath");
+                        VexStrVec_push(&arena, &ldArgs, dynDirs.items[i]);
+                    }
+                }
+                VexStrVec_push(&arena, &ldArgs, "-lSystem");
+                for (bytes i = 0u; i < linkLibs.count; i++) {
+                    char lbuf[256];
+                    snprintf(lbuf, sizeof(lbuf), "-l%s", linkLibs.items[i]);
+                    VexStrVec_push(&arena, &ldArgs, VexCli_dupStr(&arena, lbuf));
+                }
+                for (bytes i = 0u; i < frameworks.count; i++) {
+                    VexStrVec_push(&arena, &ldArgs, "-framework");
+                    VexStrVec_push(&arena, &ldArgs, frameworks.items[i]);
+                }
+                VexStrVec_push(&arena, &ldArgs, nullptr);
+                i32 rc = VexCli_execExact((char *const *) ldArgs.items);
+                if (rc != 0) {
+                    vex_err_cli_link_failed_exit((i32)(rc));
+                    ok = false;
+                } else if (strcmp(cmd, "run") == 0) {
+                    string runExe = strchr(bin, '/') ? bin : VexCli_safePathArg(&arena, bin);
+                    if (!strchr(runExe, '/')) {
+                        bytes blen = strlen(runExe);
+                        char *rel = (char*) VexCompilerArena_alloc(&arena, blen + 3u);
+                        rel[0] = '.';
+                        rel[1] = '/';
+                        memcpy(rel + 2, runExe, blen + 1u);
+                        runExe = rel;
+                    }
+                    char *const runArgs[] = { (char*) runExe, nullptr };
+                    i32 runRc = VexCli_execExact(runArgs);
+                    ok = (runRc == 0);
+                } else {
+                    printf("vexc: built '%s' (native arm64, zero-clang)\n", bin);
+                }
+            }
+#else
+            fprintf(stderr, "vexc: --native direct ARM64 linking requires macOS arm64\n");
+            ok = false;
+#endif
+        }
     } else if (ok && (strcmp(cmd, "build") == 0 || strcmp(cmd, "run") == 0)) {
         string defaultBin = isDylib
                                 ? "build/libvex.dylib"
@@ -1480,19 +1969,38 @@ i32 VexCli_run(int argc, char **argv)
                 }
             }
 
-            if (ok && !isDylib && vexcTab.count > 0u) {
+            if (ok && !isDylib) {
                 bool hasOsShim = false;
+                bool hasTtyShim = false;
                 for (bytes ci = 0u; ci < ccFiles.count; ci++) {
                     if (VexCli_endsWith(ccFiles.items[ci], "vex_os_shim.c")) {
                         hasOsShim = true;
-                        break;
+                    }
+                    if (VexCli_endsWith(ccFiles.items[ci], "tty_os.c")) {
+                        hasTtyShim = true;
                     }
                 }
                 if (!hasOsShim) {
-                    char osSrc[1024];
+                    char osSrc[PATH_MAX];
                     snprintf(osSrc, sizeof(osSrc), "%s/vex_os_shim.c", runtimeDir);
                     if (VexCli_fileExists(osSrc)) {
                         VexStrVec_push(&arena, &ccFiles, VexCli_dupStr(&arena, osSrc));
+                    }
+                }
+                if (!hasTtyShim && vexHome) {
+                    bool usesTui = false;
+                    for (bytes fi = 0u; fi < fileCount; fi++) {
+                        if (VexStr_equalsC(files[fi].className, "TerminalTypewriter")) {
+                            usesTui = true;
+                            break;
+                        }
+                    }
+                    if (usesTui) {
+                        char ttySrc[PATH_MAX];
+                        snprintf(ttySrc, sizeof(ttySrc), "%s/volatile/shim/tty_os.c", vexHome);
+                        if (VexCli_fileExists(ttySrc)) {
+                            VexStrVec_push(&arena, &ccFiles, VexCli_dupStr(&arena, ttySrc));
+                        }
                     }
                 }
             }
