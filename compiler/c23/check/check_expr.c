@@ -186,7 +186,7 @@ static VexStr VexCheck_closestField(readonly VexFile *cls, VexStr target)
     return best;
 }
 
-static bytes VexCheck_strLitByteLen(VexStr raw)
+bytes VexCheck_strLitByteLen(VexStr raw)
 {
     if (raw.len < 2u) {
         return 0u;
@@ -347,18 +347,30 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                 vex_err_hot_cannot_allocate_block_inside_hotcode((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*(*e).as.index.object).as.lit.data, (bytes)((i32) (*(*e).as.index.object).as.lit.len)));
                 (*sc).hadError = true;
             }
+            if (isBlockAlloc && (*e).as.index.genericArgCount > 0u) {
+                VexStr allocName = (*(*e).as.index.object).as.lit;
+                VexCheck_checkGenericArity(sc, allocName, (*e).as.index.genericArgCount, (*e).line, (*e).col);
+                VexCheck_checkGenericBounds(sc, allocName, (*e).as.index.genericArgs,
+                                            (*e).as.index.genericArgCount, (*e).line, (*e).col);
+            }
             VexCheck_exprLiveness(sc, (*e).as.index.object);
-            VexCheck_exprLiveness(sc, (*e).as.index.index);
             if (!isBlockAlloc) {
                 VexInferredType ot = VexCheck_inferType(sc, (*e).as.index.object);
                 if (ot.isKnown && !ot.isSlice &&
-                    !VexStr_equalsC(ot.name, "string") && !VexCheck_isVecType(ot.name) &&
+                    !VexStr_equalsC(ot.name, "string") && !vex_prim_is_varutf(ot.name, nullptr, nullptr) &&
+                    !VexCheck_isVecType(ot.name) &&
                     !VexCheck_isPrimWrapperType(sc, ot.name)) {
                     vex_err_index_cannot_index_into_non_slice((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts(ot.name.data, (bytes)((i32) ot.name.len)));
                     (*sc).hadError = true;
                 }
             }
+            bool prevInIdx = (*sc).inIndexExpr;
+            if (!isBlockAlloc) {
+                (*sc).inIndexExpr = true;
+            }
+            VexCheck_exprLiveness(sc, (*e).as.index.index);
             VexInferredType it = VexCheck_inferType(sc, (*e).as.index.index);
+            (*sc).inIndexExpr = prevInIdx;
             if (it.isKnown && (it.isSlice || (!VexCheck_isIntType(it.name) &&
                                               !VexStr_equalsC(it.name, "int_lit") &&
                                               !VexStr_equalsC(it.name, "utf8")))) {
@@ -387,11 +399,12 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
             VexCheck_exprLiveness(sc, (*e).as.slice.end);
             VexInferredType ot = VexCheck_inferType(sc, (*e).as.slice.object);
             if (ot.isKnown && !ot.isSlice && !VexStr_equalsC(ot.name, "string") &&
+                !vex_prim_is_varutf8(ot.name, nullptr) &&
                 !VexCheck_isPrimWrapperType(sc, ot.name)) {
                 vex_err_index_cannot_slice_non_slice_type((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts(ot.name.data, (bytes)((i32) ot.name.len)));
                 (*sc).hadError = true;
             }
-            if ((*sc).inHotcode && ot.isKnown && !ot.isSlice && VexStr_equalsC(ot.name, "string")) {
+            if ((*sc).inHotcode && !(*sc).expectUtf8ViewSlice && ot.isKnown && !ot.isSlice && VexStr_equalsC(ot.name, "string")) {
                 vex_err_hot_cannot_allocate_string_sub_slice((*sc).filename, (u32)((*e).line), (u32)((*e).col));
                 (*sc).hadError = true;
             }
@@ -443,6 +456,55 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                 (!(*e).as.cast.operand || (*(*e).as.cast.operand).kind != VEX_EXPR_CALL)) {
                 vex_err_discard_fn_can_only_discard_function((*sc).filename, (u32)((*e).line), (u32)((*e).col));
                 (*sc).hadError = true;
+            }
+            if (!(*e).as.cast.isDiscard && !(*e).as.cast.isAtomicCast && !(*e).as.cast.isSlice &&
+                vex_prim_is_bits((*e).as.cast.typeName) &&
+                (*e).as.cast.operand && (*(*e).as.cast.operand).kind == VEX_EXPR_INDEX) {
+                readonly VexExpr *idxE = (*e).as.cast.operand;
+                VexCheck_exprLiveness(sc, (*idxE).as.index.object);
+                VexInferredType bt = VexCheck_inferType(sc, (*idxE).as.index.object);
+                u32 baseBits = (bt.isKnown && !bt.isSlice) ? VexCheck_scalarBitLaneBits(bt.name) : 0u;
+                if (bt.isKnown && (bt.isSlice || baseBits == 0u)) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                      "[BIT-VIEW] bit-lane view (%.*s) requires a scalar primitive (integer or float), got %.*s%s",
+                                      (int)(*e).as.cast.typeName.len, (*e).as.cast.typeName.data,
+                                      (int)bt.name.len, bt.name.data, bt.isSlice ? "[]" : "");
+                    (*sc).hadError = true;
+                }
+                u32 laneW = VexCheck_bitLaneWidth((*e).as.cast.typeName);
+                if (baseBits > 0u && (laneW == 0u || laneW > baseBits || (baseBits % laneW) != 0u)) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                      "[BIT-VIEW] bit-lane width %u does not divide %u-bit scalar %.*s",
+                                      laneW, baseBits, (int)bt.name.len, bt.name.data);
+                    (*sc).hadError = true;
+                }
+                bool prevInIdx = (*sc).inIndexExpr;
+                (*sc).inIndexExpr = true;
+                VexCheck_exprLiveness(sc, (*idxE).as.index.index);
+                VexInferredType it = VexCheck_inferType(sc, (*idxE).as.index.index);
+                (*sc).inIndexExpr = prevInIdx;
+                if (it.isKnown && (it.isSlice || (!VexCheck_isIntType(it.name) &&
+                                                  !VexStr_equalsC(it.name, "int_lit") &&
+                                                  !VexStr_equalsC(it.name, "utf8")))) {
+                    vex_err_index_index_expression_must_integer_type((*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                                                     VexStr_fromParts(it.name.data, (bytes)((i32) it.name.len)),
+                                                                     it.isSlice ? "[]" : "");
+                    (*sc).hadError = true;
+                }
+                if (baseBits > 0u && laneW > 0u && (baseBits % laneW) == 0u) {
+                    u32 lanes = baseBits / laneW;
+                    i64 cIdx = 0;
+                    if (VexCheck_evalConstIntWithLast((*idxE).as.index.index, (i64)(lanes - 1u), &cIdx) &&
+                        (cIdx < 0 || cIdx >= (i64) lanes)) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                          "[BIT-VIEW] bit-lane index %lld out of bounds for %u-bit scalar divided into %u %.*s lanes (0..%u)",
+                                          (long long) cIdx, baseBits, lanes,
+                                          (int)(*e).as.cast.typeName.len, (*e).as.cast.typeName.data,
+                                          lanes - 1u);
+                        (*sc).hadError = true;
+                    }
+                }
+                break;
             }
             VexCheck_exprLivenessImpl(sc, (*e).as.cast.operand, false);
             if (!(*e).as.cast.isDiscard && !(*e).as.cast.isAtomicCast) {
@@ -531,7 +593,8 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
             readonly VexFile *ownerCls = VexCheck_findClass((*sc).files, (*sc).fileCount, fnOwner);
             if (ownerCls) {
                 if (!VexCheck_findMethod(ownerCls, fnTarget) &&
-                    !VexCheck_classHasExternFn(ownerCls, fnTarget) &&
+                    !vex_overseer_find_impl_method((*sc).overseer, ownerCls, fnTarget, nullptr) &&
+                    !(ownerCls == (*sc).currentFile && VexCheck_classHasExternFn(ownerCls, fnTarget)) &&
                     !VexCheck_isBuiltinIntrinsicMethod(fnOwner, fnTarget)) {
                     vex_err_method_unknown_method((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts(fnOwner.data, (bytes)((i32) fnOwner.len)), VexStr_fromParts(fnTarget.data, (bytes)((i32) fnTarget.len)));
                     (*sc).hadError = true;
@@ -571,6 +634,7 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
             lamSc.inHotcode = (*sc).inHotcode;
             lamSc.inDiscrete = (*sc).inDiscrete;
             lamSc.inCallCallee = false;
+            lamSc.inIndexExpr = false;
             lamSc.vars = nullptr;
             lamSc.count = 0u;
             lamSc.cap = 0u;
@@ -746,6 +810,7 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                     (VexStr_equalsC(calName, "Object") ||
                      VexStr_equalsC(calName, "Class") ||
                      VexStr_equalsC(calName, "Type") ||
+                     VexStr_equalsC(calName, "Field") ||
                      VexStr_equalsC(calName, "Function") ||
                      VexStr_equalsC(calName, "Console") ||
                      VexStr_equalsC(calName, "System") ||
@@ -906,6 +971,12 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                     } else if (VexStr_equalsC(objLit, "String") && VexStr_equalsC(fldLit, "parse")) {
                         vex_err_hot_cannot_call_allocating_string_parse((*sc).filename, (u32)((*e).line), (u32)((*e).col));
                         (*sc).hadError = true;
+                    } else if (VexStr_equalsC(objLit, "Relational")) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                          "%s:%u:%u: error: [HOT-CALLS-COLD]: cannot call #coldcode builtin 'Relational.%.*s' inside a #hotcode function\n",
+                                          (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                          (i32) fldLit.len, fldLit.data);
+                        (*sc).hadError = true;
                     }
                 }
             }
@@ -919,6 +990,7 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
             }
             if ((*e).as.call.callee) {
                 readonly VexFile *cls = nullptr;
+                bool isInstanceCall = false;
                 VexStr mname;
                 memset(&mname, 0, sizeof(VexStr));
                 if ((*(*e).as.call.callee).kind == VEX_EXPR_MEMBER) {
@@ -959,18 +1031,49 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                                 (*sc).hadError = true;
                             }
                         }
-                        if (!cls) {
+                        if (!cls && VexScope_find(sc, targetName) == nullptr) {
                             cls = VexCheck_findClass((*sc).files, (*sc).fileCount, targetName);
                         }
-                        if (cls && (*e).as.call.genericArgCount > 0u) {
+                        if (VexStr_equalsC(targetName, "Field") && VexStr_equalsC(mname, "get")) {
+                            if ((*e).as.call.genericArgCount != 1u) {
+                                vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                        "%s:%u:%u: error: [FIELD-GET]: Field.get<T>(obj, field) requires exactly 1 concrete type argument <T>\n",
+                                        (*sc).filename, (u32)((*e).line), (u32)((*e).col));
+                                (*sc).hadError = true;
+                            } else {
+                                VexStr fty = (*e).as.call.genericArgs[0];
+                                if (VexStr_equalsC(fty, "any") || VexStr_equalsC(fty, "void") || VexStr_equalsC(fty, "fn")) {
+                                    vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                            "%s:%u:%u: error: [FIELD-GET]: Field.get<%.*s> requires a concrete non-void type argument\n",
+                                            (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                            (i32) fty.len, fty.data);
+                                    (*sc).hadError = true;
+                                }
+                            }
+                        } else if (cls && (*e).as.call.genericArgCount > 0u) {
                             VexCheck_checkGenericArity(sc, (*cls).className, (*e).as.call.genericArgCount, (*e).line, (*e).col);
                             VexCheck_checkGenericBounds(sc, (*cls).className, (*e).as.call.genericArgs,
                                                         (*e).as.call.genericArgCount, (*e).line, (*e).col);
                         }
                     }
+                    if (!cls && obj) {
+                        bool isBuiltinStatic = ((*obj).kind == VEX_EXPR_IDENT) &&
+                                               VexCheck_isBuiltinIntrinsicClassName((*obj).as.lit);
+                        if (!isBuiltinStatic) {
+                            VexInferredType recvTy = VexCheck_inferType(sc, obj);
+                            if (recvTy.isKnown && !recvTy.isSlice && recvTy.name.len > 0u) {
+                                readonly VexFile *recvCls = VexCheck_findClass((*sc).files, (*sc).fileCount, recvTy.name);
+                                if (recvCls && !VexCheck_findField(sc, recvCls, mname)) {
+                                    cls = recvCls;
+                                    isInstanceCall = true;
+                                }
+                            }
+                        }
+                    }
                 } else if ((*(*e).as.call.callee).kind == VEX_EXPR_IDENT) {
                     VexStr calLit = (*(*e).as.call.callee).as.lit;
                     if (VexCheck_findMethod((*sc).currentFile, calLit) != nullptr ||
+                        vex_overseer_find_impl_method((*sc).overseer, (*sc).currentFile, calLit, nullptr) != nullptr ||
                         !VexCheck_classHasExternFn((*sc).currentFile, calLit)) {
                         cls = (*sc).currentFile;
                         mname = calLit;
@@ -979,15 +1082,64 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                 if (cls && mname.len > 0u) {
                     readonly VexFile *ownerCls = cls;
                     bool isAmbig = false;
-                    readonly VexMethod *m = VexCheck_findMethodOverloadEx(sc, ownerCls, mname,
-                                                                          (*e).as.call.args, (*e).as.call.argCount,
-                                                                          &isAmbig);
-                    for (u32 hop = 0u; !m && ownerCls && (*ownerCls).parentName.len > 0u && hop < 16u; hop++) {
-                        ownerCls = VexCheck_findClass((*sc).files, (*sc).fileCount, (*ownerCls).parentName);
-                        if (ownerCls) {
-                            m = VexCheck_findMethodOverloadEx(sc, ownerCls, mname,
-                                                              (*e).as.call.args, (*e).as.call.argCount,
-                                                              &isAmbig);
+                    readonly VexMethod *m = nullptr;
+                    if (isInstanceCall) {
+                        m = VexCheck_findInstanceMethodOverload(sc, ownerCls, mname,
+                                                                (*e).as.call.args, (*e).as.call.argCount,
+                                                                &isAmbig);
+                        if (!m) {
+                            readonly VexFile *implOwner = nullptr;
+                            readonly VexMethod *imp = vex_overseer_find_impl_method((*sc).overseer, cls, mname, &implOwner);
+                            if (imp && (*imp).hasSelf) {
+                                m = imp;
+                                if (implOwner) {
+                                    ownerCls = implOwner;
+                                }
+                            }
+                        }
+                        if (!m) {
+                            readonly VexFile *chk = cls;
+                            bool foundNonSelf = false;
+                            for (u32 hop = 0u; chk && hop < 16u; hop++) {
+                                for (bytes mi = 0u; mi < (*chk).methodCount; mi++) {
+                                    if (VexStr_equals((*chk).methods[mi].name, mname) && !(*chk).methods[mi].hasSelf) {
+                                        foundNonSelf = true;
+                                        break;
+                                    }
+                                }
+                                if (foundNonSelf || (*chk).parentName.len == 0u) {
+                                    break;
+                                }
+                                chk = VexCheck_findClass((*sc).files, (*sc).fileCount, (*chk).parentName);
+                            }
+                            if (foundNonSelf) {
+                                vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                                  "%s:%u:%u: error: [CHAIN-SELF]: method '%.*s.%.*s' does not take (self) as parameter 0 and cannot be called or chained on an instance\n",
+                                                  (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                                  (i32) (*cls).className.len, (*cls).className.data,
+                                                  (i32) mname.len, mname.data);
+                                (*sc).hadError = true;
+                                m = VexCheck_findMethod(cls, mname);
+                            }
+                        }
+                    } else {
+                        m = VexCheck_findMethodOverloadEx(sc, ownerCls, mname,
+                                                          (*e).as.call.args, (*e).as.call.argCount,
+                                                          &isAmbig);
+                        for (u32 hop = 0u; !m && ownerCls && (*ownerCls).parentName.len > 0u && hop < 16u; hop++) {
+                            ownerCls = VexCheck_findClass((*sc).files, (*sc).fileCount, (*ownerCls).parentName);
+                            if (ownerCls) {
+                                m = VexCheck_findMethodOverloadEx(sc, ownerCls, mname,
+                                                                  (*e).as.call.args, (*e).as.call.argCount,
+                                                                  &isAmbig);
+                            }
+                        }
+                        if (!m) {
+                            readonly VexFile *implOwner = nullptr;
+                            m = vex_overseer_find_impl_method((*sc).overseer, cls, mname, &implOwner);
+                            if (m && implOwner) {
+                                ownerCls = implOwner;
+                            }
                         }
                     }
                     if (isAmbig) {
@@ -995,7 +1147,7 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                         (*sc).hadError = true;
                     }
                     if (!m && (*(*e).as.call.callee).kind == VEX_EXPR_MEMBER &&
-                        !VexCheck_classHasExternFn(cls, mname) &&
+                        !(cls == (*sc).currentFile && VexCheck_classHasExternFn(cls, mname)) &&
                         !((*cls).enumCount > 0u && VexStr_equalsC(mname, "name")) &&
                         !(VexStr_equalsC((*cls).className, "Array") && VexStr_equalsC(mname, "copy")) &&
                         !VexCheck_isBuiltinIntrinsicMethod((*cls).className, mname) &&
@@ -1031,10 +1183,22 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                                 }
                             }
                         }
-                        if ((*sc).inHotcode && !(*m).isHotcode && !(*m).isIntrinsic && !(*m).isAbstract &&
-                            VexCheck_stmtsAllocate((*sc).files, (*sc).fileCount, ownerCls, (*m).body, (*m).bodyCount, 0u)) {
-                            vex_err_hot_cannot_call_allocating_method_inside((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*cls).className.data, (bytes)((i32) (*cls).className.len)), VexStr_fromParts((*m).name.data, (bytes)((i32) (*m).name.len)));
-                            (*sc).hadError = true;
+                        if ((*sc).inHotcode) {
+                            if ((*ownerCls).isColdcode || (*m).isColdcode ||
+                                (!(*m).isHotcode && !(*m).isIntrinsic && !(*m).isAbstract &&
+                                 VexCheck_stmtsCallCold((*sc).files, (*sc).fileCount, ownerCls, (*m).body, (*m).bodyCount, 0u))) {
+                                vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                                  "%s:%u:%u: error: [HOT-CALLS-COLD]: cannot call #coldcode method '%.*s.%.*s' inside a #hotcode function\n",
+                                                  (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                                  (i32) (*cls).className.len, (*cls).className.data,
+                                                  (i32) (*m).name.len, (*m).name.data);
+                                (*sc).hadError = true;
+                            }
+                            if (!(*m).isHotcode && !(*m).isIntrinsic && !(*m).isAbstract &&
+                                VexCheck_stmtsAllocate((*sc).files, (*sc).fileCount, ownerCls, (*m).body, (*m).bodyCount, 0u)) {
+                                vex_err_hot_cannot_call_allocating_method_inside((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*cls).className.data, (bytes)((i32) (*cls).className.len)), VexStr_fromParts((*m).name.data, (bytes)((i32) (*m).name.len)));
+                                (*sc).hadError = true;
+                            }
                         }
                         if (ownerCls != (*sc).currentFile) {
                             if ((*m).isPrivate) {
@@ -1046,19 +1210,22 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                                 (*sc).hadError = true;
                             }
                         }
-                        if (!(*m).isVariadic && (*e).as.call.argCount != (*m).paramCount) {
+                        bytes effectiveArgCount = (*e).as.call.argCount + (isInstanceCall && (*m).hasSelf ? 1u : 0u);
+                        if (!(*m).isVariadic && effectiveArgCount != (*m).paramCount) {
                             if ((*m).paramCount > 0u &&
                                 (*m).params[(*m).paramCount - 1u].isSlice &&
-                                (*e).as.call.argCount > (*m).paramCount) {
+                                effectiveArgCount > (*m).paramCount) {
                                 VexStr sliceTy = (*m).params[(*m).paramCount - 1u].typeName;
                                 vex_err_varargs_view_expects_view_parameter_not_unbundled((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*cls).className.data, (bytes)((i32) (*cls).className.len)), VexStr_fromParts((*m).name.data, (bytes)((i32) (*m).name.len)), VexStr_fromParts(sliceTy.data, (bytes)((i32) sliceTy.len)));
-                            } else {
-                                vex_err_arity_expects_argument_got_file_line_col((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*cls).className.data, (bytes)((i32) (*cls).className.len)), VexStr_fromParts((*m).name.data, (bytes)((i32) (*m).name.len)), (bytes)((*m).paramCount), (bytes)((*e).as.call.argCount));
+                            } else if (!(isInstanceCall && !(*m).hasSelf)) {
+                                bytes expectedDisp = (isInstanceCall && (*m).hasSelf && (*m).paramCount > 0u) ? ((*m).paramCount - 1u) : (*m).paramCount;
+                                vex_err_arity_expects_argument_got_file_line_col((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*cls).className.data, (bytes)((i32) (*cls).className.len)), VexStr_fromParts((*m).name.data, (bytes)((i32) (*m).name.len)), expectedDisp, (bytes)((*e).as.call.argCount));
                             }
                             (*sc).hadError = true;
                         } else if ((*m).isVariadic && (*m).paramCount > 0u &&
-                                   (*e).as.call.argCount + 1u < (*m).paramCount) {
-                            vex_err_arity_expects_least_argument_got((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*cls).className.data, (bytes)((i32) (*cls).className.len)), VexStr_fromParts((*m).name.data, (bytes)((i32) (*m).name.len)), (bytes)((*m).paramCount - 1u), (bytes)((*e).as.call.argCount));
+                                   effectiveArgCount + 1u < (*m).paramCount) {
+                            bytes expectedMin = (isInstanceCall && (*m).hasSelf && (*m).paramCount >= 2u) ? ((*m).paramCount - 2u) : ((*m).paramCount - 1u);
+                            vex_err_arity_expects_least_argument_got((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*cls).className.data, (bytes)((i32) (*cls).className.len)), VexStr_fromParts((*m).name.data, (bytes)((i32) (*m).name.len)), expectedMin, (bytes)((*e).as.call.argCount));
                             (*sc).hadError = true;
                         } else if ((*m).isVariadic && (*m).paramCount > 0u) {
                             u32 vmax = (*m).params[(*m).paramCount - 1u].variadicMax;
