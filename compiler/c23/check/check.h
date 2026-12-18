@@ -54,6 +54,8 @@ typedef struct VexScope {
     bool                  inHotcode;
     bool                  inDiscrete;
     bool                  inCallCallee;
+    bool                  inIndexExpr;
+    bool                  expectUtf8ViewSlice;
     VexLocalVar          *vars;
     bytes                 count;
     bytes                 cap;
@@ -137,6 +139,9 @@ bool VexCheck_evalConstInt(readonly VexExpr *e, i64 *outVal);
 bool VexCheck_evalConstIntUnwrap(readonly VexExpr *e, i64 *outVal);
 bool VexCheck_evalConstIntWithInits(readonly VexExpr *e, readonly VexForInitVar *inits,
                                            bytes initCount, i64 *outVal);
+bool VexCheck_evalConstIntWithLast(readonly VexExpr *e, i64 lastVal, i64 *outVal);
+u32 VexCheck_scalarBitLaneBits(VexStr ty);
+u32 VexCheck_bitLaneWidth(VexStr ty);
 bool VexCheck_exprHasSideEffect(readonly VexExpr *e);
 bool VexCheck_exprIsAtomic(readonly VexExpr *e);
 fn VexCheck_exprLiveness(VexScope *sc, readonly VexExpr *e);
@@ -151,6 +156,9 @@ readonly VexMethod *VexCheck_findMethodOverload(VexScope *sc, readonly VexFile *
 readonly VexMethod *VexCheck_findMethodOverloadEx(VexScope *sc, readonly VexFile *cls, VexStr name,
                                                          VexExpr *readonly *args, bytes argCount,
                                                          bool *outAmbiguous);
+readonly VexMethod *VexCheck_findInstanceMethodOverload(VexScope *sc, readonly VexFile *cls, VexStr name,
+                                                               VexExpr *readonly *args, bytes argCount,
+                                                               bool *outAmbiguous);
 readonly VexModuleVar *VexCheck_findModVar(readonly VexFile *cls, VexStr name);
 bool VexCheck_hasUnconditionalSelfRec(VexScope *sc, VexStr clsName, readonly VexMethod *selfMeth,
                                              VexStmt *readonly *stmts, bytes count);
@@ -170,6 +178,7 @@ bool VexCheck_isHandleType(readonly VexScope *sc, VexStr typeName, bool isSlice)
 bool VexCheck_isIntType(VexStr ty);
 bool VexCheck_isNonNullableScalar(VexStr ty);
 bool VexCheck_isPrimWrapperType(readonly VexScope *sc, VexStr ty);
+bool VexCheck_isReservedIdent(VexStr name);
 bool VexCheck_isReservedPrimitive(VexStr name);
 bool VexCheck_isScalarAtomicType(VexStr ty, bool isSlice);
 bool VexCheck_isSubclassOf(readonly VexScope *sc, VexStr subName, VexStr baseName);
@@ -184,6 +193,8 @@ fn VexCheck_onWarn(void);
 fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count);
 bool VexCheck_stmtsAllocate(readonly VexFile *files, bytes fileCount,
                                    readonly VexFile *cls, VexStmt *readonly *stmts, bytes count, u32 depth);
+bool VexCheck_stmtsCallCold(readonly VexFile *files, bytes fileCount,
+                                   readonly VexFile *cls, VexStmt *readonly *stmts, bytes count, u32 depth);
 bool VexCheck_stmtsAlwaysExit(VexScope *sc, VexStmt *readonly *stmts, bytes count, bool allowLoopCtrl);
 bool VexCheck_stmtsMutatesState(readonly VexFile *cls, VexStmt *readonly *stmts, bytes count);
 fn VexCheck_switchExhaustive(VexScope *sc, readonly VexStmt *s);
@@ -191,6 +202,7 @@ bool VexCheck_isCoexistType(VexStr ty);
 bool VexCheck_coexistAccepts(readonly VexScope *sc, const VexStr *arms, bytes armCount, VexInferredType src);
 bool VexCheck_resolveExprGenericArgs(VexScope *sc, readonly VexExpr *e, const VexStr **outArgs, bytes *outCount);
 bool VexCheck_typesCompatible(readonly VexScope *sc, VexStr dstTy, bool dstSlice, VexInferredType src);
+bytes VexCheck_strLitByteLen(VexStr raw);
 fn VexScope_add(VexScope *sc, VexStr name, VexStr typeName, bool isSlice,
                        bool isFinal, bool isAtomic, bool isNotNull, bool isNullKnown,
                        u32 groupId, u32 line);
