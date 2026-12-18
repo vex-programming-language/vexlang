@@ -6,10 +6,7 @@ readonly KeywordRule GRAMMAR_KEYWORDS[] = {
     { "struct",      TOK_KW_STRUCT,      KW_FLAG_DECL     },
     { "internal",    TOK_KW_INTERNAL,    KW_FLAG_MODIFIER },
     { "private",     TOK_KW_PRIVATE,     KW_FLAG_MODIFIER },
-    { "atomic",      TOK_KW_ATOMIC,      KW_FLAG_MODIFIER },
     { "construct",   TOK_KW_CONSTRUCT,   KW_FLAG_DECL     },
-    { "deconstruct", TOK_KW_DECONSTRUCT, KW_FLAG_DECL     },
-    { "extern",      TOK_KW_EXTERN,      KW_FLAG_MODIFIER },
     { "fn",          TOK_KW_FN,          KW_FLAG_DECL     },
     { "self",        TOK_KW_SELF,        KW_FLAG_LITERAL  },
     { "return",      TOK_KW_RETURN,      KW_FLAG_STMT     },
@@ -19,12 +16,8 @@ readonly KeywordRule GRAMMAR_KEYWORDS[] = {
     { "for",         TOK_KW_FOR,         KW_FLAG_STMT     },
     { "switch",      TOK_KW_SWITCH,      KW_FLAG_STMT     },
     { "case",        TOK_KW_CASE,        KW_FLAG_STMT     },
-    { "default",     TOK_KW_DEFAULT,     KW_FLAG_STMT     },
     { "break",       TOK_KW_BREAK,       KW_FLAG_STMT     },
-    { "continue",    TOK_KW_CONTINUE,    KW_FLAG_STMT     },
-    { "true",        TOK_KW_TRUE,        KW_FLAG_LITERAL  },
-    { "false",       TOK_KW_FALSE,       KW_FLAG_LITERAL  },
-    { "null",        TOK_KW_NULL,        KW_FLAG_LITERAL  }
+    { "continue",    TOK_KW_CONTINUE,    KW_FLAG_STMT     }
 };
 
 readonly bytes GRAMMAR_KEYWORD_COUNT = sizeof(GRAMMAR_KEYWORDS) / sizeof(GRAMMAR_KEYWORDS[0]);
@@ -81,6 +74,15 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         0u,
         0u,
         ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_DOCTOR
+    },
+    {
+        "coldcode",
+        "#coldcode",
+        ANNOT_COLDCODE,
+        ANNOT_TARGET_CLASS | ANNOT_TARGET_METHOD | ANNOT_TARGET_CTOR,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_DOCTOR | ANNOT_ROLE_EMIT
     },
     {
         "discrete",
@@ -146,6 +148,15 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_DOCTOR | ANNOT_ROLE_EMIT
     },
     {
+        "implements",
+        "#implements",
+        ANNOT_IMPLEMENTS,
+        ANNOT_TARGET_CLASS,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_EMIT
+    },
+    {
         "intention",
         "#intention",
         ANNOT_INTENTION,
@@ -153,6 +164,15 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         0u,
         255u,
         ANNOT_ROLE_META | ANNOT_ROLE_PARSE
+    },
+    {
+        "interface",
+        "#interface",
+        ANNOT_INTERFACE,
+        ANNOT_TARGET_METHOD,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_EMIT
     },
     {
         "intrinsic",
@@ -284,7 +304,7 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         "primitive",
         "#primitive",
         ANNOT_PRIMITIVE,
-        ANNOT_TARGET_CLASS | ANNOT_TARGET_METHOD | ANNOT_TARGET_TYPE,
+        ANNOT_TARGET_CLASS | ANNOT_TARGET_METHOD | ANNOT_TARGET_TYPE | ANNOT_TARGET_FIELD | ANNOT_TARGET_VAR,
         0u,
         0u,
         ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK
@@ -389,14 +409,19 @@ readonly PrimitiveRule PRIMITIVE_TABLE[] = {
     { "bytes",  "u64",    "bytes",       "ulong",              "uint",   VEX_PRIM_RESERVED | VEX_PRIM_INT | VEX_PRIM_UNSIGNED | VEX_PRIM_NON_NULLABLE,   64u,  8u,  8u,  0LL,                    INT64_MAX },
     { "rgba8",  "rgba8",  "u32",         "uint",               "uint",   VEX_PRIM_RESERVED | VEX_PRIM_COLOR | VEX_PRIM_NON_NULLABLE,                     32u,  4u,  4u,  0LL,                    4294967295LL },
     { "color",  "color",  "VexColor",    "float4",             "vec4",   VEX_PRIM_RESERVED | VEX_PRIM_COLOR | VEX_PRIM_NON_NULLABLE,                     0u,   16u, 16u, 0LL,                    0LL },
+    { "bit1",   "bit1",   "bit1",        "uchar",              "uint",   VEX_PRIM_RESERVED | VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE,                      1u,   1u,  1u,  0LL,                    1LL },
+    { "bit2",   "bit2",   "bit2",        "uchar",              "uint",   VEX_PRIM_RESERVED | VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE,                      2u,   1u,  1u,  0LL,                    3LL },
+    { "bit4",   "bit4",   "bit4",        "uchar",              "uint",   VEX_PRIM_RESERVED | VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE,                      4u,   1u,  1u,  0LL,                    15LL },
     { "bit8",   "bit8",   "bit8",        "uchar",              "uint",   VEX_PRIM_RESERVED | VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE,                      8u,   1u,  1u,  0LL,                    255LL },
     { "bit16",  "bit16",  "bit16",       "ushort",             "uint",   VEX_PRIM_RESERVED | VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE,                      16u,  2u,  2u,  0LL,                    65535LL },
     { "bit32",  "bit32",  "bit32",       "uint",               "uint",   VEX_PRIM_RESERVED | VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE,                      32u,  4u,  4u,  0LL,                    4294967295LL },
-    { "bit64",  "bit64",  "bit64",       "ulong",              "uint",   VEX_PRIM_RESERVED | VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE,                      64u,  8u,  8u,  0LL,                    INT64_MAX },
+    { "bit64",  "bit64",  "bit64",       "ulong",              "uint64_t", VEX_PRIM_RESERVED | VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE,                    64u,  8u,  8u,  0LL,                    INT64_MAX },
     { "b16",    "b16",    "b16",         "bfloat",             "float",  VEX_PRIM_RESERVED | VEX_PRIM_FLOAT | VEX_PRIM_NON_NULLABLE,                     0u,   2u,  2u,  0LL,                    0LL },
     { "f16",    "f16",    "f16",         "half",               "float",  VEX_PRIM_RESERVED | VEX_PRIM_FLOAT | VEX_PRIM_NON_NULLABLE,                     0u,   2u,  2u,  0LL,                    0LL },
     { "f32",    "f32",    "f32",         "float",              "float",  VEX_PRIM_RESERVED | VEX_PRIM_FLOAT | VEX_PRIM_NON_NULLABLE,                     0u,   4u,  4u,  0LL,                    0LL },
     { "f64",    "f64",    "f64",         "float",              "double", VEX_PRIM_RESERVED | VEX_PRIM_FLOAT | VEX_PRIM_NON_NULLABLE,                     0u,   8u,  8u,  0LL,                    0LL },
+    { "fix64",  "fix64",  "fix64",       "long",               "int64_t", VEX_PRIM_RESERVED | VEX_PRIM_FIXED | VEX_PRIM_NON_NULLABLE,                    64u,  8u,  8u,  INT64_MIN,              INT64_MAX },
+    { "fix128", "fix128", "fix128",      "long2",              "i64vec2", VEX_PRIM_RESERVED | VEX_PRIM_FIXED | VEX_PRIM_NON_NULLABLE,                    128u, 16u, 16u, INT64_MIN,              INT64_MAX },
     { "bool",   "bool",   "bool",        "bool",               "bool",   VEX_PRIM_RESERVED | VEX_PRIM_NON_NULLABLE,                                      0u,   1u,  1u,  0LL,                    1LL },
     { "utf8",   "utf8",   "utf8",        "uchar",              "uint",   VEX_PRIM_RESERVED | VEX_PRIM_NON_NULLABLE,                                      8u,   1u,  1u,  0LL,                    255LL },
     { "string", "string", "VexString",   "device const char*", "uint",   VEX_PRIM_RESERVED,                                                              0u,   16u, 8u,  0LL,                    0LL },
@@ -415,6 +440,9 @@ readonly PrimitiveRule PRIMITIVE_TABLE[] = {
     { "vec2u",  "vec2u",  "VexVec2u",    "uint2",              "uvec2",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   8u,  8u,  0LL,                    0LL },
     { "vec3u",  "vec3u",  "VexVec3u",    "uint3",              "uvec3",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   12u, 4u,  0LL,                    0LL },
     { "vec4u",  "vec4u",  "VexVec4u",    "uint4",              "uvec4",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   16u, 16u, 0LL,                    0LL },
+    { "vec2q",  "vec2q",  "VexVec2q",    "long2",              "i64vec2", VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                          0u,   16u, 8u,  0LL,                    0LL },
+    { "vec3q",  "vec3q",  "VexVec3q",    "long3",              "i64vec3", VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                          0u,   24u, 8u,  0LL,                    0LL },
+    { "vec4q",  "vec4q",  "VexVec4q",    "long4",              "i64vec4", VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                          0u,   32u, 16u, 0LL,                    0LL },
     { "mat2f",  "mat2f",  "VexMat2f",    "float2x2",           "mat2",   VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE,                                           0u,   16u, 8u,  0LL,                    0LL },
     { "mat3f",  "mat3f",  "VexMat3f",    "float3x3",           "mat3",   VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE,                                           0u,   36u, 4u,  0LL,                    0LL },
     { "mat4f",  "mat4f",  "VexMat4f",    "float4x4",           "mat4",   VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE,                                           0u,   64u, 16u, 0LL,                    0LL },
@@ -447,7 +475,9 @@ readonly BuiltinClassRule BUILTIN_CLASS_TABLE[] = {
     { BUILTIN_CLASS_NUMBER,     "Number",     true  },
     { BUILTIN_CLASS_STRUCT,     "Struct",     true  },
     { BUILTIN_CLASS_COMPILER,   "Compiler",   true  },
-    { BUILTIN_CLASS_TYPE,       "Type",       true  }
+    { BUILTIN_CLASS_TYPE,       "Type",       true  },
+    { BUILTIN_CLASS_FIELD,      "Field",      true  },
+    { BUILTIN_CLASS_RELATIONAL, "Relational", true  }
 };
 
 readonly bytes BUILTIN_CLASS_TABLE_COUNT = sizeof(BUILTIN_CLASS_TABLE) / sizeof(BUILTIN_CLASS_TABLE[0]);
@@ -474,6 +504,7 @@ readonly BuiltinMethodRule BUILTIN_METHOD_TABLE[] = {
     { BUILTIN_CLASS_FUNCTION, "getFullName",   "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
     { BUILTIN_CLASS_FUNCTION, "isDiscrete",    "bool",   false, METH_FLAG_PURE },
     { BUILTIN_CLASS_FUNCTION, "isHotcode",     "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_FUNCTION, "isColdcode",    "bool",   false, METH_FLAG_PURE },
     { BUILTIN_CLASS_FUNCTION, "isIntrinsic",   "bool",   false, METH_FLAG_PURE },
     { BUILTIN_CLASS_FUNCTION, "address",       "u64",    false, METH_FLAG_PURE },
     { BUILTIN_CLASS_FUNCTION, "get",           "any",    false, METH_FLAG_NO_HOTCODE },
@@ -509,6 +540,9 @@ readonly BuiltinMethodRule BUILTIN_METHOD_TABLE[] = {
     { BUILTIN_CLASS_CLASS,    "fieldAnnotationArg", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
     { BUILTIN_CLASS_CLASS,    "methodHasAnnotation","bool",   false, METH_FLAG_PURE },
     { BUILTIN_CLASS_CLASS,    "methodAnnotationArg","string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
+    { BUILTIN_CLASS_CLASS,    "fields",             "Field",  true,  METH_FLAG_PURE },
+    { BUILTIN_CLASS_CLASS,    "functions",          "string", true,  METH_FLAG_PURE },
+    { BUILTIN_CLASS_CLASS,    "interfaces",         "string", true,  METH_FLAG_PURE },
 
     { BUILTIN_CLASS_ARRAY,    "length",        "bytes",  false, METH_FLAG_PURE | METH_FLAG_NON_NEG },
     { BUILTIN_CLASS_ARRAY,    "copy",          "",       true,  METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE },
@@ -594,7 +628,18 @@ readonly BuiltinMethodRule BUILTIN_METHOD_TABLE[] = {
     { BUILTIN_CLASS_TYPE,     "isClass",       "bool",   false, METH_FLAG_PURE },
     { BUILTIN_CLASS_TYPE,     "isPrimitive",   "bool",   false, METH_FLAG_PURE },
     { BUILTIN_CLASS_TYPE,     "asClass",       "Class",  false, METH_FLAG_PURE },
-    { BUILTIN_CLASS_TYPE,     "equals",        "bool",   false, METH_FLAG_PURE }
+    { BUILTIN_CLASS_TYPE,     "equals",        "bool",   false, METH_FLAG_PURE },
+
+    { BUILTIN_CLASS_FIELD,    "name",          "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
+    { BUILTIN_CLASS_FIELD,    "type",          "Type",   false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
+    { BUILTIN_CLASS_FIELD,    "offset",        "bytes",  false, METH_FLAG_PURE | METH_FLAG_NON_NEG },
+    { BUILTIN_CLASS_FIELD,    "isFinal",       "bool",   false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_FIELD,    "get",           "Maybe",  false, METH_FLAG_PURE },
+    { BUILTIN_CLASS_RELATIONAL, "define",      "bool",   false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE },
+    { BUILTIN_CLASS_RELATIONAL, "get",         "i64",    false, METH_FLAG_NO_HOTCODE },
+    { BUILTIN_CLASS_RELATIONAL, "set",         "bool",   false, METH_FLAG_NO_HOTCODE },
+    { BUILTIN_CLASS_RELATIONAL, "has",         "bool",   false, METH_FLAG_NO_HOTCODE },
+    { BUILTIN_CLASS_RELATIONAL, "fields",      "string", false, METH_FLAG_NO_HOTCODE }
 };
 
 readonly bytes BUILTIN_METHOD_TABLE_COUNT = sizeof(BUILTIN_METHOD_TABLE) / sizeof(BUILTIN_METHOD_TABLE[0]);
