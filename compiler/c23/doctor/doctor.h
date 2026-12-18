@@ -149,6 +149,8 @@ typedef struct VexDocSlot {
     bool   isSync;
     bool   isOwnedAlloc;
     bool   isCloseable;
+    bool   isSecure;
+    bool   isTransient;
     bool   isParam;
     u16    nonSelfParamIdx;
     u32    declLine;
@@ -179,6 +181,7 @@ typedef struct VexDocState {
     VexInterval   *ival;
     VexInterval   *sliceLen;
     u8            *nonZero;
+    u8            *burned;
     VexRelFact     rels[VEX_DOC_MAX_RELS];
     u32            relCount;
     VexSumRelFact   sumRels[VEX_DOC_MAX_SUM_RELS];
@@ -291,6 +294,7 @@ fn VexDoctor_refineNullBranch(readonly VexDocMethodCtx *mc, VexDocState *st,
 bytes VexDoctor_resolveLenTarget(readonly VexDocMethodCtx *mc, readonly VexExpr *e);
 bytes VexDoctor_resolveSliceSlot(readonly VexDocMethodCtx *mc, readonly VexExpr *e);
 bytes VexDoctor_strLitByteLen(VexStr raw);
+bool VexDoctor_exprHasSecureSlot(readonly VexDocMethodCtx *mc, readonly VexExpr *e, VexStr *outName);
 fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                                  readonly VexStmt *s, bool emitDiag);
 
