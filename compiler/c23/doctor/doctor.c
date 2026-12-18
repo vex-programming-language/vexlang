@@ -66,6 +66,9 @@ fn VexDoctor_initState(VexCompilerArena *arena, VexDocState *st, bytes slotCount
     (*st).nonZero = slotCount > 0u
                         ? (u8*) VexCompilerArena_alloc(arena, slotCount * sizeof(u8))
                         : nullptr;
+    (*st).burned = slotCount > 0u
+                       ? (u8*) VexCompilerArena_alloc(arena, slotCount * sizeof(u8))
+                       : nullptr;
     (*st).relCount = 0u;
     (*st).sumRelCount = 0u;
     (*st).scaleRelCount = 0u;
@@ -86,6 +89,7 @@ fn VexDoctor_initState(VexCompilerArena *arena, VexDocState *st, bytes slotCount
         (*st).ival[i] = VexDoctor_intervalUnknown();
         (*st).sliceLen[i] = VexDoctor_intervalUnknown();
         (*st).nonZero[i] = 0u;
+        (*st).burned[i] = 0u;
     }
 }
 
@@ -118,6 +122,7 @@ fn VexDoctor_copyState(VexDocState *dst, readonly VexDocState *src, bytes slotCo
         memcpy((*dst).nullSt, (*src).nullSt, slotCount * sizeof(VexNullState));
         memcpy((*dst).closeSt, (*src).closeSt, slotCount * sizeof(VexCloseState));
         memcpy((*dst).closeLine, (*src).closeLine, slotCount * sizeof(u32));
+        memcpy((*dst).burned, (*src).burned, slotCount * sizeof(u8));
         if ((*dst).aliasBits && (*src).aliasBits && (*src).aliasWords > 0u) {
             memcpy((*dst).aliasBits, (*src).aliasBits, slotCount * (*src).aliasWords * sizeof(u64));
         }
@@ -327,6 +332,11 @@ static bool VexDoctor_joinInto(readonly VexDocMethodCtx *mc, VexDocState *dst,
         u8 jnz = ((*dst).nonZero[i] != 0u && (*incoming).nonZero[i] != 0u) ? 1u : 0u;
         if (jnz != (*dst).nonZero[i]) {
             (*dst).nonZero[i] = jnz;
+            changed = true;
+        }
+        u8 jburn = ((*dst).burned[i] != 0u || (*incoming).burned[i] != 0u) ? 1u : 0u;
+        if (jburn != (*dst).burned[i]) {
+            (*dst).burned[i] = jburn;
             changed = true;
         }
         u8 jb = ((*dst).borrowsLocal[i] != 0u || (*incoming).borrowsLocal[i] != 0u) ? 1u : 0u;
@@ -588,6 +598,17 @@ static bool VexDoctor_analyzeMethod(readonly VexOverseer *ov, readonly VexFile *
             VexDoctor_transferStmt(&mc, &work, (*blk).stmts[si], emitDiag);
         }
         if ((*blk).hasBranchCond && (*blk).branchCond) {
+            if (emitDiag) {
+                VexStr secName;
+                memset(&secName, 0, sizeof(secName));
+                if (VexDoctor_exprHasSecureSlot(&mc, (*blk).branchCond, &secName)) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (*(*blk).branchCond).line, (*(*blk).branchCond).col,
+                                      "%s:%u:%u: error: [SECURE-TIMING]: secret-dependent branch on secure<T> variable '%.*s' creates a timing side channel\n",
+                                      (*f).filename, (*(*blk).branchCond).line, (*(*blk).branchCond).col,
+                                      (i32) secName.len, secName.data);
+                    mc.hadError = true;
+                }
+            }
             VexDoctor_checkExprUse(&mc, &work, (*blk).branchCond, emitDiag);
             VexDoctor_markExprReads(&mc, &work, (*blk).branchCond, false);
         }
