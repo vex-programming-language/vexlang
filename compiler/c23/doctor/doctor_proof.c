@@ -918,6 +918,70 @@ static bool VexDoctor_isProvenLeLen(readonly VexDocMethodCtx *mc, readonly VexDo
     return false;
 }
 
+static bool VexDoctor_isLastMinusNonNeg(readonly VexDocMethodCtx *mc,
+                                        readonly VexDocState *st,
+                                        readonly VexExpr *e)
+{
+    if (!e) {
+        return false;
+    }
+    if ((*e).kind == VEX_EXPR_IDENT && VexStr_equalsC((*e).as.lit, "last")) {
+        return true;
+    }
+    if ((*e).kind == VEX_EXPR_BINARY && (*e).as.binary.op == VEX_TOK_MINUS &&
+        (*e).as.binary.left && (*(*e).as.binary.left).kind == VEX_EXPR_IDENT &&
+        VexStr_equalsC((*(*e).as.binary.left).as.lit, "last")) {
+        VexInterval rv = VexDoctor_evalInterval(mc, st, (*e).as.binary.right);
+        if (rv.hasRange && rv.lo >= 0LL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static VexInterval VexDoctor_evalIndexIntervalWithLast(readonly VexDocMethodCtx *mc,
+                                                     readonly VexDocState *st,
+                                                     readonly VexExpr *e,
+                                                     VexInterval lenIv)
+{
+    if (!e) {
+        return VexDoctor_intervalUnknown();
+    }
+    if ((*e).kind == VEX_EXPR_IDENT && VexStr_equalsC((*e).as.lit, "last")) {
+        if (!lenIv.hasRange) {
+            return VexDoctor_intervalUnknown();
+        }
+        VexInterval r;
+        r.lo = (lenIv.lo > LLONG_MIN) ? (lenIv.lo - 1LL) : LLONG_MIN;
+        r.hi = (lenIv.hi > LLONG_MIN) ? (lenIv.hi - 1LL) : LLONG_MIN;
+        r.hasRange = true;
+        return r;
+    }
+    if ((*e).kind == VEX_EXPR_BINARY &&
+        ((*e).as.binary.op == VEX_TOK_PLUS || (*e).as.binary.op == VEX_TOK_MINUS)) {
+        VexInterval lv = VexDoctor_evalIndexIntervalWithLast(mc, st, (*e).as.binary.left, lenIv);
+        VexInterval rv = VexDoctor_evalIndexIntervalWithLast(mc, st, (*e).as.binary.right, lenIv);
+        if (lv.hasRange && rv.hasRange) {
+            VexInterval r;
+            r.hasRange = true;
+            if ((*e).as.binary.op == VEX_TOK_PLUS) {
+                r.lo = (lv.lo > 0LL && rv.lo > LLONG_MAX - lv.lo) ? LLONG_MAX :
+                       (lv.lo < 0LL && rv.lo < LLONG_MIN - lv.lo) ? LLONG_MIN : (lv.lo + rv.lo);
+                r.hi = (lv.hi > 0LL && rv.hi > LLONG_MAX - lv.hi) ? LLONG_MAX :
+                       (lv.hi < 0LL && rv.hi < LLONG_MIN - lv.hi) ? LLONG_MIN : (lv.hi + rv.hi);
+            } else {
+                r.lo = (rv.hi < 0LL && lv.lo > LLONG_MAX + rv.hi) ? LLONG_MAX :
+                       (rv.hi > 0LL && lv.lo < LLONG_MIN + rv.hi) ? LLONG_MIN : (lv.lo - rv.hi);
+                r.hi = (rv.lo < 0LL && lv.hi > LLONG_MAX + rv.lo) ? LLONG_MAX :
+                       (rv.lo > 0LL && lv.hi < LLONG_MIN + rv.lo) ? LLONG_MIN : (lv.hi - rv.lo);
+            }
+            return r;
+        }
+        return VexDoctor_intervalUnknown();
+    }
+    return VexDoctor_evalInterval(mc, st, e);
+}
+
 static fn VexDoctor_checkIndexProof(VexDocMethodCtx *mc, readonly VexDocState *st,
                                     readonly VexExpr *e, bool emitDiag)
 {
@@ -928,7 +992,8 @@ static fn VexDoctor_checkIndexProof(VexDocMethodCtx *mc, readonly VexDocState *s
     }
     if ((*obj).kind == VEX_EXPR_STRING) {
         bytes slen = VexDoctor_strLitByteLen((*obj).as.lit);
-        VexInterval iv = VexDoctor_evalInterval(mc, st, idxExpr);
+        VexInterval slenIv = VexDoctor_intervalExact((i64) slen);
+        VexInterval iv = VexDoctor_evalIndexIntervalWithLast(mc, st, idxExpr, slenIv);
         if (iv.hasRange && iv.lo >= 0LL && (u64) iv.hi < (u64) slen) {
             if (emitDiag) {
                 VexDoctor_recordProof(mc, e, VEX_CHECK_BOUNDS, VEX_PROOF_SAFE, (*e).line, (*e).col);
@@ -944,7 +1009,7 @@ static fn VexDoctor_checkIndexProof(VexDocMethodCtx *mc, readonly VexDocState *s
     if (objIdx == (bytes) -1) {
         return;
     }
-    VexInterval iv = VexDoctor_evalInterval(mc, st, idxExpr);
+    VexInterval iv = VexDoctor_evalIndexIntervalWithLast(mc, st, idxExpr, (*st).sliceLen[objIdx]);
     if (iv.hasRange && iv.hi < 0LL) {
         if (emitDiag) {
             vex_err_index_index_provably_negative((*(*mc).file).filename, (u32)((*e).line), (u32)((*e).col), (i64)((long long) iv.hi));
@@ -963,8 +1028,9 @@ static fn VexDoctor_checkIndexProof(VexDocMethodCtx *mc, readonly VexDocState *s
         }
         return;
     }
+    bool isLastSub = VexDoctor_isLastMinusNonNeg(mc, st, idxExpr);
     bool nonNeg = iv.hasRange && iv.lo >= 0LL;
-    bool inUpper = VexDoctor_isProvenLtLen(mc, st, idxExpr, objIdx, iv);
+    bool inUpper = isLastSub || VexDoctor_isProvenLtLen(mc, st, idxExpr, objIdx, iv);
     if (nonNeg && inUpper) {
         if (emitDiag) {
             VexDoctor_recordProof(mc, e, VEX_CHECK_BOUNDS, VEX_PROOF_SAFE, (*e).line, (*e).col);
@@ -1130,6 +1196,91 @@ static fn VexDoctor_checkSliceProof(VexDocMethodCtx *mc, readonly VexDocState *s
     VexDoctor_recordProof(mc, e, VEX_CHECK_SLICE, VEX_PROOF_ERROR, (*e).line, (*e).col);
 }
 
+bool VexDoctor_exprHasSecureSlot(readonly VexDocMethodCtx *mc, readonly VexExpr *e, VexStr *outName)
+{
+    if (!e) {
+        return false;
+    }
+    switch ((*e).kind) {
+        case VEX_EXPR_IDENT: {
+            bytes idx = VexDoctor_findSlot(mc, (*e).as.lit, false);
+            if (idx != (bytes) -1 && (*mc).slots[idx].isSecure) {
+                if (outName) {
+                    *outName = (*e).as.lit;
+                }
+                return true;
+            }
+            return false;
+        }
+        case VEX_EXPR_MEMBER:
+            if ((*e).as.member.object && (*(*e).as.member.object).kind == VEX_EXPR_SELF) {
+                bytes idx = VexDoctor_findSlot(mc, (*e).as.member.field, true);
+                if (idx != (bytes) -1 && (*mc).slots[idx].isSecure) {
+                    if (outName) {
+                        *outName = (*e).as.member.field;
+                    }
+                    return true;
+                }
+                return false;
+            }
+            return VexDoctor_exprHasSecureSlot(mc, (*e).as.member.object, outName);
+        case VEX_EXPR_BINARY:
+            return VexDoctor_exprHasSecureSlot(mc, (*e).as.binary.left, outName) ||
+                   VexDoctor_exprHasSecureSlot(mc, (*e).as.binary.right, outName);
+        case VEX_EXPR_UNARY:
+            return VexDoctor_exprHasSecureSlot(mc, (*e).as.unary.operand, outName);
+        case VEX_EXPR_POSTFIX:
+            return VexDoctor_exprHasSecureSlot(mc, (*e).as.postfix.operand, outName);
+        case VEX_EXPR_CAST:
+            return VexDoctor_exprHasSecureSlot(mc, (*e).as.cast.operand, outName);
+        case VEX_EXPR_INDEX:
+            return VexDoctor_exprHasSecureSlot(mc, (*e).as.index.object, outName) ||
+                   VexDoctor_exprHasSecureSlot(mc, (*e).as.index.index, outName);
+        case VEX_EXPR_TERNARY:
+            return VexDoctor_exprHasSecureSlot(mc, (*e).as.ternary.cond, outName) ||
+                   VexDoctor_exprHasSecureSlot(mc, (*e).as.ternary.thenExpr, outName) ||
+                   VexDoctor_exprHasSecureSlot(mc, (*e).as.ternary.elseExpr, outName);
+        case VEX_EXPR_CALL:
+            if (VexDoctor_exprHasSecureSlot(mc, (*e).as.call.callee, outName)) {
+                return true;
+            }
+            for (bytes i = 0u; i < (*e).as.call.argCount; i++) {
+                if (VexDoctor_exprHasSecureSlot(mc, (*e).as.call.args[i], outName)) {
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+static bool VexDoctor_exprHasTransientSlot(readonly VexDocMethodCtx *mc, readonly VexExpr *e, VexStr *outName)
+{
+    if (!e) {
+        return false;
+    }
+    switch ((*e).kind) {
+        case VEX_EXPR_IDENT: {
+            bytes idx = VexDoctor_findSlot(mc, (*e).as.lit, false);
+            if (idx != (bytes) -1 && (*mc).slots[idx].isTransient) {
+                if (outName) {
+                    *outName = (*e).as.lit;
+                }
+                return true;
+            }
+            return false;
+        }
+        case VEX_EXPR_CAST:
+            return VexDoctor_exprHasTransientSlot(mc, (*e).as.cast.operand, outName);
+        case VEX_EXPR_TERNARY:
+            return VexDoctor_exprHasTransientSlot(mc, (*e).as.ternary.thenExpr, outName) ||
+                   VexDoctor_exprHasTransientSlot(mc, (*e).as.ternary.elseExpr, outName);
+        default:
+            return false;
+    }
+}
+
 fn VexDoctor_checkExprUse(VexDocMethodCtx *mc, readonly VexDocState *st,
                                  readonly VexExpr *e, bool emitDiag)
 {
@@ -1139,6 +1290,27 @@ fn VexDoctor_checkExprUse(VexDocMethodCtx *mc, readonly VexDocState *st,
     switch ((*e).kind) {
         case VEX_EXPR_IDENT: {
             bytes idx = VexDoctor_findSlot(mc, (*e).as.lit, false);
+            if (idx != (bytes) -1 && (*mc).slots[idx].isTransient) {
+                if ((*st).burned && (*st).burned[idx] != 0u) {
+                    if (emitDiag) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*e).line, (*e).col,
+                                          "%s:%u:%u: error: [TRANSIENT-BURNED]: use of transient<T> variable '%.*s' after it was already consumed/burned\n",
+                                          (*(*mc).file).filename, (*e).line, (*e).col,
+                                          (i32) (*e).as.lit.len, (*e).as.lit.data);
+                        (*mc).hadError = true;
+                    }
+                }
+            }
+            if (idx != (bytes) -1 && (*mc).slots[idx].isSecure &&
+                ((*(*mc).file).isDiscrete || (*(*mc).method).isDiscrete)) {
+                if (emitDiag) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*e).line, (*e).col,
+                                      "%s:%u:%u: error: [SECURE-GPU]: secure<T> variable '%.*s' cannot be used inside a #discrete GPU kernel\n",
+                                      (*(*mc).file).filename, (*e).line, (*e).col,
+                                      (i32) (*e).as.lit.len, (*e).as.lit.data);
+                    (*mc).hadError = true;
+                }
+            }
             if (idx != (bytes) -1 && (*mc).slots[idx].isHandle) {
                 VexLiveness lv = (*st).live[idx];
                 if (lv == VEX_LIVENESS_DECONSTRUCTED || lv == VEX_LIVENESS_MAYBE_DEAD) {
@@ -1213,6 +1385,17 @@ fn VexDoctor_checkExprUse(VexDocMethodCtx *mc, readonly VexDocState *st,
             break;
         }
         case VEX_EXPR_TERNARY: {
+            if (emitDiag) {
+                VexStr secName;
+                memset(&secName, 0, sizeof(secName));
+                if (VexDoctor_exprHasSecureSlot(mc, (*e).as.ternary.cond, &secName)) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*e).line, (*e).col,
+                                      "%s:%u:%u: error: [SECURE-TIMING]: secret-dependent ternary condition on secure<T> variable '%.*s' creates a timing side channel\n",
+                                      (*(*mc).file).filename, (*e).line, (*e).col,
+                                      (i32) secName.len, secName.data);
+                    (*mc).hadError = true;
+                }
+            }
             VexDoctor_checkExprUse(mc, st, (*e).as.ternary.cond, emitDiag);
             VexDocState thenSt;
             VexDoctor_initState((*mc).arena, &thenSt, (*mc).slotCount);
@@ -1258,6 +1441,43 @@ fn VexDoctor_checkExprUse(VexDocMethodCtx *mc, readonly VexDocState *st,
                            (*(*(*e).as.call.callee).as.member.object).kind == VEX_EXPR_IDENT) {
                     VexStr objName = (*(*(*e).as.call.callee).as.member.object).as.lit;
                     VexStr mName = (*(*e).as.call.callee).as.member.field;
+                    bool isLeakSink = (VexStr_equalsC(objName, "Console") &&
+                                       (VexStr_equalsC(mName, "print") || VexStr_equalsC(mName, "println") || VexStr_equalsC(mName, "printf"))) ||
+                                      VexStr_equalsC(objName, "Relational");
+                    bool isGpuSink = VexStr_equalsC(objName, "Gpu") || VexStr_equalsC(objName, "Buffer");
+                    if (!isGpuSink && (*mc).ov) {
+                        readonly VexFile *tcls = vex_overseer_find_class((*mc).ov, objName);
+                        if (tcls) {
+                            readonly VexMethod *tm = vex_overseer_find_method(tcls, mName);
+                            if ((*tcls).isDiscrete || (tm && (*tm).isDiscrete)) {
+                                isGpuSink = true;
+                            }
+                        }
+                    }
+                    if (isLeakSink || isGpuSink) {
+                        for (bytes ai = 0u; ai < (*e).as.call.argCount; ai++) {
+                            VexStr secName;
+                            memset(&secName, 0, sizeof(secName));
+                            if (VexDoctor_exprHasSecureSlot(mc, (*e).as.call.args[ai], &secName)) {
+                                if (isGpuSink) {
+                                    vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*e).line, (*e).col,
+                                                      "%s:%u:%u: error: [SECURE-GPU]: cannot pass secure<T> value '%.*s' to GPU/discrete target '%.*s.%.*s'\n",
+                                                      (*(*mc).file).filename, (*e).line, (*e).col,
+                                                      (i32) secName.len, secName.data,
+                                                      (i32) objName.len, objName.data,
+                                                      (i32) mName.len, mName.data);
+                                } else {
+                                    vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*e).line, (*e).col,
+                                                      "%s:%u:%u: error: [SECURE-LEAK]: cannot pass secure<T> value '%.*s' to '%.*s.%.*s'\n",
+                                                      (*(*mc).file).filename, (*e).line, (*e).col,
+                                                      (i32) secName.len, secName.data,
+                                                      (i32) objName.len, objName.data,
+                                                      (i32) mName.len, mName.data);
+                                }
+                                (*mc).hadError = true;
+                            }
+                        }
+                    }
                     bytes objIdx = VexDoctor_findSlot(mc, objName, false);
                     if (objIdx != (bytes) -1 && (*mc).slots[objIdx].isMaybe &&
                         (VexStr_equalsC(mName, "get") || VexStr_equalsC(mName, "value") ||
@@ -1767,8 +1987,52 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                             (*st).nonZero[idx] = 1u;
                         }
                     }
+                    if (emitDiag) {
+                        VexStr trName;
+                        memset(&trName, 0, sizeof(trName));
+                        if (VexDoctor_exprHasTransientSlot(mc, (*s).as.assign.value, &trName)) {
+                            vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*s).line, (*s).col,
+                                              "%s:%u:%u: error: [TRANSIENT-ESCAPE]: transient<T> value '%.*s' cannot escape into object field '%.*s'\n",
+                                              (*(*mc).file).filename, (*s).line, (*s).col,
+                                              (i32) trName.len, trName.data,
+                                              (i32) (*tgt).as.member.field.len, (*tgt).as.member.field.data);
+                            (*mc).hadError = true;
+                        }
+                        VexStr secName;
+                        memset(&secName, 0, sizeof(secName));
+                        if (!(*mc).slots[idx].isSecure && VexDoctor_exprHasSecureSlot(mc, (*s).as.assign.value, &secName)) {
+                            vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*s).line, (*s).col,
+                                              "%s:%u:%u: error: [SECURE-LEAK]: secure<T> value '%.*s' cannot be stored into non-secure field '%.*s'\n",
+                                              (*(*mc).file).filename, (*s).line, (*s).col,
+                                              (i32) secName.len, secName.data,
+                                              (i32) (*tgt).as.member.field.len, (*tgt).as.member.field.data);
+                            (*mc).hadError = true;
+                        }
+                    }
                 }
             } else if (tgt && ((*tgt).kind == VEX_EXPR_INDEX || (*tgt).kind == VEX_EXPR_MEMBER)) {
+                if (emitDiag && (*tgt).kind == VEX_EXPR_MEMBER) {
+                    VexStr trName;
+                    memset(&trName, 0, sizeof(trName));
+                    if (VexDoctor_exprHasTransientSlot(mc, (*s).as.assign.value, &trName)) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*s).line, (*s).col,
+                                          "%s:%u:%u: error: [TRANSIENT-ESCAPE]: transient<T> value '%.*s' cannot escape into object field '%.*s'\n",
+                                          (*(*mc).file).filename, (*s).line, (*s).col,
+                                          (i32) trName.len, trName.data,
+                                          (i32) (*tgt).as.member.field.len, (*tgt).as.member.field.data);
+                        (*mc).hadError = true;
+                    }
+                    VexStr secName;
+                    memset(&secName, 0, sizeof(secName));
+                    if (VexDoctor_exprHasSecureSlot(mc, (*s).as.assign.value, &secName)) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*s).line, (*s).col,
+                                          "%s:%u:%u: error: [SECURE-LEAK]: secure<T> value '%.*s' cannot be stored into non-secure field '%.*s'\n",
+                                          (*(*mc).file).filename, (*s).line, (*s).col,
+                                          (i32) secName.len, secName.data,
+                                          (i32) (*tgt).as.member.field.len, (*tgt).as.member.field.data);
+                        (*mc).hadError = true;
+                    }
+                }
                 VexDoctor_checkExprUse(mc, st, tgt, emitDiag);
                 VexDoctor_markExprReads(mc, st, tgt, false);
             }
@@ -1814,6 +2078,9 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                         (*st).live[idx] = VEX_LIVENESS_DECONSTRUCTED;
                         (*st).escaped[idx] = 1u;
                         (*st).deconLine[idx] = (*s).line;
+                        if ((*mc).slots[idx].isTransient && (*st).burned) {
+                            (*st).burned[idx] = 1u;
+                        }
                         for (bytes k = 0u; k < (*mc).slotCount; k++) {
                             if (k != idx && VexDoctor_aliasIntersects((*st).aliasBits, words, k, freedSites)) {
                                 bool mustAlias = VexDoctor_aliasIsSubset((*st).aliasBits, words, k, freedSites);
@@ -1922,6 +2189,28 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                     vex_err_life_escape_borrowed_view_escapes((*(*mc).file).filename, (u32)((*s).line), (u32)((*s).col));
                     (*mc).hadError = true;
                 }
+                VexStr trName;
+                memset(&trName, 0, sizeof(trName));
+                if (VexDoctor_exprHasTransientSlot(mc, (*s).as.ret.value, &trName)) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*s).line, (*s).col,
+                                      "%s:%u:%u: error: [TRANSIENT-ESCAPE]: transient<T> value '%.*s' cannot escape by return\n",
+                                      (*(*mc).file).filename, (*s).line, (*s).col,
+                                      (i32) trName.len, trName.data);
+                    (*mc).hadError = true;
+                }
+                VexStr secName;
+                memset(&secName, 0, sizeof(secName));
+                if (VexDoctor_exprHasSecureSlot(mc, (*s).as.ret.value, &secName)) {
+                    VexStr rty = (*(*mc).method).returnType;
+                    if (!VexStr_equalsC(rty, "secure") && !VexStr_equalsC(rty, "Secure")) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*s).line, (*s).col,
+                                          "%s:%u:%u: error: [SECURE-LEAK]: secure<T> value '%.*s' cannot be returned as non-secure type '%.*s'\n",
+                                          (*(*mc).file).filename, (*s).line, (*s).col,
+                                          (i32) secName.len, secName.data,
+                                          (i32) rty.len, rty.data);
+                        (*mc).hadError = true;
+                    }
+                }
             }
             VexDoctor_checkExprUse(mc, st, (*s).as.ret.value, emitDiag);
             VexDoctor_markExprReads(mc, st, (*s).as.ret.value, true);
@@ -1991,6 +2280,17 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
             break;
 
         case VEX_STMT_SWITCH:
+            if (emitDiag && (*s).as.switchStmt.expr) {
+                VexStr secName;
+                memset(&secName, 0, sizeof(secName));
+                if (VexDoctor_exprHasSecureSlot(mc, (*s).as.switchStmt.expr, &secName)) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*s).line, (*s).col,
+                                      "%s:%u:%u: error: [SECURE-TIMING]: secret-dependent switch on secure<T> variable '%.*s' creates a timing side channel\n",
+                                      (*(*mc).file).filename, (*s).line, (*s).col,
+                                      (i32) secName.len, secName.data);
+                    (*mc).hadError = true;
+                }
+            }
             VexDoctor_checkExprUse(mc, st, (*s).as.switchStmt.expr, emitDiag);
             VexDoctor_markExprReads(mc, st, (*s).as.switchStmt.expr, false);
             for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
