@@ -90,6 +90,8 @@ struct VexExpr {
         struct {
             VexExpr *object;
             VexExpr *index;
+            VexStr  *genericArgs;
+            bytes    genericArgCount;
         } index;
         struct {
             VexExpr *object;
@@ -433,6 +435,18 @@ typedef struct VexExternBlock {
 /**
  * Class method, static function, or constructor.
  */
+/**
+ * Adopted #interface method reference inside a class #implements { Owner::method, ... } block.
+ * @field ownerClass abstract class declaring the #interface method
+ * @field methodName name of the #interface method
+ * @field line       1-based source line
+ */
+typedef struct VexImplEntry {
+    VexStr ownerClass;
+    VexStr methodName;
+    u32    line;
+} VexImplEntry;
+
 typedef struct VexMethod {
     VexStr       returnType;
     VexStr      *returnGenericArgs;
@@ -447,12 +461,14 @@ typedef struct VexMethod {
     bool         isFinal;
     bool         isOverride;
     bool         isIntrinsic;
+    bool         isInterface;
     bool         isExtern;
     VexStr       externAlias;
     bool         isPrimitive;
     bool         isGetter;
     bool         isSetter;
     bool         isHotcode;
+    bool         isColdcode;
     bool         isDiscrete;
     u32          discreteLocalX;
     u32          discreteLocalY;
@@ -519,6 +535,7 @@ typedef struct VexFile {
     bool               isInternal;
     bool               isPrivate;
     bool               isHotcode;
+    bool               isColdcode;
     bool               isDiscrete;
     bool               isPrimitive;
     bool               isScalar;
@@ -556,6 +573,8 @@ typedef struct VexFile {
     bytes              fieldCount;
     VexMethod         *methods;
     bytes              methodCount;
+    VexImplEntry      *implEntries;
+    bytes              implEntryCount;
     VexStr             outerClassName;
     struct VexFile    *nestedClasses;
     bytes              nestedClassCount;
