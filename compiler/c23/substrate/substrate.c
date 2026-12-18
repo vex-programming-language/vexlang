@@ -770,6 +770,7 @@ bool Substrate_analyze(SubstrateReport *report, VexCompilerArena *arena, readonl
                                        ? VexStr_fromC("construct")
                                        : (*f).methods[mi].name;
                 (*mf).isHotcode = (*f).methods[mi].isHotcode;
+                (*mf).isColdcode = (*f).methods[mi].isColdcode || (*f).isColdcode;
                 idx = idx + 1u;
             }
         }
@@ -846,7 +847,7 @@ fn Substrate_printReport(readonly SubstrateReport *report, FILE *out)
         fprintf(out, "\n[functions]\n");
         for (bytes i = 0u; i < (*report).methodCount; i++) {
             readonly SubstrateMethodFootprint *m = &(*report).methods[i];
-            fprintf(out, "  %.*s.%.*s: local=%zu B | stack=[%zu..%zu] B%s | heap=[%zu..%zu] B%s%s\n",
+            fprintf(out, "  %.*s.%.*s: local=%zu B | stack=[%zu..%zu] B%s | heap=[%zu..%zu] B%s%s%s\n",
                     (i32) (*m).className.len, (*m).className.data,
                     (i32) (*m).methodName.len, (*m).methodName.data,
                     (*m).localStackBytes,
@@ -854,7 +855,8 @@ fn Substrate_printReport(readonly SubstrateReport *report, FILE *out)
                     (*m).isRecursive ? " (recursive)" : "",
                     (*m).minHeapBytes, (*m).maxHeapBytes,
                     (*m).hasUnboundedHeap ? " (+dynamic)" : "",
-                    (*m).isHotcode ? " #hotcode" : "");
+                    (*m).isHotcode ? " #hotcode" : "",
+                    (*m).isColdcode ? " #coldcode" : "");
         }
     }
     fprintf(out, "\n[application]\n");
