@@ -42,6 +42,15 @@ fn VexDoctor_initState(VexCompilerArena *arena, VexDocState *st, bytes slotCount
     if ((*st).aliasBits) {
         memset((*st).aliasBits, 0, slotCount * words * sizeof(u64));
     }
+    (*st).mustAliasBits = (slotCount > 0u && words > 0u)
+                              ? (u64*) VexCompilerArena_alloc(arena, slotCount * words * sizeof(u64))
+                              : nullptr;
+    if ((*st).mustAliasBits) {
+        memset((*st).mustAliasBits, 0, slotCount * words * sizeof(u64));
+    }
+    (*st).ownsHandle = slotCount > 0u
+                           ? (u8*) VexCompilerArena_alloc(arena, slotCount * sizeof(u8))
+                           : nullptr;
     (*st).borrowsLocal = slotCount > 0u
                              ? (u8*) VexCompilerArena_alloc(arena, slotCount * sizeof(u8))
                              : nullptr;
@@ -63,6 +72,12 @@ fn VexDoctor_initState(VexCompilerArena *arena, VexDocState *st, bytes slotCount
     (*st).sliceLen = slotCount > 0u
                          ? (VexInterval*) VexCompilerArena_alloc(arena, slotCount * sizeof(VexInterval))
                          : nullptr;
+    (*st).rangeStart = slotCount > 0u
+                           ? (VexInterval*) VexCompilerArena_alloc(arena, slotCount * sizeof(VexInterval))
+                           : nullptr;
+    (*st).rangeEnd = slotCount > 0u
+                         ? (VexInterval*) VexCompilerArena_alloc(arena, slotCount * sizeof(VexInterval))
+                         : nullptr;
     (*st).nonZero = slotCount > 0u
                         ? (u8*) VexCompilerArena_alloc(arena, slotCount * sizeof(u8))
                         : nullptr;
@@ -81,6 +96,8 @@ fn VexDoctor_initState(VexCompilerArena *arena, VexDocState *st, bytes slotCount
         (*st).closeSt[i] = VEX_CLOSE_UNINIT;
         (*st).closeLine[i] = 0u;
         VexDoctor_aliasSetBit((*st).aliasBits, words, i, i);
+        VexDoctor_aliasSetBit((*st).mustAliasBits, words, i, i);
+        (*st).ownsHandle[i] = 0u;
         (*st).borrowsLocal[i] = 0u;
         (*st).deconLine[i] = 0u;
         (*st).unreadStore[i] = 0u;
@@ -88,6 +105,8 @@ fn VexDoctor_initState(VexCompilerArena *arena, VexDocState *st, bytes slotCount
         (*st).paramModified[i] = 0u;
         (*st).ival[i] = VexDoctor_intervalUnknown();
         (*st).sliceLen[i] = VexDoctor_intervalUnknown();
+        (*st).rangeStart[i] = VexDoctor_intervalUnknown();
+        (*st).rangeEnd[i] = VexDoctor_intervalUnknown();
         (*st).nonZero[i] = 0u;
         (*st).burned[i] = 0u;
     }
@@ -126,6 +145,10 @@ fn VexDoctor_copyState(VexDocState *dst, readonly VexDocState *src, bytes slotCo
         if ((*dst).aliasBits && (*src).aliasBits && (*src).aliasWords > 0u) {
             memcpy((*dst).aliasBits, (*src).aliasBits, slotCount * (*src).aliasWords * sizeof(u64));
         }
+        if ((*dst).mustAliasBits && (*src).mustAliasBits && (*src).aliasWords > 0u) {
+            memcpy((*dst).mustAliasBits, (*src).mustAliasBits, slotCount * (*src).aliasWords * sizeof(u64));
+        }
+        memcpy((*dst).ownsHandle, (*src).ownsHandle, slotCount * sizeof(u8));
         memcpy((*dst).borrowsLocal, (*src).borrowsLocal, slotCount * sizeof(u8));
         memcpy((*dst).deconLine, (*src).deconLine, slotCount * sizeof(u32));
         memcpy((*dst).unreadStore, (*src).unreadStore, slotCount * sizeof(u8));
@@ -133,6 +156,8 @@ fn VexDoctor_copyState(VexDocState *dst, readonly VexDocState *src, bytes slotCo
         memcpy((*dst).paramModified, (*src).paramModified, slotCount * sizeof(u8));
         memcpy((*dst).ival, (*src).ival, slotCount * sizeof(VexInterval));
         memcpy((*dst).sliceLen, (*src).sliceLen, slotCount * sizeof(VexInterval));
+        memcpy((*dst).rangeStart, (*src).rangeStart, slotCount * sizeof(VexInterval));
+        memcpy((*dst).rangeEnd, (*src).rangeEnd, slotCount * sizeof(VexInterval));
         memcpy((*dst).nonZero, (*src).nonZero, slotCount * sizeof(u8));
     }
 }
@@ -329,6 +354,22 @@ static bool VexDoctor_joinInto(readonly VexDocMethodCtx *mc, VexDocState *dst,
             }
         }
         VexDoctor_aliasOrRow((*dst).aliasBits, (*incoming).aliasBits, words, i);
+        if ((*dst).mustAliasBits && (*incoming).mustAliasBits) {
+            for (bytes w = 0u; w < words; w++) {
+                bytes off = i * words + w;
+                u64 joined = (*dst).mustAliasBits[off] & (*incoming).mustAliasBits[off];
+                if (joined != (*dst).mustAliasBits[off]) {
+                    (*dst).mustAliasBits[off] = joined;
+                    changed = true;
+                }
+            }
+            VexDoctor_aliasSetBit((*dst).mustAliasBits, words, i, i);
+        }
+        u8 jown = ((*dst).ownsHandle[i] != 0u || (*incoming).ownsHandle[i] != 0u) ? 1u : 0u;
+        if (jown != (*dst).ownsHandle[i]) {
+            (*dst).ownsHandle[i] = jown;
+            changed = true;
+        }
         u8 jnz = ((*dst).nonZero[i] != 0u && (*incoming).nonZero[i] != 0u) ? 1u : 0u;
         if (jnz != (*dst).nonZero[i]) {
             (*dst).nonZero[i] = jnz;
@@ -372,6 +413,16 @@ static bool VexDoctor_joinInto(readonly VexDocMethodCtx *mc, VexDocState *dst,
         VexInterval js = VexDoctor_joinInterval((*dst).sliceLen[i], (*incoming).sliceLen[i], widen, 0LL, LLONG_MAX);
         if (js.hasRange != (*dst).sliceLen[i].hasRange || js.lo != (*dst).sliceLen[i].lo || js.hi != (*dst).sliceLen[i].hi) {
             (*dst).sliceLen[i] = js;
+            changed = true;
+        }
+        VexInterval jrs = VexDoctor_joinInterval((*dst).rangeStart[i], (*incoming).rangeStart[i], widen, LLONG_MIN, LLONG_MAX);
+        if (jrs.hasRange != (*dst).rangeStart[i].hasRange || jrs.lo != (*dst).rangeStart[i].lo || jrs.hi != (*dst).rangeStart[i].hi) {
+            (*dst).rangeStart[i] = jrs;
+            changed = true;
+        }
+        VexInterval jre = VexDoctor_joinInterval((*dst).rangeEnd[i], (*incoming).rangeEnd[i], widen, LLONG_MIN, LLONG_MAX);
+        if (jre.hasRange != (*dst).rangeEnd[i].hasRange || jre.lo != (*dst).rangeEnd[i].lo || jre.hi != (*dst).rangeEnd[i].hi) {
+            (*dst).rangeEnd[i] = jre;
             changed = true;
         }
     }
@@ -1175,6 +1226,7 @@ static fn VexDoctor_checkDiscreteExpr(VexDocDiscreteCtx *ctx, readonly VexExpr *
             VexDoctor_checkDiscreteExpr(ctx, (*e).as.slice.object);
             VexDoctor_checkDiscreteExpr(ctx, (*e).as.slice.start);
             VexDoctor_checkDiscreteExpr(ctx, (*e).as.slice.end);
+            VexDoctor_checkDiscreteExpr(ctx, (*e).as.slice.step);
             break;
         case VEX_EXPR_CAST:
             VexDoctor_checkDiscreteExpr(ctx, (*e).as.cast.operand);
