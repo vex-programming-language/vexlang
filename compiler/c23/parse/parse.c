@@ -558,6 +558,17 @@ static fn VexParser_paramList(VexParser *p, VexMethod *m)
                 } else {
                     VexToken ty = VexParser_expect(p, VEX_TOK_IDENT, "expected parameter type");
                     param.typeName = VexParser_parseParameterizedPrimType(p, ty);
+                    if (VexParser_match(p, VEX_TOK_DOT)) {
+                        VexToken vTok = VexParser_expect(p, VEX_TOK_IDENT, "expected param variant name after '.'");
+                        if (VexParser_match(p, VEX_TOK_DOT)) {
+                            VexToken vTok2 = VexParser_expect(p, VEX_TOK_IDENT, "expected param variant name after '.'");
+                            param.typeName = VexParser_tokStr(vTok);
+                            param.paramVariantName = VexParser_tokStr(vTok2);
+                        } else {
+                            param.paramVariantName = VexParser_tokStr(vTok);
+                        }
+                        param.paramQualExplicit = true;
+                    }
                     (discard) VexParser_parseGenericArgs(p, &param.genericArgs, &param.genericArgCount);
                     param.isSlice = VexParser_parsePostfixBlock(p);
                     if (VexParser_match(p, VEX_TOK_ELLIPSIS)) {
@@ -612,6 +623,64 @@ static fn VexParser_paramList(VexParser *p, VexMethod *m)
         } while (VexParser_match(p, VEX_TOK_COMMA));
     }
     (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after parameter list");
+}
+
+/**
+ * Parses a contextual 'param Name { Variant(T field), ... };' tagged union declaration inside a class.
+ * @param p  parser state
+ * @param f  enclosing class AST
+ * @param kw the 'param' identifier token
+ */
+static fn VexParser_paramDecl(VexParser *p, VexFile *f, VexToken kw)
+{
+    VexToken nameTok = VexParser_expect(p, VEX_TOK_IDENT, "expected param tagged union name");
+    (discard) VexParser_expect(p, VEX_TOK_LBRACE, "expected '{' after param name");
+
+    VexParamDecl decl;
+    memset(&decl, 0, sizeof(VexParamDecl));
+    decl.name = VexParser_tokStr(nameTok);
+    decl.line = kw.line;
+
+    while (!VexParser_check(p, VEX_TOK_RBRACE) && !VexParser_check(p, VEX_TOK_EOF)) {
+        VexToken vTok = VexParser_expect(p, VEX_TOK_IDENT, "expected param variant name");
+        VexParamVariant var;
+        memset(&var, 0, sizeof(VexParamVariant));
+        var.name = VexParser_tokStr(vTok);
+        var.line = vTok.line;
+
+        if (VexParser_match(p, VEX_TOK_LPAREN)) {
+            if (!VexParser_check(p, VEX_TOK_RPAREN)) {
+                VexToken ptyTok = VexParser_expect(p, VEX_TOK_IDENT, "expected variant payload type");
+                var.payloadType = VexParser_parseParameterizedPrimType(p, ptyTok);
+                var.payloadIsSlice = VexParser_parsePostfixBlock(p);
+                VexToken pfTok = VexParser_expect(p, VEX_TOK_IDENT, "expected variant payload field name");
+                var.payloadField = VexParser_tokStr(pfTok);
+                var.hasPayload = true;
+            }
+            (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after param variant payload");
+        }
+
+        bytes n = decl.variantCount;
+        decl.variants = (VexParamVariant*) VexCompilerArena_grow(
+            (*p).arena, decl.variants,
+            n * sizeof(VexParamVariant), (n + 1u) * sizeof(VexParamVariant));
+        decl.variants[n] = var;
+        decl.variantCount = n + 1u;
+
+        if (!VexParser_match(p, VEX_TOK_COMMA)) {
+            break;
+        }
+    }
+
+    (discard) VexParser_expect(p, VEX_TOK_RBRACE, "expected '}' to close param declaration");
+    (discard) VexParser_match(p, VEX_TOK_SEMI);
+
+    bytes dn = (*f).paramDeclCount;
+    (*f).paramDecls = (VexParamDecl*) VexCompilerArena_grow(
+        (*p).arena, (*f).paramDecls,
+        dn * sizeof(VexParamDecl), (dn + 1u) * sizeof(VexParamDecl));
+    (*f).paramDecls[dn] = decl;
+    (*f).paramDeclCount = dn + 1u;
 }
 
 static fn VexParser_enumFieldDecl(VexParser *p, VexFile *f, VexToken kw)
@@ -1208,6 +1277,14 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
             VexParser_peekAt(p, 2u).kind != VEX_TOK_LPAREN) {
             VexToken ekw = VexParser_advance(p);
             VexParser_enumFieldDecl(p, out, ekw);
+            continue;
+        }
+        if (VexParser_check(p, VEX_TOK_IDENT) &&
+            VexStr_equalsC(VexParser_tokStr(VexParser_peek(p)), "param") &&
+            VexParser_peekAt(p, 1u).kind == VEX_TOK_IDENT &&
+            VexParser_peekAt(p, 2u).kind == VEX_TOK_LBRACE) {
+            VexToken pkw = VexParser_advance(p);
+            VexParser_paramDecl(p, out, pkw);
             continue;
         }
         if (VexParser_check(p, VEX_TOK_IDENT) &&
