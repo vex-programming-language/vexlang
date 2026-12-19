@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -127,7 +128,7 @@ bool vex_os_atomic_cas_u32(u64 rawAddr, u32 expected, u32 desired)
 
 i32 vex_os_file_open(string path, i32 mode)
 {
-    if (!path) {
+    if (!path.ptr) {
         return -1;
     }
     int flags = O_RDONLY;
@@ -138,7 +139,7 @@ i32 vex_os_file_open(string path, i32 mode)
     } else if (mode == 3) {
         flags = O_WRONLY | O_CREAT | O_APPEND;
     }
-    return (i32) open(path, flags, 0644);
+    return (i32) open(vex_str_cstr(vex_ctx_temp(), path), flags, 0644);
 }
 
 i32 vex_os_file_last_error(void)
@@ -177,11 +178,11 @@ i64 vex_os_file_read(i32 fd, VexSlice_utf8 buf, bytes maxBytes)
 
 i64 vex_os_file_write_str(i32 fd, string data, bytes len)
 {
-    if (fd < 0 || !data) {
+    if (fd < 0 || !data.ptr) {
         return -1;
     }
-    bytes total = len > 0u ? len : strlen(data);
-    ssize_t n = write((int) fd, data, total);
+    bytes total = len > 0u ? len : data.len;
+    ssize_t n = write((int) fd, data.ptr, total);
     return (i64) n;
 }
 
@@ -247,10 +248,10 @@ i64 vex_os_file_pwrite_u8(i32 fd, VexSlice_u8 data, i64 offset)
 VexSlice_u8 vex_os_file_read_all_u8(string path)
 {
     VexSlice_u8 empty = { nullptr, 0u };
-    if (!path) {
+    if (!path.ptr) {
         return empty;
     }
-    int fd = open(path, O_RDONLY);
+    int fd = open(vex_str_cstr(vex_ctx_temp(), path), O_RDONLY);
     if (fd < 0) {
         return empty;
     }
@@ -289,12 +290,77 @@ VexSlice_u8 vex_os_file_read_all_u8(string path)
     return out;
 }
 
-bool vex_os_file_write_all_u8(string path, VexSlice_u8 data)
+bool vex_os_file_is_binary(string path, bytes probeBytes)
 {
-    if (!path || (!data.ptr && data.len > 0u)) {
+    if (!path.ptr) {
         return false;
     }
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(vex_str_cstr(vex_ctx_temp(), path), O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    u8 probe[4096];
+    bytes want = probeBytes > 0u && probeBytes < sizeof(probe) ? probeBytes : sizeof(probe);
+    ssize_t n = read(fd, probe, want);
+    close(fd);
+    if (n <= 0) {
+        return false;
+    }
+    for (bytes i = 0u; i < (bytes) n; i++) {
+        if (probe[i] == 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+string vex_os_file_read_all_text(string path)
+{
+    if (!path.ptr) {
+        return VEX_STR_EMPTY;
+    }
+    int fd = open(vex_str_cstr(vex_ctx_temp(), path), O_RDONLY);
+    if (fd < 0) {
+        return VEX_STR_EMPTY;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return VEX_STR_EMPTY;
+    }
+    bytes sz = (bytes) st.st_size;
+    u8 *buf = (u8*) vex_slice_alloc_raw(vex_ctx_arena(), 1u, sz + 1u);
+    if (!buf) {
+        close(fd);
+        return VEX_STR_EMPTY;
+    }
+    bytes total = 0u;
+    while (total < sz) {
+        ssize_t n = read(fd, buf + total, sz - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            vex_arena_free_raw(vex_ctx_arena(), buf, __FILE__, (u32) __LINE__);
+            return VEX_STR_EMPTY;
+        }
+        if (n == 0) {
+            break;
+        }
+        total = total + (bytes) n;
+    }
+    close(fd);
+    buf[total] = 0u;
+    return vex_str_from_parts((const char*) buf, total);
+}
+
+bool vex_os_file_write_all_u8(string path, VexSlice_u8 data)
+{
+    if (!path.ptr || (!data.ptr && data.len > 0u)) {
+        return false;
+    }
+    int fd = open(vex_str_cstr(vex_ctx_temp(), path), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         return false;
     }
@@ -371,11 +437,11 @@ u64 vex_os_file_fd_inode(i32 fd)
 
 i64 vex_os_file_size(string path)
 {
-    if (!path) {
+    if (!path.ptr) {
         return -1;
     }
     struct stat st;
-    if (stat(path, &st) != 0) {
+    if (stat(vex_str_cstr(vex_ctx_temp(), path), &st) != 0) {
         return -1;
     }
     return (i64) st.st_size;
@@ -383,38 +449,42 @@ i64 vex_os_file_size(string path)
 
 bool vex_os_file_exists(string path)
 {
-    if (!path) {
+    if (!path.ptr) {
         return false;
     }
-    return access(path, F_OK) == 0;
+    return access(vex_str_cstr(vex_ctx_temp(), path), F_OK) == 0;
 }
 
 bool vex_os_file_remove(string path)
 {
-    if (!path) {
+    if (!path.ptr) {
         return false;
     }
-    return unlink(path) == 0;
+    return unlink(vex_str_cstr(vex_ctx_temp(), path)) == 0;
 }
 
 bool vex_os_file_rename(string from, string to)
 {
-    if (!from || !to) {
+    if (!from.ptr || !to.ptr) {
         return false;
     }
-    return rename(from, to) == 0;
+    const char *cfrom = vex_str_cstr(vex_ctx_temp(), from);
+    const char *cto = vex_str_cstr(vex_ctx_temp(), to);
+    return rename(cfrom, cto) == 0;
 }
 
 bool vex_os_file_copy(string from, string to)
 {
-    if (!from || !to) {
+    if (!from.ptr || !to.ptr) {
         return false;
     }
-    int src = open(from, O_RDONLY);
+    const char *cfrom = vex_str_cstr(vex_ctx_temp(), from);
+    const char *cto = vex_str_cstr(vex_ctx_temp(), to);
+    int src = open(cfrom, O_RDONLY);
     if (src < 0) {
         return false;
     }
-    int dst = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int dst = open(cto, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (dst < 0) {
         close(src);
         return false;
@@ -457,14 +527,30 @@ bool vex_os_file_copy(string from, string to)
 
 u64 vex_os_file_inode(string path)
 {
-    if (!path) {
+    if (!path.ptr) {
         return 0u;
     }
     struct stat st;
-    if (stat(path, &st) != 0) {
+    if (stat(vex_str_cstr(vex_ctx_temp(), path), &st) != 0) {
         return 0u;
     }
     return (u64) st.st_ino;
+}
+
+i64 vex_os_file_mtime_ms(string path)
+{
+    if (!path.ptr || path.len == 0u) {
+        return -1;
+    }
+    struct stat st;
+    if (stat(vex_str_cstr(vex_ctx_temp(), path), &st) != 0) {
+        return -1;
+    }
+#if defined(__APPLE__)
+    return (i64) st.st_mtimespec.tv_sec * 1000LL + (i64) (st.st_mtimespec.tv_nsec / 1000000L);
+#else
+    return (i64) st.st_mtim.tv_sec * 1000LL + (i64) (st.st_mtim.tv_nsec / 1000000L);
+#endif
 }
 
 fn vex_os_file_close(i32 fd)
@@ -476,11 +562,11 @@ fn vex_os_file_close(i32 fd)
 
 bool vex_os_dir_exists(string path)
 {
-    if (!path || path[0] == '\0') {
+    if (!path.ptr || path.len == 0u) {
         return false;
     }
     struct stat st;
-    if (stat(path, &st) != 0) {
+    if (stat(vex_str_cstr(vex_ctx_temp(), path), &st) != 0) {
         return false;
     }
     return S_ISDIR(st.st_mode);
@@ -488,10 +574,11 @@ bool vex_os_dir_exists(string path)
 
 bool vex_os_dir_create(string path)
 {
-    if (!path || path[0] == '\0') {
+    if (!path.ptr || path.len == 0u) {
         return false;
     }
-    if (mkdir(path, 0755) == 0) {
+    const char *cpath = vex_str_cstr(vex_ctx_temp(), path);
+    if (mkdir(cpath, 0755) == 0) {
         return true;
     }
     return errno == EEXIST && vex_os_dir_exists(path);
@@ -499,15 +586,16 @@ bool vex_os_dir_create(string path)
 
 bool vex_os_dir_create_all(string path)
 {
-    if (!path || path[0] == '\0') {
+    if (!path.ptr || path.len == 0u) {
         return false;
     }
-    bytes len = strlen(path);
+    bytes len = path.len;
     if (len >= 4096u) {
         return false;
     }
     char buf[4096];
-    memcpy(buf, path, len + 1u);
+    memcpy(buf, path.ptr, len);
+    buf[len] = '\0';
     for (bytes i = 1u; i < len; i++) {
         if (buf[i] == '/' || buf[i] == '\\') {
             char saved = buf[i];
@@ -521,31 +609,31 @@ bool vex_os_dir_create_all(string path)
     if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
         return false;
     }
-    return vex_os_dir_exists(buf);
+    return vex_os_dir_exists(vex_str_from_parts(buf, len));
 }
 
 bool vex_os_dir_remove(string path)
 {
-    if (!path || path[0] == '\0') {
+    if (!path.ptr || path.len == 0u) {
         return false;
     }
-    return rmdir(path) == 0;
+    return rmdir(vex_str_cstr(vex_ctx_temp(), path)) == 0;
 }
 
 VexSlice_string vex_os_dir_list(string path)
 {
     VexSlice_string empty = { nullptr, 0u };
-    if (!path || path[0] == '\0') {
+    if (!path.ptr || path.len == 0u) {
         return empty;
     }
-    DIR *d = opendir(path);
+    DIR *d = opendir(vex_str_cstr(vex_ctx_temp(), path));
     if (!d) {
         return empty;
     }
     bytes count = 0u;
     struct dirent *ent = readdir(d);
     while (ent) {
-        string name = (*ent).d_name;
+        const char *name = (*ent).d_name;
         if (!(name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))) {
             count = count + 1u;
         }
@@ -565,13 +653,13 @@ VexSlice_string vex_os_dir_list(string path)
     bytes idx = 0u;
     ent = readdir(d);
     while (ent && idx < count) {
-        string name = (*ent).d_name;
+        const char *name = (*ent).d_name;
         if (!(name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))) {
             bytes nlen = strlen(name);
             char *copy = (char*) vex_arena_alloc(arena, 0x5354ULL, nlen + 1u, nullptr);
             if (copy) {
                 memcpy(copy, name, nlen + 1u);
-                items[idx] = copy;
+                items[idx] = vex_str_from_parts(copy, nlen);
                 idx = idx + 1u;
             }
         }
@@ -604,19 +692,19 @@ i32 vex_os_platform_id(void)
 string vex_os_platform_name(void)
 {
 #if defined(__APPLE__) && defined(__aarch64__)
-    return "VEX_PLATFORM_APPLE_SILICON";
+    return VEX_STR_LIT("VEX_PLATFORM_APPLE_SILICON");
 #elif defined(__APPLE__) && defined(__x86_64__)
-    return "VEX_PLATFORM_APPLE_X86_64";
+    return VEX_STR_LIT("VEX_PLATFORM_APPLE_X86_64");
 #elif defined(__linux__) && defined(__x86_64__)
-    return "VEX_PLATFORM_LINUX_X86_64";
+    return VEX_STR_LIT("VEX_PLATFORM_LINUX_X86_64");
 #elif defined(__linux__) && defined(__aarch64__)
-    return "VEX_PLATFORM_LINUX_ARM64";
+    return VEX_STR_LIT("VEX_PLATFORM_LINUX_ARM64");
 #elif defined(_WIN32) && defined(_M_X64)
-    return "VEX_PLATFORM_WINDOWS_X86_64";
+    return VEX_STR_LIT("VEX_PLATFORM_WINDOWS_X86_64");
 #elif defined(_WIN32) && defined(_M_ARM64)
-    return "VEX_PLATFORM_WINDOWS_ARM64";
+    return VEX_STR_LIT("VEX_PLATFORM_WINDOWS_ARM64");
 #else
-    return "VEX_PLATFORM_UNKNOWN";
+    return VEX_STR_LIT("VEX_PLATFORM_UNKNOWN");
 #endif
 }
 
@@ -674,4 +762,36 @@ u64 vex_os_random_u64(void)
         return 0u;
     }
     return val;
+}
+
+string vex_os_dir_cwd(void)
+{
+    char buf[4096];
+    if (!getcwd(buf, sizeof(buf))) {
+        return VEX_STR_LIT(".");
+    }
+    bytes len = (bytes) strlen(buf);
+    VexArena *arena = vex_ctx_arena();
+    char *copy = (char*) vex_slice_alloc_raw(arena, 1u, len + 1u);
+    if (!copy) {
+        return VEX_STR_LIT(".");
+    }
+    memcpy(copy, buf, len + 1u);
+    return vex_str_from_parts(copy, len);
+}
+
+string vex_os_local_hms(void)
+{
+    time_t now = time(nullptr);
+    struct tm lt;
+    if (!localtime_r(&now, &lt)) {
+        return VEX_STR_LIT("00:00:00");
+    }
+    VexArena *arena = vex_ctx_arena();
+    char *copy = (char*) vex_slice_alloc_raw(arena, 1u, 16u);
+    if (!copy) {
+        return VEX_STR_LIT("00:00:00");
+    }
+    int n = snprintf(copy, 16u, "%02d:%02d:%02d", lt.tm_hour, lt.tm_min, lt.tm_sec);
+    return vex_str_from_parts(copy, n > 0 ? (bytes) n : 0u);
 }
