@@ -5,34 +5,6 @@
 #define VEX_REL_BUCKET_CAP 256u
 #define VEX_REL_SCHEMA_CAP 128u
 
-/**
- * One open-addressed hash slot in the cold Relational symbol registry.
- *
- * char       *key      - owned NUL-terminated symbol name
- * const char *typeName - optional NUL-terminated type name
- * uint64_t    value    - stored 64-bit value or handle bits
- * uint32_t    hash     - cached FNV-1a hash of key
- * bool        occupied - true when slot holds a live binding
- */
-typedef struct VexRelEntry {
-    char       *key;
-    const char *typeName;
-    uint64_t    value;
-    uint32_t    hash;
-    bool        occupied;
-} VexRelEntry;
-
-/**
- * One registered class public-field schema entry for Relational.fields().
- *
- * char *typeName   - owned NUL-terminated class name
- * char *fieldsList - owned comma-separated public field list
- */
-typedef struct VexRelSchema {
-    char *typeName;
-    char *fieldsList;
-} VexRelSchema;
-
 static VexRelEntry  s_relEntries[VEX_REL_BUCKET_CAP];
 static VexRelSchema s_relSchemas[VEX_REL_SCHEMA_CAP];
 static uint32_t     s_relSchemaCount = 0u;
