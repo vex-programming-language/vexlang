@@ -66,6 +66,34 @@ typedef struct VexReTable {
 } VexReTable;
 
 /**
+ * One open-addressed hash slot in the cold Relational symbol registry.
+ *
+ * char       *key      - owned NUL-terminated symbol name
+ * const char *typeName - optional NUL-terminated type name
+ * uint64_t    value    - stored 64-bit value or handle bits
+ * uint32_t    hash     - cached FNV-1a hash of key
+ * bool        occupied - true when slot holds a live binding
+ */
+typedef struct VexRelEntry {
+    char       *key;
+    const char *typeName;
+    uint64_t    value;
+    uint32_t    hash;
+    bool        occupied;
+} VexRelEntry;
+
+/**
+ * One registered class public-field schema entry for Relational.fields().
+ *
+ * char *typeName   - owned NUL-terminated class name
+ * char *fieldsList - owned comma-separated public field list
+ */
+typedef struct VexRelSchema {
+    char *typeName;
+    char *fieldsList;
+} VexRelSchema;
+
+/**
  * Initializes a homogeneous ReTable with BE6C magic header and initial capacity.
  * @param tbl        table to initialize
  * @param typeId     numeric class type identifier
