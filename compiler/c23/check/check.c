@@ -150,14 +150,19 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                             (*sc).hadError = true;
                         }
                     }
+                    bool isRangeLitInit = !(*s).as.varDecl.isSlice &&
+                                          VexStr_equalsC((*s).as.varDecl.typeName, "range") &&
+                                          VexCheck_validateRangeLit(sc, (*s).as.varDecl.init);
                     VexInferredType rhsTy = VexCheck_inferType(sc, (*s).as.varDecl.init);
-                    bool initCompat = (!(*s).as.varDecl.isSlice &&
-                                       VexCheck_isCoexistType((*s).as.varDecl.typeName) &&
-                                       (*s).as.varDecl.genericArgCount > 0u)
-                                          ? VexCheck_coexistAccepts(sc, (*s).as.varDecl.genericArgs,
-                                                                    (*s).as.varDecl.genericArgCount, rhsTy)
-                                          : VexCheck_typesCompatible(sc, (*s).as.varDecl.typeName,
-                                                                     (*s).as.varDecl.isSlice, rhsTy);
+                    bool initCompat = isRangeLitInit
+                                          ? true
+                                          : ((!(*s).as.varDecl.isSlice &&
+                                              VexCheck_isCoexistType((*s).as.varDecl.typeName) &&
+                                              (*s).as.varDecl.genericArgCount > 0u)
+                                                 ? VexCheck_coexistAccepts(sc, (*s).as.varDecl.genericArgs,
+                                                                           (*s).as.varDecl.genericArgCount, rhsTy)
+                                                 : VexCheck_typesCompatible(sc, (*s).as.varDecl.typeName,
+                                                                            (*s).as.varDecl.isSlice, rhsTy));
                     (*sc).expectUtf8ViewSlice = prevExpectUtf8View;
                     if (!initCompat) {
                         bool isEnumErr = VexCheck_isEnumType(sc, (*s).as.varDecl.typeName) ||
@@ -208,13 +213,9 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                         VexLocalVar *srcVar = VexScope_find(sc, (*(*s).as.varDecl.init).as.lit);
                         bool lhsIsOwnedWrapper = !(*s).as.varDecl.isSlice &&
                                                  (VexStr_equalsC((*s).as.varDecl.typeName, "virtual") ||
-                                                  VexStr_equalsC((*s).as.varDecl.typeName, "Virtual") ||
                                                   VexStr_equalsC((*s).as.varDecl.typeName, "mail") ||
-                                                  VexStr_equalsC((*s).as.varDecl.typeName, "Mail") ||
                                                   VexStr_equalsC((*s).as.varDecl.typeName, "secure") ||
-                                                  VexStr_equalsC((*s).as.varDecl.typeName, "Secure") ||
-                                                  VexStr_equalsC((*s).as.varDecl.typeName, "transient") ||
-                                                  VexStr_equalsC((*s).as.varDecl.typeName, "Transient"));
+                                                  VexStr_equalsC((*s).as.varDecl.typeName, "transient"));
                         bool unwrappingPrim = srcVar && !(*srcVar).isSlice &&
                                               VexCheck_isPrimWrapperType(sc, (*srcVar).typeName) &&
                                               !VexStr_equals((*srcVar).typeName, (*s).as.varDecl.typeName);
@@ -391,7 +392,7 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                                 vex_warn_w_empty_004_compound_assignment_1_has_no((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*v).name.data, (bytes)((i32) (*v).name.len)));
                             }
                         }
-                        if (((*v).isAtomic || (!(*v).isSlice && (VexStr_equalsC((*v).typeName, "atomic") || VexStr_equalsC((*v).typeName, "Atomic")))) &&
+                        if (((*v).isAtomic || (!(*v).isSlice && VexStr_equalsC((*v).typeName, "atomic"))) &&
                             (*s).as.assign.op == VEX_TOK_ASSIGN && (*s).as.assign.value &&
                             (*(*s).as.assign.value).kind == VEX_EXPR_BINARY &&
                             (*(*s).as.assign.value).as.binary.left &&
@@ -422,12 +423,17 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                                 (*s).as.assign.value && (*(*s).as.assign.value).kind == VEX_EXPR_SLICE) {
                                 (*sc).expectUtf8ViewSlice = true;
                             }
+                            bool isRangeLitAssign = !(*v).isSlice &&
+                                                    VexStr_equalsC((*v).typeName, "range") &&
+                                                    VexCheck_validateRangeLit(sc, (*s).as.assign.value);
                             VexInferredType rhsTy = VexCheck_inferType(sc, (*s).as.assign.value);
-                            bool assignCompat = (!(*v).isSlice && VexCheck_isCoexistType((*v).typeName) &&
-                                                 (*v).genericArgCount > 0u)
-                                                    ? VexCheck_coexistAccepts(sc, (*v).genericArgs,
-                                                                              (*v).genericArgCount, rhsTy)
-                                                    : VexCheck_typesCompatible(sc, (*v).typeName, (*v).isSlice, rhsTy);
+                            bool assignCompat = isRangeLitAssign
+                                                    ? true
+                                                    : ((!(*v).isSlice && VexCheck_isCoexistType((*v).typeName) &&
+                                                        (*v).genericArgCount > 0u)
+                                                           ? VexCheck_coexistAccepts(sc, (*v).genericArgs,
+                                                                                     (*v).genericArgCount, rhsTy)
+                                                           : VexCheck_typesCompatible(sc, (*v).typeName, (*v).isSlice, rhsTy));
                             (*sc).expectUtf8ViewSlice = prevAC;
                             if (!assignCompat) {
                                 bool isEnumErr = VexCheck_isEnumType(sc, (*v).typeName) ||
@@ -607,14 +613,18 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                         } else if (!VexCheck_isClassGenericParam((*sc).currentFile, rty)) {
                             VexCheck_checkIntLitRange(sc, rty, rsl, (*s).as.ret.value, (*s).line, (*s).col);
                             VexCheck_checkFloatLitInf(sc, rty, rsl, (*s).as.ret.value, (*s).line, (*s).col);
+                            bool isRangeLitRet = !rsl && VexStr_equalsC(rty, "range") &&
+                                                 VexCheck_validateRangeLit(sc, (*s).as.ret.value);
                             VexInferredType vt = VexCheck_inferType(sc, (*s).as.ret.value);
-                            bool retCompat = (!rsl && VexCheck_isCoexistType(rty) &&
-                                              (*(*sc).currentMethod).returnGenericArgCount > 0u)
-                                                 ? VexCheck_coexistAccepts(
-                                                       sc, (*(*sc).currentMethod).returnGenericArgs,
-                                                       (*(*sc).currentMethod).returnGenericArgCount, vt)
-                                                 : (VexCheck_typesCompatible(sc, rty, rsl, vt) ||
-                                                    (!rsl && !vt.isSlice && VexCheck_isSubclassOf(sc, vt.name, rty)));
+                            bool retCompat = isRangeLitRet
+                                                 ? true
+                                                 : ((!rsl && VexCheck_isCoexistType(rty) &&
+                                                     (*(*sc).currentMethod).returnGenericArgCount > 0u)
+                                                        ? VexCheck_coexistAccepts(
+                                                              sc, (*(*sc).currentMethod).returnGenericArgs,
+                                                              (*(*sc).currentMethod).returnGenericArgCount, vt)
+                                                        : (VexCheck_typesCompatible(sc, rty, rsl, vt) ||
+                                                           (!rsl && !vt.isSlice && VexCheck_isSubclassOf(sc, vt.name, rty))));
                             if (vt.isKnown && !retCompat) {
                                 vex_err_return_return_type_mismatch_expected_got((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*(*sc).currentMethod).name.data, (bytes)((i32) (*(*sc).currentMethod).name.len)), VexStr_fromParts(rty.data, (bytes)((i32) rty.len)), rsl ? "[]" : "", VexStr_fromParts(vt.name.data, (bytes)((i32) vt.name.len)), vt.isSlice ? "[]" : "");
                                 (*sc).hadError = true;
@@ -896,52 +906,173 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                     vex_err_lex_004_loop_variable_shadows_reserved_primitive((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*s).as.forIn.varName.data, (bytes)((i32) (*s).as.forIn.varName.len)));
                     (*sc).hadError = true;
                 }
-                VexCheck_exprLiveness(sc, (*s).as.forIn.iterable);
-                VexInferredType itTy = VexCheck_inferType(sc, (*s).as.forIn.iterable);
-                if (itTy.isKnown && !itTy.isSlice &&
-                    (VexStr_equalsC(itTy.name, "Array") || VexStr_equalsC(itTy.name, "array"))) {
-                    const VexStr *gArgs = nullptr;
-                    bytes gCount = 0u;
-                    if (VexCheck_resolveExprGenericArgs(sc, (*s).as.forIn.iterable, &gArgs, &gCount) && gCount == 1u) {
-                        itTy.name = gArgs[0];
-                        itTy.isSlice = true;
+                readonly VexExpr *iterExpr = (*s).as.forIn.iterable;
+                bool isScalarRange = iterExpr &&
+                                     (*iterExpr).kind == VEX_EXPR_SLICE &&
+                                     (*iterExpr).as.slice.object &&
+                                     (*(*iterExpr).as.slice.object).kind == VEX_EXPR_IDENT &&
+                                     !VexScope_find(sc, (*(*iterExpr).as.slice.object).as.lit) &&
+                                     VexCheck_isTypeName(sc, (*(*iterExpr).as.slice.object).as.lit);
+                VexStr loopTy = (*s).as.forIn.typeName;
+                bool isBareRange = !isScalarRange && iterExpr &&
+                                   (*iterExpr).kind == VEX_EXPR_VIEW_LIT &&
+                                   ((*iterExpr).as.viewLit.itemCount == 2u || (*iterExpr).as.viewLit.itemCount == 3u) &&
+                                   !(*s).as.forIn.isSlice &&
+                                   (loopTy.len == 0u || VexCheck_isIntType(loopTy));
+                if (isScalarRange || isBareRange) {
+                    VexStr rangeTy = isScalarRange
+                                         ? (*(*iterExpr).as.slice.object).as.lit
+                                         : (loopTy.len > 0u ? loopTy : VexStr_fromC("i32"));
+                    readonly VexExpr *rStart = isScalarRange ? (*iterExpr).as.slice.start : (*iterExpr).as.viewLit.items[0];
+                    readonly VexExpr *rEnd = isScalarRange ? (*iterExpr).as.slice.end : (*iterExpr).as.viewLit.items[1];
+                    readonly VexExpr *rStep = isScalarRange
+                                                  ? (*iterExpr).as.slice.step
+                                                  : ((*iterExpr).as.viewLit.itemCount == 3u ? (*iterExpr).as.viewLit.items[2] : nullptr);
+                    if (!VexCheck_isIntType(rangeTy)) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*iterExpr).line), (u32)((*iterExpr).col),
+                                          "[RANGE] scalar range requires an integer primitive type (i8..i64, u8..u64, bytes), got '%.*s'",
+                                          (int) rangeTy.len, rangeTy.data);
+                        (*sc).hadError = true;
                     }
-                }
-                if (itTy.isKnown && !itTy.isSlice &&
-                    !VexStr_equalsC(itTy.name, "Range") &&
-                    !VexStr_equalsC(itTy.name, "any") &&
-                    !VexCheck_isSubclassOf(sc, itTy.name, VexStr_fromC("Iterable")) &&
-                    !VexCheck_isSubclassOf(sc, itTy.name, VexStr_fromC("ArrayIterator")) &&
-                    !VexCheck_isSubclassOf(sc, itTy.name, VexStr_fromC("LinkedIterator"))) {
-                    vex_err_type_iterable_must_slice_t_range((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts(itTy.name.data, (bytes)((i32) itTy.name.len)));
-                    (*sc).hadError = true;
-                } else if (itTy.isKnown && (*s).as.forIn.typeName.len > 0u &&
-                           !VexStr_equalsC(itTy.name, "any") &&
-                           !((*sc).currentFile && VexCheck_isClassGenericParam((*sc).currentFile, (*s).as.forIn.typeName)) &&
-                           !((*sc).currentFile && VexCheck_isClassGenericParam((*sc).currentFile, itTy.name))) {
-                    if (itTy.isSlice) {
+                    if (!rStart || !rEnd) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*iterExpr).line), (u32)((*iterExpr).col),
+                                          "[RANGE] scalar range '%.*s[first, last]' requires both 'first' and 'last' bounds",
+                                          (int) rangeTy.len, rangeTy.data);
+                        (*sc).hadError = true;
+                    }
+                    VexCheck_exprLiveness(sc, rStart);
+                    VexCheck_exprLiveness(sc, rEnd);
+                    VexCheck_exprLiveness(sc, rStep);
+                    if (rStart) {
+                        VexInferredType st = VexCheck_inferType(sc, rStart);
+                        if (st.isKnown && (st.isSlice || (!VexCheck_isIntType(st.name) && !VexStr_equalsC(st.name, "int_lit")))) {
+                            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*rStart).line), (u32)((*rStart).col),
+                                              "[RANGE] scalar range start bound must be an integer, got '%.*s%s'",
+                                              (int) st.name.len, st.name.data, st.isSlice ? "[]" : "");
+                            (*sc).hadError = true;
+                        }
+                    }
+                    if (rEnd) {
+                        VexInferredType et = VexCheck_inferType(sc, rEnd);
+                        if (et.isKnown && (et.isSlice || (!VexCheck_isIntType(et.name) && !VexStr_equalsC(et.name, "int_lit")))) {
+                            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*rEnd).line), (u32)((*rEnd).col),
+                                              "[RANGE] scalar range end bound must be an integer, got '%.*s%s'",
+                                              (int) et.name.len, et.name.data, et.isSlice ? "[]" : "");
+                            (*sc).hadError = true;
+                        }
+                    }
+                    if (rStep) {
+                        VexInferredType spt = VexCheck_inferType(sc, rStep);
+                        if (spt.isKnown && (spt.isSlice || (!VexCheck_isIntType(spt.name) && !VexStr_equalsC(spt.name, "int_lit")))) {
+                            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*rStep).line), (u32)((*rStep).col),
+                                              "[RANGE] scalar range step must be an integer, got '%.*s%s'",
+                                              (int) spt.name.len, spt.name.data, spt.isSlice ? "[]" : "");
+                            (*sc).hadError = true;
+                        }
+                    }
+                    i64 startConst = 0;
+                    i64 endConst = 0;
+                    i64 stepConst = 1;
+                    bool hasStartConst = rStart &&
+                                         VexCheck_evalConstIntWithInits(rStart, nullptr, 0u, &startConst);
+                    bool hasEndConst = rEnd &&
+                                       VexCheck_evalConstIntWithInits(rEnd, nullptr, 0u, &endConst);
+                    bool hasStepConst = rStep
+                                            ? VexCheck_evalConstIntWithInits(rStep, nullptr, 0u, &stepConst)
+                                            : true;
+                    if (VexCheck_isIntType(rangeTy) && vex_prim_is_unsigned(rangeTy)) {
+                        if (hasStartConst && startConst < 0) {
+                            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*iterExpr).line), (u32)((*iterExpr).col),
+                                              "[RANGE] unsigned scalar range '%.*s' cannot have negative start bound %lld",
+                                              (int) rangeTy.len, rangeTy.data, (long long) startConst);
+                            (*sc).hadError = true;
+                        }
+                        if (hasEndConst && endConst < 0) {
+                            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*iterExpr).line), (u32)((*iterExpr).col),
+                                              "[RANGE] unsigned scalar range '%.*s' cannot have negative end bound %lld",
+                                              (int) rangeTy.len, rangeTy.data, (long long) endConst);
+                            (*sc).hadError = true;
+                        }
+                    }
+                    if (hasStepConst && stepConst == 0) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*iterExpr).line), (u32)((*iterExpr).col),
+                                          "[RANGE] scalar range step cannot be 0 (infinite loop)");
+                        (*sc).hadError = true;
+                    }
+                    if (hasStartConst && hasEndConst && hasStepConst && stepConst != 0) {
+                        if (stepConst > 0 && startConst > endConst) {
+                            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*iterExpr).line), (u32)((*iterExpr).col),
+                                              "[RANGE] scalar range '%.*s[%lld, %lld, %lld]' has positive step with first > last (mismatched direction)",
+                                              (int) rangeTy.len, rangeTy.data, (long long) startConst, (long long) endConst, (long long) stepConst);
+                            (*sc).hadError = true;
+                        } else if (stepConst < 0 && startConst < endConst) {
+                            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*iterExpr).line), (u32)((*iterExpr).col),
+                                              "[RANGE] scalar range '%.*s[%lld, %lld, %lld]' has negative step with first < last (mismatched direction)",
+                                              (int) rangeTy.len, rangeTy.data, (long long) startConst, (long long) endConst, (long long) stepConst);
+                            (*sc).hadError = true;
+                        }
+                    }
+                    if (loopTy.len > 0u) {
                         VexInferredType elemTy;
-                        elemTy.name = itTy.name;
+                        elemTy.name = rangeTy;
                         elemTy.isSlice = false;
                         elemTy.isLiteral = false;
                         elemTy.isKnown = true;
-                        if (!VexCheck_typesCompatible(sc, (*s).as.forIn.typeName, (*s).as.forIn.isSlice, elemTy)) {
-                            vex_err_cast_variable_type_does_not_match((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*s).as.forIn.typeName.data, (bytes)((i32) (*s).as.forIn.typeName.len)), (*s).as.forIn.isSlice ? "[]" : "", VexStr_fromParts(itTy.name.data, (bytes)((i32) itTy.name.len)));
+                        if ((*s).as.forIn.isSlice || !VexCheck_typesCompatible(sc, loopTy, false, elemTy)) {
+                            vex_err_cast_variable_type_does_not_match((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*s).as.forIn.typeName.data, (bytes)((i32) (*s).as.forIn.typeName.len)), (*s).as.forIn.isSlice ? "[]" : "", VexStr_fromParts(rangeTy.data, (bytes)((i32) rangeTy.len)));
                             (*sc).hadError = true;
                         }
-                    } else if (VexStr_equalsC(itTy.name, "Range")) {
-                        if ((*s).as.forIn.isSlice || !VexCheck_isIntType((*s).as.forIn.typeName)) {
-                            vex_err_cast_over_range_requires_integer_variable((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*s).as.forIn.typeName.data, (bytes)((i32) (*s).as.forIn.typeName.len)), (*s).as.forIn.isSlice ? "[]" : "");
-                            (*sc).hadError = true;
+                    } else {
+                        loopTy = rangeTy;
+                    }
+                } else {
+                    VexCheck_exprLiveness(sc, (*s).as.forIn.iterable);
+                    VexInferredType itTy = VexCheck_inferType(sc, (*s).as.forIn.iterable);
+                    if (itTy.isKnown && !itTy.isSlice &&
+                        (VexStr_equalsC(itTy.name, "Array") || VexStr_equalsC(itTy.name, "array"))) {
+                        const VexStr *gArgs = nullptr;
+                        bytes gCount = 0u;
+                        if (VexCheck_resolveExprGenericArgs(sc, (*s).as.forIn.iterable, &gArgs, &gCount) && gCount == 1u) {
+                            itTy.name = gArgs[0];
+                            itTy.isSlice = true;
                         }
                     }
-                }
-                VexStr loopTy = (*s).as.forIn.typeName;
-                if (loopTy.len == 0u) {
-                    if (itTy.isKnown && itTy.isSlice) {
-                        loopTy = itTy.name;
-                    } else if (itTy.isKnown && VexStr_equalsC(itTy.name, "Range")) {
-                        loopTy = VexStr_fromC("i64");
+                    if (itTy.isKnown && !itTy.isSlice &&
+                        !VexStr_equalsC(itTy.name, "Range") &&
+                        !VexStr_equalsC(itTy.name, "range") &&
+                        !VexStr_equalsC(itTy.name, "any") &&
+                        !VexCheck_isSubclassOf(sc, itTy.name, VexStr_fromC("Iterable")) &&
+                        !VexCheck_isSubclassOf(sc, itTy.name, VexStr_fromC("ArrayIterator")) &&
+                        !VexCheck_isSubclassOf(sc, itTy.name, VexStr_fromC("LinkedIterator"))) {
+                        vex_err_type_iterable_must_slice_t_range((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts(itTy.name.data, (bytes)((i32) itTy.name.len)));
+                        (*sc).hadError = true;
+                    } else if (itTy.isKnown && (*s).as.forIn.typeName.len > 0u &&
+                               !VexStr_equalsC(itTy.name, "any") &&
+                               !((*sc).currentFile && VexCheck_isClassGenericParam((*sc).currentFile, (*s).as.forIn.typeName)) &&
+                               !((*sc).currentFile && VexCheck_isClassGenericParam((*sc).currentFile, itTy.name))) {
+                        if (itTy.isSlice) {
+                            VexInferredType elemTy;
+                            elemTy.name = itTy.name;
+                            elemTy.isSlice = false;
+                            elemTy.isLiteral = false;
+                            elemTy.isKnown = true;
+                            if (!VexCheck_typesCompatible(sc, (*s).as.forIn.typeName, (*s).as.forIn.isSlice, elemTy)) {
+                                vex_err_cast_variable_type_does_not_match((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*s).as.forIn.typeName.data, (bytes)((i32) (*s).as.forIn.typeName.len)), (*s).as.forIn.isSlice ? "[]" : "", VexStr_fromParts(itTy.name.data, (bytes)((i32) itTy.name.len)));
+                                (*sc).hadError = true;
+                            }
+                        } else if (VexStr_equalsC(itTy.name, "Range") || VexStr_equalsC(itTy.name, "range")) {
+                            if ((*s).as.forIn.isSlice || !VexCheck_isIntType((*s).as.forIn.typeName)) {
+                                vex_err_cast_over_range_requires_integer_variable((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*s).as.forIn.typeName.data, (bytes)((i32) (*s).as.forIn.typeName.len)), (*s).as.forIn.isSlice ? "[]" : "");
+                                (*sc).hadError = true;
+                            }
+                        }
+                    }
+                    if (loopTy.len == 0u) {
+                        if (itTy.isKnown && itTy.isSlice) {
+                            loopTy = itTy.name;
+                        } else if (itTy.isKnown && VexStr_equalsC(itTy.name, "Range")) {
+                            loopTy = VexStr_fromC("i64");
+                        }
                     }
                 }
                 VexScope_add(sc, (*s).as.forIn.varName, loopTy,
@@ -958,6 +1089,9 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                     vex_warn_switch_empty_switch_statement((*sc).filename, (u32)((*s).line), (u32)((*s).col));
                 }
                 VexInferredType swTy = VexCheck_inferType(sc, (*s).as.switchStmt.expr);
+                readonly VexParamDecl *swParamDecl = (swTy.isKnown && !swTy.isSlice)
+                                                         ? vex_overseer_find_param_decl((*sc).overseer, (*sc).currentFile, swTy.name, nullptr)
+                                                         : nullptr;
                 if (swTy.isKnown && (swTy.isSlice ||
                                      (!VexCheck_isIntType(swTy.name) &&
                                       !vex_prim_is_bits(swTy.name) &&
@@ -967,6 +1101,7 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                                       !VexStr_equalsC(swTy.name, "any") &&
                                       !VexCheck_isEnumType(sc, swTy.name) &&
                                       !VexCheck_isCoexistType(swTy.name) &&
+                                      swParamDecl == nullptr &&
                                       !VexCheck_isPrimWrapperType(sc, swTy.name)))) {
                     vex_err_switch_switch_expression_must_integer_utf8((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts(swTy.name.data, (bytes)((i32) swTy.name.len)), swTy.isSlice ? "[]" : "");
                     (*sc).hadError = true;
@@ -982,11 +1117,18 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                     merged = (VexLiveState*) VexCompilerArena_alloc((*sc).arena, snapN * sizeof(VexLiveState));
                     beforeNull = (bool*) VexCompilerArena_alloc((*sc).arena, snapN * sizeof(bool));
                     mergedNull = (bool*) VexCompilerArena_alloc((*sc).arena, snapN * sizeof(bool));
+                    bool hasDefaultArm = false;
+                    for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
+                        if ((*s).as.switchStmt.cases[c].isDefault) {
+                            hasDefaultArm = true;
+                            break;
+                        }
+                    }
                     for (bytes k = 0u; k < snapN; k++) {
                         before[k] = (*sc).vars[k].state;
                         merged[k] = (*sc).vars[k].state;
                         beforeNull[k] = (*sc).vars[k].isNullKnown;
-                        mergedNull[k] = (*sc).vars[k].isNullKnown;
+                        mergedNull[k] = hasDefaultArm ? true : (*sc).vars[k].isNullKnown;
                     }
                 }
                 (*sc).switchDepth = (*sc).switchDepth + 1u;
@@ -997,6 +1139,23 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                     }
                     for (bytes vi = 0u; vi < (*s).as.switchStmt.cases[c].valueCount; vi++) {
                         VexCheck_exprLiveness(sc, (*s).as.switchStmt.cases[c].values[vi]);
+                    }
+                    VexLocalVar *narrowedSwVar = nullptr;
+                    VexStr prevNarrowVariant;
+                    memset(&prevNarrowVariant, 0, sizeof(VexStr));
+                    if (swParamDecl && (*s).as.switchStmt.expr && (*(*s).as.switchStmt.expr).kind == VEX_EXPR_IDENT &&
+                        !(*s).as.switchStmt.cases[c].isDefault && (*s).as.switchStmt.cases[c].valueCount == 1u) {
+                        readonly VexExpr *cvExpr = (*s).as.switchStmt.cases[c].values[0];
+                        if (cvExpr && (*cvExpr).kind == VEX_EXPR_MEMBER &&
+                            (*cvExpr).as.member.object && (*(*cvExpr).as.member.object).kind == VEX_EXPR_IDENT &&
+                            VexStr_equals((*(*cvExpr).as.member.object).as.lit, (*swParamDecl).name) &&
+                            vex_overseer_find_param_variant(swParamDecl, (*cvExpr).as.member.field, nullptr) != nullptr) {
+                            narrowedSwVar = VexScope_find(sc, (*(*s).as.switchStmt.expr).as.lit);
+                            if (narrowedSwVar) {
+                                prevNarrowVariant = (*narrowedSwVar).paramVariant;
+                                (*narrowedSwVar).paramVariant = (*cvExpr).as.member.field;
+                            }
+                        }
                     }
                     bytes caseScopeStart = (*sc).count;
                     if ((*s).as.switchStmt.cases[c].isTypeCase &&
@@ -1013,6 +1172,9 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                         (*cv).wasRead = true;
                     }
                     VexCheck_stmts(sc, (*s).as.switchStmt.cases[c].body, (*s).as.switchStmt.cases[c].bodyCount);
+                    if (narrowedSwVar) {
+                        (*narrowedSwVar).paramVariant = prevNarrowVariant;
+                    }
                     if ((*s).as.switchStmt.cases[c].isTypeCase &&
                         (*s).as.switchStmt.cases[c].caseVarName.len > 0u) {
                         (*sc).count = caseScopeStart;
@@ -1025,8 +1187,8 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                             if ((*sc).vars[k].state == VEX_LIVE_DECONSTRUCTED) {
                                 merged[k] = VEX_LIVE_DECONSTRUCTED;
                             }
-                            if ((*sc).vars[k].isNullKnown) {
-                                mergedNull[k] = true;
+                            if (!(*sc).vars[k].isNullKnown) {
+                                mergedNull[k] = false;
                             }
                         }
                     }
@@ -1102,18 +1264,18 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
  */
 static bool VexCheck_isNonAbiSafeType(VexStr ty)
 {
-    return VexStr_equalsC(ty, "sync") || VexStr_equalsC(ty, "Sync") ||
-           VexStr_equalsC(ty, "lazy") || VexStr_equalsC(ty, "Lazy") ||
-           VexStr_equalsC(ty, "reactive") || VexStr_equalsC(ty, "Reactive") ||
-           VexStr_equalsC(ty, "future") || VexStr_equalsC(ty, "Future") ||
-           VexStr_equalsC(ty, "maybe") || VexStr_equalsC(ty, "Maybe") ||
-           VexStr_equalsC(ty, "probable") || VexStr_equalsC(ty, "Probable") ||
-           VexStr_equalsC(ty, "virtual") || VexStr_equalsC(ty, "Virtual") ||
-           VexStr_equalsC(ty, "mail") || VexStr_equalsC(ty, "Mail") ||
-           VexStr_equalsC(ty, "secure") || VexStr_equalsC(ty, "Secure") ||
-           VexStr_equalsC(ty, "transient") || VexStr_equalsC(ty, "Transient") ||
-           VexStr_equalsC(ty, "parallel") || VexStr_equalsC(ty, "Parallel") ||
-           VexStr_equalsC(ty, "coexist") || VexStr_equalsC(ty, "Coexist");
+    return VexStr_equalsC(ty, "sync") ||
+           VexStr_equalsC(ty, "lazy") ||
+           VexStr_equalsC(ty, "reactive") ||
+           VexStr_equalsC(ty, "future") ||
+           VexStr_equalsC(ty, "maybe") ||
+           VexStr_equalsC(ty, "probable") ||
+           VexStr_equalsC(ty, "virtual") ||
+           VexStr_equalsC(ty, "mail") ||
+           VexStr_equalsC(ty, "secure") ||
+           VexStr_equalsC(ty, "transient") ||
+           VexStr_equalsC(ty, "parallel") ||
+           VexStr_equalsC(ty, "coexist");
 }
 
 static bool VexCheck_endsWithC(VexStr s, const char *suffix)
@@ -1262,8 +1424,7 @@ static fn VexPlanned_walkExpr(VexPlannedCtx *pc, readonly VexExpr *e)
                     readonly VexModuleVar *mv = &(*(*pc).file).modVars[m];
                     if (VexStr_equals((*mv).name, (*e).as.lit) &&
                         !(*mv).isAtomic && !(*mv).isFinal &&
-                        !VexStr_equalsC((*mv).typeName, "sync") &&
-                        !VexStr_equalsC((*mv).typeName, "Sync")) {
+                        !VexStr_equalsC((*mv).typeName, "sync")) {
                         vex_warn_w_thread_003_unprotected_module_var((*(*pc).file).filename, (u32)((*e).line), (u32)((*e).col));
                     }
                 }
@@ -1334,7 +1495,7 @@ static fn VexPlanned_walkExpr(VexPlannedCtx *pc, readonly VexExpr *e)
             if ((*e).as.call.callee) {
                 if ((*(*e).as.call.callee).kind == VEX_EXPR_IDENT) {
                     VexStr cn = (*(*e).as.call.callee).as.lit;
-                    if (VexStr_equalsC(cn, "probable") || VexStr_equalsC(cn, "Probable")) {
+                    if (VexStr_equalsC(cn, "probable")) {
                         for (bytes ai = 0u; ai < (*e).as.call.argCount; ai++) {
                             readonly VexExpr *arg = (*e).as.call.args[ai];
                             if (arg && (*arg).kind == VEX_EXPR_FLOAT) {
@@ -1358,7 +1519,7 @@ static fn VexPlanned_walkExpr(VexPlannedCtx *pc, readonly VexExpr *e)
                     if (VexStr_equalsC(on, "Thread") || VexStr_equalsC(on, "Future") || VexStr_equalsC(on, "Parallel")) {
                         isTaskCall = true;
                     }
-                    if ((VexStr_equalsC(on, "probable") || VexStr_equalsC(on, "Probable")) &&
+                    if (VexStr_equalsC(on, "probable") &&
                         (*e).as.call.argCount > 0u) {
                         for (bytes ai = 0u; ai < (*e).as.call.argCount; ai++) {
                             readonly VexExpr *arg = (*e).as.call.args[ai];
@@ -1453,10 +1614,10 @@ static fn VexPlanned_walkStmts(VexPlannedCtx *pc, VexStmt *readonly *stmts, byte
                     (*loc).typeName = (*s).as.varDecl.typeName;
                     (*loc).line = (*s).line;
                     (*loc).col = (*s).col;
-                    (*loc).isReactive = VexStr_equalsC((*loc).typeName, "reactive") || VexStr_equalsC((*loc).typeName, "Reactive");
-                    (*loc).isFuture = VexStr_equalsC((*loc).typeName, "future") || VexStr_equalsC((*loc).typeName, "Future");
-                    (*loc).isVirtual = VexStr_equalsC((*loc).typeName, "virtual") || VexStr_equalsC((*loc).typeName, "Virtual");
-                    (*loc).isSync = VexStr_equalsC((*loc).typeName, "sync") || VexStr_equalsC((*loc).typeName, "Sync");
+                    (*loc).isReactive = VexStr_equalsC((*loc).typeName, "reactive");
+                    (*loc).isFuture = VexStr_equalsC((*loc).typeName, "future");
+                    (*loc).isVirtual = VexStr_equalsC((*loc).typeName, "virtual");
+                    (*loc).isSync = VexStr_equalsC((*loc).typeName, "sync");
                     (*pc).localCount = (*pc).localCount + 1u;
                 }
                 VexPlanned_walkExpr(pc, (*s).as.varDecl.init);
@@ -1539,9 +1700,7 @@ static fn VexPlanned_walkStmts(VexPlannedCtx *pc, VexStmt *readonly *stmts, byte
                             VexStr rty = (*rm).returnType;
                             bool mustUse = VexStr_equalsC(rty, "Error") ||
                                            VexStr_equalsC(rty, "coexist") ||
-                                           VexStr_equalsC(rty, "Coexist") ||
                                            VexStr_equalsC(rty, "secure") ||
-                                           VexStr_equalsC(rty, "Secure") ||
                                            VexCheck_isCoexistType(rty);
                             if (!mustUse && (*pc).ov) {
                                 readonly VexFile *retCls = vex_overseer_find_class((*pc).ov, rty);
@@ -1622,10 +1781,10 @@ static fn VexCheck_runPlannedChecks(readonly VexOverseer *ov, readonly VexFile *
                 (*loc).typeName = (*meth).params[pi].typeName;
                 (*loc).line = (*meth).params[pi].line;
                 (*loc).col = 1u;
-                (*loc).isReactive = VexStr_equalsC((*loc).typeName, "reactive") || VexStr_equalsC((*loc).typeName, "Reactive");
-                (*loc).isFuture = VexStr_equalsC((*loc).typeName, "future") || VexStr_equalsC((*loc).typeName, "Future");
-                (*loc).isVirtual = VexStr_equalsC((*loc).typeName, "virtual") || VexStr_equalsC((*loc).typeName, "Virtual");
-                (*loc).isSync = VexStr_equalsC((*loc).typeName, "sync") || VexStr_equalsC((*loc).typeName, "Sync");
+                (*loc).isReactive = VexStr_equalsC((*loc).typeName, "reactive");
+                (*loc).isFuture = VexStr_equalsC((*loc).typeName, "future");
+                (*loc).isVirtual = VexStr_equalsC((*loc).typeName, "virtual");
+                (*loc).isSync = VexStr_equalsC((*loc).typeName, "sync");
                 pc.localCount = pc.localCount + 1u;
             }
         }
@@ -1916,6 +2075,7 @@ bool vex_check_program(readonly VexOverseer *ov, VexCompilerArena *arena,
             }
 
             VexScope sc;
+            memset(&sc, 0, sizeof(VexScope));
             sc.overseer = ov;
             sc.outerScope = nullptr;
             sc.arena = arena;
@@ -1966,6 +2126,43 @@ bool vex_check_program(readonly VexOverseer *ov, VexCompilerArena *arena,
                     VexStr pTypeName = ((*meth).isInterface && (*meth).params[p].isSelf)
                                            ? VexStr_fromC("any")
                                            : (*meth).params[p].typeName;
+                    VexStr pParamVariant;
+                    memset(&pParamVariant, 0, sizeof(VexStr));
+                    if (!(*meth).params[p].isSelf && !(*meth).params[p].isFnParam && !(*meth).params[p].isSlice) {
+                        if ((*meth).params[p].paramVariantName.len > 0u) {
+                            readonly VexParamDecl *pd = vex_overseer_find_param_decl(ov, f, pTypeName, nullptr);
+                            readonly VexParamVariant *pv = pd ? vex_overseer_find_param_variant(pd, (*meth).params[p].paramVariantName, nullptr) : nullptr;
+                            if (!pd && VexStr_equals(pTypeName, (*f).className)) {
+                                pv = vex_overseer_find_param_variant_unqualified(ov, f, (*meth).params[p].paramVariantName, &pd, nullptr, nullptr);
+                            }
+                            if (pd && pv) {
+                                pTypeName = (*pd).name;
+                                pParamVariant = (*pv).name;
+                            } else {
+                                vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (*meth).params[p].line, 1u,
+                                                  "[PARAM-TAG]: unknown param variant '%.*s.%.*s'",
+                                                  (i32) pTypeName.len, pTypeName.data,
+                                                  (i32) (*meth).params[p].paramVariantName.len, (*meth).params[p].paramVariantName.data);
+                                ok = false;
+                            }
+                        } else if (pTypeName.len > 0u && !vex_overseer_is_known_type(ov, f, pTypeName)) {
+                            readonly VexParamDecl *pd = nullptr;
+                            readonly VexParamVariant *pv = vex_overseer_find_param_variant_unqualified(ov, f, pTypeName, &pd, nullptr, nullptr);
+                            if (pd && pv) {
+                                if (VexStr_equals((*meth).name, pTypeName)) {
+                                    vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (*meth).params[p].line, 1u,
+                                                      "[PARAM-QUAL]: function '%.*s' collides with param variant '%.*s'; qualify the parameter type as '%.*s.%.*s'",
+                                                      (i32) (*meth).name.len, (*meth).name.data,
+                                                      (i32) pTypeName.len, pTypeName.data,
+                                                      (i32) (*pd).name.len, (*pd).name.data,
+                                                      (i32) (*pv).name.len, (*pv).name.data);
+                                    ok = false;
+                                }
+                                pTypeName = (*pd).name;
+                                pParamVariant = (*pv).name;
+                            }
+                        }
+                    }
                     VexScope_add(&sc,
                                  (*meth).params[p].name,
                                  pTypeName,
@@ -1977,6 +2174,7 @@ bool vex_check_program(readonly VexOverseer *ov, VexCompilerArena *arena,
                                  (*meth).params[p].line);
                     sc.vars[sc.count - 1u].isParam = true;
                     sc.vars[sc.count - 1u].isHandle = (*meth).params[p].isHandle;
+                    sc.vars[sc.count - 1u].paramVariant = pParamVariant;
                     if ((*meth).params[p].isFnParam) {
                         sc.vars[sc.count - 1u].isFnVar = true;
                         sc.vars[sc.count - 1u].fnReturnType = (*meth).params[p].fnReturnType;
