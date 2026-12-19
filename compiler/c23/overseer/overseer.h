@@ -121,6 +121,19 @@ readonly VexMethod *vex_overseer_find_method_ancestors(readonly VexOverseer *ov,
                                                        readonly VexFile **outOwner);
 
 /**
+ * Finds an adopted #interface method along a class and its ancestor #implements blocks.
+ * @param ov       populated overseer state
+ * @param cls      starting class
+ * @param name     adopted method name
+ * @param outOwner optional output receiving the abstract class declaring the #interface method
+ * @return matching #interface VexMethod pointer or nullptr
+ */
+readonly VexMethod *vex_overseer_find_impl_method(readonly VexOverseer *ov,
+                                                  readonly VexFile *cls,
+                                                  VexStr name,
+                                                  readonly VexFile **outOwner);
+
+/**
  * Finds a module-level variable declared inside a class outside struct {}.
  * @param cls  class to search
  * @param name module variable name
@@ -208,6 +221,56 @@ bool vex_overseer_get_annot_policy(readonly VexOverseer *ov,
  * @return true when the type is known
  */
 bool vex_overseer_is_known_type(readonly VexOverseer *ov, readonly VexFile *ctxFile, VexStr name);
+
+/**
+ * Looks up a param tagged union declaration by name in ctxFile or any loaded file.
+ * @param ov       populated overseer state
+ * @param ctxFile  enclosing class file searched first (may be nullptr)
+ * @param name     param tagged union name (e.g. Shape)
+ * @param outOwner optional output receiving the declaring class file
+ * @return matching VexParamDecl pointer or nullptr
+ */
+readonly VexParamDecl *vex_overseer_find_param_decl(readonly VexOverseer *ov,
+                                                    readonly VexFile *ctxFile,
+                                                    VexStr name,
+                                                    readonly VexFile **outOwner);
+
+/**
+ * Looks up a variant by name inside a param tagged union declaration.
+ * @param decl   param tagged union declaration
+ * @param vname  variant name
+ * @param outIdx optional output receiving the 0-based tag index
+ * @return matching VexParamVariant pointer or nullptr
+ */
+readonly VexParamVariant *vex_overseer_find_param_variant(readonly VexParamDecl *decl,
+                                                          VexStr vname,
+                                                          bytes *outIdx);
+
+/**
+ * Resolves an unqualified variant name across param declarations in ctxFile (and imports).
+ * @param ov       populated overseer state
+ * @param ctxFile  enclosing class file
+ * @param vname    variant name
+ * @param outDecl  optional output receiving the owning VexParamDecl
+ * @param outOwner optional output receiving the owning class file
+ * @param outIdx   optional output receiving the 0-based tag index
+ * @return matching VexParamVariant pointer or nullptr
+ */
+readonly VexParamVariant *vex_overseer_find_param_variant_unqualified(readonly VexOverseer *ov,
+                                                                      readonly VexFile *ctxFile,
+                                                                      VexStr vname,
+                                                                      readonly VexParamDecl **outDecl,
+                                                                      readonly VexFile **outOwner,
+                                                                      bytes *outIdx);
+
+/**
+ * Returns true when every variant payload of a param tagged union fits in 8 bytes
+ * so the union lowers to the zero-heap 16-byte two-register value ABI (tag, payload).
+ * @param ov   populated overseer state
+ * @param decl param tagged union declaration
+ * @return true when register-pair ABI applies
+ */
+bool vex_overseer_param_fits_regpair(readonly VexOverseer *ov, readonly VexParamDecl *decl);
 
 
 typedef struct VexOverseerReach {
