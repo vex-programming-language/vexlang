@@ -18,8 +18,8 @@ typedef struct VexCapGpuProbe {
     bool   hasRayTracing;
     bool   unifiedMemory;
     u32    maxTextureSize;
-    string name;
-    string api;
+    const char * name;
+    const char * api;
 } VexCapGpuProbe;
 
 /**
@@ -55,15 +55,15 @@ typedef struct VexCapGpuOps {
     bool   (*isAvailable)(void);
     u64    (*deviceCreate)(void);
     fn     (*deviceDestroy)(u64 devHandle);
-    string (*deviceName)(u64 devHandle);
+    const char * (*deviceName)(u64 devHandle);
     bool   (*waitIdle)(u64 devHandle);
     u64    (*bufferAlloc)(u64 devHandle, bytes sizeBytes);
     fn     (*bufferFree)(u64 bufHandle);
     bytes  (*bufferSize)(u64 bufHandle);
     bool   (*bufferWrite)(u64 bufHandle, bytes dstOffset, VexSlice_u8 src, bytes srcOffset, bytes len);
     bool   (*bufferRead)(u64 bufHandle, bytes srcOffset, VexSlice_u8 dst, bytes dstOffset, bytes len);
-    u64    (*pipelineCreateMsl)(u64 devHandle, string mslSource, string entryName);
-    u64    (*pipelineCreateSpv)(u64 devHandle, const u32 *spvWords, bytes byteLen, string entryName);
+    u64    (*pipelineCreateMsl)(u64 devHandle, const char * mslSource, const char * entryName);
+    u64    (*pipelineCreateSpv)(u64 devHandle, const u32 *spvWords, bytes byteLen, const char * entryName);
     fn     (*pipelineDestroy)(u64 pipeHandle);
     bool   (*dispatch1D)(u64 devHandle, u64 pipeHandle, u64 buf0, u64 buf1, u64 buf2, u32 threads);
     void  *userData;
@@ -122,7 +122,7 @@ bool vex_cap_allows(const VexCapContext *ctx, u64 requiredMask);
  * @param csv NUL-terminated comma-separated capability string
  * @return parsed capability bitmask
  */
-u64 vex_cap_parse_csv(string csv);
+u64 vex_cap_parse_csv(const char * csv);
 
 /**
  * Registers an optional host GPU probe callback.
@@ -171,14 +171,14 @@ fn vex_cap_register_control(VexCapContext *ctx, const VexCapControlOps *ops);
  * @param ctx capability context
  * @return OS name string or NULL if denied
  */
-string vex_cap_sys_os_name(const VexCapContext *ctx);
+const char * vex_cap_sys_os_name(const VexCapContext *ctx);
 
 /**
  * Returns the host CPU architecture name when VEX_CAP_SYS is enabled.
  * @param ctx capability context
  * @return architecture string or NULL if denied
  */
-string vex_cap_sys_arch(const VexCapContext *ctx);
+const char * vex_cap_sys_arch(const VexCapContext *ctx);
 
 /**
  * Returns the online logical CPU count when VEX_CAP_SYS is enabled.
@@ -214,7 +214,7 @@ u64 vex_cap_sys_millis(const VexCapContext *ctx);
  * @param name variable name
  * @return value string or NULL if denied or unset
  */
-string vex_cap_sys_env(const VexCapContext *ctx, string name);
+const char * vex_cap_sys_env(const VexCapContext *ctx, const char * name);
 
 /**
  * Probes host GPU capabilities via the registered hook when VEX_CAP_SYS is enabled.
@@ -233,7 +233,7 @@ bool vex_cap_sys_probe_gpu(const VexCapContext *ctx, VexCapGpuProbe *outProbe);
  * @param pipeStdin     true to pipe child stdin for writing
  * @return nonzero generation-tagged handle on success, or 0 on failure/denial
  */
-u64 vex_cap_proc_spawn(VexCapContext *ctx, string exePath, VexSlice_string args,
+u64 vex_cap_proc_spawn(VexCapContext *ctx, const char * exePath, const char *const *args, bytes argCount,
                        bool captureStdout, bool pipeStdin);
 
 /**
@@ -304,7 +304,7 @@ fn vex_cap_gpu_device_destroy(const VexCapContext *ctx, u64 devHandle);
  * @param devHandle GPU device handle
  * @return device name string or "none" if denied or unavailable
  */
-string vex_cap_gpu_device_name(const VexCapContext *ctx, u64 devHandle);
+const char * vex_cap_gpu_device_name(const VexCapContext *ctx, u64 devHandle);
 
 /**
  * Waits for all pending work on a host GPU device when VEX_CAP_GPU is enabled.
@@ -373,7 +373,7 @@ bool vex_cap_gpu_buffer_read(const VexCapContext *ctx, u64 bufHandle, bytes srcO
  * @return opaque pipeline handle, or 0 if denied or unavailable
  */
 u64 vex_cap_gpu_pipeline_create_msl(const VexCapContext *ctx, u64 devHandle,
-                                    string mslSource, string entryName);
+                                    const char * mslSource, const char * entryName);
 
 /**
  * Creates a compute pipeline from in-memory SPIR-V words when VEX_CAP_GPU is enabled.
@@ -385,7 +385,7 @@ u64 vex_cap_gpu_pipeline_create_msl(const VexCapContext *ctx, u64 devHandle,
  * @return opaque pipeline handle, or 0 if denied or unavailable
  */
 u64 vex_cap_gpu_pipeline_create_spv(const VexCapContext *ctx, u64 devHandle,
-                                    const u32 *spvWords, bytes byteLen, string entryName);
+                                    const u32 *spvWords, bytes byteLen, const char * entryName);
 
 /**
  * Destroys a GPU compute pipeline handle when VEX_CAP_GPU is enabled.
@@ -414,7 +414,7 @@ bool vex_cap_gpu_dispatch_1d(const VexCapContext *ctx, u64 devHandle, u64 pipeHa
  * @param path filesystem path
  * @return true if path exists and is accessible
  */
-bool vex_cap_io_file_exists(const VexCapContext *ctx, string path);
+bool vex_cap_io_file_exists(const VexCapContext *ctx, const char * path);
 
 /**
  * Reads an entire file into arena memory when VEX_CAP_IO is enabled.
@@ -423,7 +423,7 @@ bool vex_cap_io_file_exists(const VexCapContext *ctx, string path);
  * @param path  filesystem path
  * @return byte slice containing file contents (empty on error or denial)
  */
-VexSlice_u8 vex_cap_io_file_read_all(const VexCapContext *ctx, VexArena *arena, string path);
+VexSlice_u8 vex_cap_io_file_read_all(const VexCapContext *ctx, VexArena *arena, const char * path);
 
 /**
  * Writes all bytes of data to path when VEX_CAP_IO is enabled.
@@ -432,7 +432,7 @@ VexSlice_u8 vex_cap_io_file_read_all(const VexCapContext *ctx, VexArena *arena, 
  * @param data byte slice to write
  * @return true on success, false on error or denial
  */
-bool vex_cap_io_file_write_all(const VexCapContext *ctx, string path, VexSlice_u8 data);
+bool vex_cap_io_file_write_all(const VexCapContext *ctx, const char * path, VexSlice_u8 data);
 
 /**
  * Returns an opaque identifier for the calling OS thread when VEX_CAP_THREAD is enabled.
