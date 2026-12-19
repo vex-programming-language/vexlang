@@ -2,6 +2,8 @@
 set -euo pipefail
 
 BUNDLE_DIR="$(cd "$(dirname "$0")" && pwd)"
+LANG_DIR="$(cd "${BUNDLE_DIR}/../.." && pwd)"
+LSP_BIN="${LANG_DIR}/build/vex-lsp"
 JB_ROOT="${HOME}/Library/Application Support/JetBrains"
 EXTRA_PROJECT=""
 
@@ -36,11 +38,18 @@ if (( ${#TARGET_DIRS[@]} == 0 )); then
     exit 1
 fi
 
+if [[ ! -x "$LSP_BIN" ]]; then
+    export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+    echo "Building pure C23 vex-lsp at ${LSP_BIN}..."
+    cmake -S "$LANG_DIR" -B "${LANG_DIR}/build"
+    cmake --build "${LANG_DIR}/build" --target vex-lsp -j 4
+fi
+
 if pgrep -x "idea" >/dev/null 2>&1; then
     echo "Warning: IntelliJ IDEA appears to be running. Quit it before running this script or it may overwrite options/*.xml on exit." >&2
 fi
 
-python3 - "$BUNDLE_DIR" "$EXTRA_PROJECT" "${TARGET_DIRS[@]}" <<'PY'
+python3 - "$BUNDLE_DIR" "$EXTRA_PROJECT" "$LSP_BIN" "${TARGET_DIRS[@]}" <<'PY'
 import json
 import sys
 import xml.etree.ElementTree as ET
@@ -48,8 +57,8 @@ from pathlib import Path
 
 bundle_dir = Path(sys.argv[1]).resolve()
 extra_project = sys.argv[2]
-target_ide_dirs = [Path(p) for p in sys.argv[3:]]
-lsp_script = bundle_dir / "vex_lsp.py"
+lsp_bin = Path(sys.argv[3]).resolve()
+target_ide_dirs = [Path(p) for p in sys.argv[4:]]
 workspace_root = bundle_dir.parent.parent.parent
 vexlang_bin = workspace_root / "tools" / "vexlang"
 
@@ -130,8 +139,8 @@ for ide_dir in target_ide_dirs:
     val = ET.SubElement(entry, "value")
     item = ET.SubElement(val, "UserDefinedLanguageServerItemSettings")
     ET.SubElement(item, "option", {"name": "serverId", "value": "vex-lsp"})
-    ET.SubElement(item, "option", {"name": "serverName", "value": "vex lang (vexc)"})
-    ET.SubElement(item, "option", {"name": "commandLine", "value": f"python3 {lsp_script}"})
+    ET.SubElement(item, "option", {"name": "serverName", "value": "vex lang (vex-lsp)"})
+    ET.SubElement(item, "option", {"name": "commandLine", "value": str(lsp_bin)})
     ET.SubElement(item, "option", {"name": "workingDir", "value": str(workspace_root)})
     ET.SubElement(item, "option", {"name": "includeSystemEnvironmentVariables", "value": "true"})
     mappings_opt = ET.SubElement(item, "option", {"name": "mappings"})
