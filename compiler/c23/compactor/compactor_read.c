@@ -578,6 +578,7 @@ static string VexComp_opName(u8 op)
         case VEX_OP_NEG:               return "NEG";
         case VEX_OP_NOT:               return "NOT";
         case VEX_OP_BNOT:              return "BNOT";
+        case VEX_OP_BIT_WINDOW:        return "BIT_WINDOW";
         case VEX_OP_CMP_EQ:            return "CMP_EQ";
         case VEX_OP_CMP_NEQ:           return "CMP_NEQ";
         case VEX_OP_CMP_LT:            return "CMP_LT";
@@ -603,6 +604,7 @@ static string VexComp_opName(u8 op)
         case VEX_OP_SECURE_READ:       return "SECURE_READ";
         case VEX_OP_SECURE_WRITE:      return "SECURE_WRITE";
         case VEX_OP_SECURE_WIPE:       return "SECURE_WIPE";
+        case VEX_OP_RANGE_MAKE:        return "RANGE_MAKE";
         case VEX_OP_CALL_LOCAL:        return "CALL_LOCAL";
         case VEX_OP_CALL_EXTERN:       return "CALL_EXTERN";
         case VEX_OP_CALL_CLASS:        return "CALL_CLASS";
@@ -612,6 +614,8 @@ static string VexComp_opName(u8 op)
         case VEX_OP_GPU_FROM_DISCRETE: return "GPU_FROM_DISCRETE";
         case VEX_OP_CALL_INDIRECT:     return "CALL_INDIRECT";
         case VEX_OP_CONST_FN:          return "CONST_FN";
+        case VEX_OP_RANGE_START:       return "RANGE_START";
+        case VEX_OP_RANGE_END:         return "RANGE_END";
         case VEX_OP_LABEL:             return "LABEL";
         case VEX_OP_JMP:               return "JMP";
         case VEX_OP_BR_IF_FALSE:       return "BR_IF_FALSE";
