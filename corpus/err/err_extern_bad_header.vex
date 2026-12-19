@@ -1,7 +1,7 @@
 #package vex.err
 
 class ErrExternBadHeader {
-    extern "../evil.h" {
+    #extern "../evil.h" {
         fn bad();
     }
 
