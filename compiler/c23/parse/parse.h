@@ -37,6 +37,7 @@ bool VexParser_isExprStart(VexTokenKind kind);
 bool VexParser_match(VexParser *p, VexTokenKind kind);
 VexAnnotUse VexParser_parseAnnotationUse(VexParser *p);
 bool VexParser_parseGenericArgs(VexParser *p, VexStr **outArgs, bytes *outCount);
+VexStr VexParser_parseParameterizedPrimType(VexParser *p, VexToken tyTok);
 bool VexParser_parsePostfixBlock(VexParser *p);
 VexToken VexParser_peek(readonly VexParser *p);
 VexToken VexParser_peekAt(readonly VexParser *p, bytes offset);
