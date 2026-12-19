@@ -18,18 +18,29 @@ enum {
 };
 
 #if defined(__APPLE__)
+static const char *vexrun_metal_device_name(u64 devHandle)
+{
+    string s = metal_device_name(devHandle);
+    return s.ptr ? s.ptr : "none";
+}
+
+static u64 vexrun_metal_pipeline_create_msl(u64 devHandle, const char *mslSource, const char *entryName)
+{
+    return metal_compute_pipeline_create(devHandle, vex_str_from_cstr(mslSource), vex_str_from_cstr(entryName));
+}
+
 static const VexCapGpuOps s_vexrunMetalOps = {
     .isAvailable       = metal_is_available,
     .deviceCreate      = metal_device_create,
     .deviceDestroy     = metal_device_destroy,
-    .deviceName        = metal_device_name,
+    .deviceName        = vexrun_metal_device_name,
     .waitIdle          = metal_device_wait_idle,
     .bufferAlloc       = metal_buffer_alloc,
     .bufferFree        = metal_buffer_free,
     .bufferSize        = metal_buffer_size,
     .bufferWrite       = metal_buffer_write,
     .bufferRead        = metal_buffer_read,
-    .pipelineCreateMsl = metal_compute_pipeline_create,
+    .pipelineCreateMsl = vexrun_metal_pipeline_create_msl,
     .pipelineCreateSpv = nullptr,
     .pipelineDestroy   = metal_compute_pipeline_destroy,
     .dispatch1D        = metal_compute_dispatch_1d,
@@ -37,11 +48,22 @@ static const VexCapGpuOps s_vexrunMetalOps = {
 };
 #endif
 
+static const char *vexrun_vulkan_device_name(u64 devHandle)
+{
+    string s = vulkan_device_name(devHandle);
+    return s.ptr ? s.ptr : "none";
+}
+
+static u64 vexrun_vulkan_pipeline_create_spv(u64 devHandle, const u32 *spvWords, bytes byteLen, const char *entryName)
+{
+    return vulkan_compute_pipeline_create_bytes(devHandle, spvWords, byteLen, vex_str_from_cstr(entryName));
+}
+
 static const VexCapGpuOps s_vexrunVulkanOps = {
     .isAvailable       = vulkan_is_available,
     .deviceCreate      = vulkan_device_create,
     .deviceDestroy     = vulkan_device_destroy,
-    .deviceName        = vulkan_device_name,
+    .deviceName        = vexrun_vulkan_device_name,
     .waitIdle          = vulkan_device_wait_idle,
     .bufferAlloc       = vulkan_buffer_alloc,
     .bufferFree        = vulkan_buffer_free,
@@ -49,7 +71,7 @@ static const VexCapGpuOps s_vexrunVulkanOps = {
     .bufferWrite       = vulkan_buffer_write,
     .bufferRead        = vulkan_buffer_read,
     .pipelineCreateMsl = nullptr,
-    .pipelineCreateSpv = vulkan_compute_pipeline_create_bytes,
+    .pipelineCreateSpv = vexrun_vulkan_pipeline_create_spv,
     .pipelineDestroy   = vulkan_compute_pipeline_destroy,
     .dispatch1D        = vulkan_compute_dispatch_1d,
     .userData          = nullptr
@@ -67,17 +89,17 @@ static VexCapGpuProbe vexrun_gpu_probe(void)
     probe.api = "none";
 #if defined(__APPLE__)
     vex_sys_disc_bootstrap();
-    probe.hasGpu = vex_sys_disc_gpu_name() != nullptr && vex_sys_disc_gpu_name()[0] != '\0';
+    string gpuName = vex_sys_disc_gpu_name();
+    string gpuApi = vex_sys_disc_gpu_api();
+    probe.hasGpu = gpuName.ptr != nullptr && gpuName.len > 0u;
     probe.hasCompute = vex_sys_disc_gpu_compute_shaders();
     probe.hasMeshShaders = vex_sys_disc_gpu_mesh_shaders();
     probe.hasRayTracing = vex_sys_disc_gpu_ray_tracing();
     probe.unifiedMemory = vex_sys_disc_gpu_unified_memory();
     i32 maxTex = vex_sys_disc_gpu_max_texture_size();
     probe.maxTextureSize = maxTex > 0 ? (u32) maxTex : 0u;
-    string gpuName = vex_sys_disc_gpu_name();
-    string gpuApi = vex_sys_disc_gpu_api();
-    probe.name = gpuName != nullptr ? gpuName : "none";
-    probe.api = gpuApi != nullptr ? gpuApi : "none";
+    probe.name = gpuName.ptr != nullptr ? gpuName.ptr : "none";
+    probe.api = gpuApi.ptr != nullptr ? gpuApi.ptr : "none";
 #else
     bool avail = vulkan_is_available();
     probe.hasGpu = avail;
@@ -233,11 +255,11 @@ int main(int argc, char **argv)
     opts.jitStats = jitStats;
     opts.untrusted = untrusted;
     opts.requireSigned = requireSigned;
-    opts.trustKeySpecs = (const string *) trustKeys;
+    opts.trustKeySpecs = (const char *const *) trustKeys;
     opts.trustKeyCount = trustKeyCount;
-    opts.extraVexcPaths = (const string *) extras;
+    opts.extraVexcPaths = (const char *const *) extras;
     opts.extraCount = extraCount;
-    opts.searchDirs = (const string *) searchDirs;
+    opts.searchDirs = (const char *const *) searchDirs;
     opts.searchDirCount = searchDirCount;
     return (int) vex_vm_run_file_ex(vexcPath, enabledCaps, vexrun_gpu_setup_caps, &backend, &opts, appArgc, appArgv);
 }
