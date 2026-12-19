@@ -8,10 +8,11 @@
 class VexFeatures {
     #final fn runAll() {
         #final u32 base = 33;
-        atomic u64 count = (atomic) (u64) (base + 7);
+        atomic<u64> count = (u64) (base + 7);
         count++;
         count += 2;
-        Console.print("atomic count = ", (u64) count);
+        u64 countVal = count;
+        Console.print("atomic count = ", countVal);
 
         b16 halfB = (b16) 1.5;
         f16 halfF = (f16) 2.5;
@@ -23,16 +24,26 @@ class VexFeatures {
         vec4f sum = a + b;
         Console.print("vec4f sum = ", sum, ", lane[2] = ", sum[2]);
 
-        u32[] fixed = u32[4];
+        array<u32> fixedBuf = Array(4);
+        u32[] fixed = Array.view(fixedBuf);
+        if (fixed.len < 4) {
+            deconstruct(fixedBuf);
+            return;
+        }
         for (i : Range.of(0, 4)) {
-            fixed[i] = (u32) (i * 10);
+            if (i >= 0) {
+                bytes idx = (bytes) i;
+                if (idx < fixed.len) {
+                    fixed[idx] = (u32) (i * 10);
+                }
+            }
         }
         u32 acc = 0;
-        for (u32 i = 0, j = 4; i < j; i++) {
-            acc += fixed[i];
+        for (bytes k = 0; k < fixed.len; k++) {
+            acc += fixed[k];
         }
         Console.print("fixed array sum = ", acc);
-        deconstruct(fixed);
+        deconstruct(fixedBuf);
 
         Counter c = Counter(42);
         Counter empty = null;
