@@ -448,7 +448,8 @@ readonly PrimitiveRule PRIMITIVE_TABLE[] = {
     { "mat4f",  "mat4f",  "VexMat4f",    "float4x4",           "mat4",   VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE,                                           0u,   64u, 16u, 0LL,                    0LL },
     { "mat2d",  "mat2d",  "VexMat2d",    "float2x2",           "dmat2",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE,                                           0u,   32u, 8u,  0LL,                    0LL },
     { "mat3d",  "mat3d",  "VexMat3d",    "float3x3",           "dmat3",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE,                                           0u,   72u, 8u,  0LL,                    0LL },
-    { "mat4d",  "mat4d",  "VexMat4d",    "float4x4",           "dmat4",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE,                                           0u,   128u, 16u, 0LL,                   0LL }
+    { "mat4d",  "mat4d",  "VexMat4d",    "float4x4",           "dmat4",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE,                                           0u,   128u, 16u, 0LL,                   0LL },
+    { "range",  "range",  "VexRange",    "long2",              "i64vec2", VEX_PRIM_RESERVED | VEX_PRIM_NON_NULLABLE,                                     128u, 16u,  8u,  0LL,                   0LL }
 };
 
 readonly bytes PRIMITIVE_TABLE_COUNT = sizeof(PRIMITIVE_TABLE) / sizeof(PRIMITIVE_TABLE[0]);
@@ -524,7 +525,6 @@ readonly BuiltinMethodRule BUILTIN_METHOD_TABLE[] = {
     { BUILTIN_CLASS_SYSTEM,   "timeMillis",    "u64",    false, METH_FLAG_NON_NEG },
     { BUILTIN_CLASS_SYSTEM,   "timeNanos",     "u64",    false, METH_FLAG_NON_NEG },
     { BUILTIN_CLASS_SYSTEM,   "sleepMillis",   "fn",     false, METH_FLAG_NONE },
-    { BUILTIN_CLASS_SYSTEM,   "lineSeparator", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
 
     { BUILTIN_CLASS_CLASS,    "of",                 "Class",  false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL },
     { BUILTIN_CLASS_CLASS,    "equals",             "bool",   false, METH_FLAG_PURE },
