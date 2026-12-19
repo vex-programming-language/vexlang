@@ -1,10 +1,10 @@
 #package vex.example
 
 #import core.lang.Console
-#import core.structures.Reactive
+#import core.primitive.Reactive
 
 /**
- * Demonstrates a reactive counter firing onSet, onChanged, and onRemove.
+ * Demonstrates a reactive counter firing onSet, onChange, and onRemove.
  */
 class ReactiveCounter {
     fn handleSet(i32 v) {
@@ -20,15 +20,15 @@ class ReactiveCounter {
     }
 
     i32 main(string... args) {
-        Reactive<i32> count = Reactive(0);
+        reactive<i32> count = 0;
         Reactive.setOnSet(count, ReactiveCounter::handleSet);
         Reactive.setOnChanged(count, ReactiveCounter::handleChanged);
-        Reactive.setOnRemove(count, ReactiveCounter::handleRemoved);
+        Reactive.setOnRemoved(count, ReactiveCounter::handleRemoved);
 
-        Reactive.set(count, 0);
-        Reactive.set(count, 1);
-        Reactive.set(count, 2);
-        deconstruct(count);
+        count = 0;
+        count = 1;
+        count = 2;
+        count = null;
         return 0;
     }
 }
