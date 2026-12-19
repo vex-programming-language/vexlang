@@ -1,7 +1,7 @@
 #package vex.demo
 
 #import core.lang.Console
-#import core.structures.Reactive
+#import core.primitive.Reactive
 
 class VexV1Suite {
     class Mode {
@@ -79,13 +79,14 @@ class VexV1Suite {
             Console.print("captureless lambda ran!");
         });
 
-        Reactive<u32> count = Reactive(0);
+        reactive<u32> count = (u32) 0;
         Reactive.setOnChanged(count, (u32 v) {
-            Console.print("Reactive<u32> onChanged: ", v);
+            Console.print("reactive<u32> onChanged: ", v);
         });
-        Reactive.set(count, 7);
-        Reactive.set(count, 7);
-        Reactive.set(count, 42);
-        Console.print("Reactive<u32> #final = ", Reactive.get(count));
+        count = (u32) 7;
+        count = (u32) 7;
+        count = (u32) 42;
+        u32 finalCount = count;
+        Console.print("reactive<u32> #final = ", finalCount);
     }
 }
