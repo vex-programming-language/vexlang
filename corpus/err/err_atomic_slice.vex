@@ -1,7 +1,6 @@
 class ErrAtomicSlice {
     i32 main() {
-        atomic i32[] buf = i32[4];
-        deconstruct(buf);
+        atomic<i32[]> buf;
         return 0;
     }
 }
