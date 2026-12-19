@@ -23,8 +23,8 @@
 #import core.re.Queue
 #import core.re.Stack
 #import core.re.Ring
-#import core.re.HashMap
-#import core.re.HashSet
+#import core.structures.HashMap
+#import core.structures.HashSet
 #import core.re.LinkedList
 #import core.re.SymbolTable
 
@@ -225,14 +225,14 @@ class Main {
         HashMap<u64, u32> hm = HashMap(4);
         HashMap.put(hm, 10, 100);
         HashMap.put(hm, 20, 200);
-        if (HashMap.getOr(hm, 10, 0) != 100 || !HashMap.remove(hm, 10) || HashMap.contains(hm, 10)) {
+        if (HashMap.getOr(hm, 10, 0) != 100 || !HashMap.remove(hm, 10) || HashMap.containsKey(hm, 10)) {
             Console.print("FAIL HashMap");
             return 1;
         }
 
         HashSet<u64> hs = HashSet(4);
-        (fn) HashSet.addHashed(hs, Hash.mix64(7), 7);
-        if (!HashSet.containsHashed(hs, Hash.mix64(7), 7)) {
+        (fn) HashSet.add(hs, (u64) 7);
+        if (!HashSet.contains(hs, (u64) 7)) {
             Console.print("FAIL HashSet");
             return 1;
         }
