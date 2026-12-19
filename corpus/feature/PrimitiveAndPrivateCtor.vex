@@ -36,7 +36,7 @@ class PrimitiveAndPrivateCtor {
     /**
      * Inline value-type optional wrapper for `u32` (zero arena allocation).
      */
-    #primitive
+    #final #scalar
     class OptionalU32 {
         struct {
             bool hasValue;
