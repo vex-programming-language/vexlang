@@ -97,6 +97,7 @@ struct VexExpr {
             VexExpr *object;
             VexExpr *start;
             VexExpr *end;
+            VexExpr *step;
         } slice;
         struct {
             VexStr owner;
@@ -333,6 +334,8 @@ struct VexParam {
     VexStr       fnReturnType;
     VexStr      *fnParamTypes;
     bytes        fnParamCount;
+    VexStr       paramVariantName;
+    bool         paramQualExplicit;
     VexAnnotUse *annots;
     bytes        annotCount;
     u32          line;
@@ -380,6 +383,40 @@ typedef struct VexEnumDecl {
     bytes    variantCount;
     u32      line;
 } VexEnumDecl;
+
+/**
+ * Single tagged variant inside a param tagged union declaration.
+ *
+ * VexStr name           - variant name (e.g. Circle, Square, Empty)
+ * VexStr payloadType    - payload type name when hasPayload is true
+ * bool   payloadIsSlice - true when payload type is a slice T[]
+ * VexStr payloadField   - payload field name (e.g. r, side)
+ * bool   hasPayload     - true when variant carries a typed payload
+ * u32    line           - source line of the variant declaration
+ */
+typedef struct VexParamVariant {
+    VexStr name;
+    VexStr payloadType;
+    bool   payloadIsSlice;
+    VexStr payloadField;
+    bool   hasPayload;
+    u32    line;
+} VexParamVariant;
+
+/**
+ * Tagged union declaration introduced by contextual 'param Name { ... };' inside a class.
+ *
+ * VexStr           name         - union type name (e.g. Shape, Hello)
+ * VexParamVariant *variants     - ordered variant table (0-based tag = index)
+ * bytes            variantCount - number of variants
+ * u32              line         - source line of the param keyword
+ */
+typedef struct VexParamDecl {
+    VexStr           name;
+    VexParamVariant *variants;
+    bytes            variantCount;
+    u32              line;
+} VexParamDecl;
 
 /**
  * Annotation declaration inside an annotation { ... } block.
@@ -565,6 +602,8 @@ typedef struct VexFile {
     bytes              modVarCount;
     VexEnumDecl       *enums;
     bytes              enumCount;
+    VexParamDecl      *paramDecls;
+    bytes              paramDeclCount;
     VexAnnotationItem *annotations;
     bytes              annotationCount;
     VexExternBlock    *externs;
