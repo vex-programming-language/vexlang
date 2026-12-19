@@ -1,4 +1,5 @@
 #include "emit/emit_gpu.h"
+#include "diag/diag.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -310,10 +311,14 @@ static bool VexGpu_onDepExpr(readonly VexExpr *e, any ud)
                 }
             }
             if (targetCls && mname.len > 0u) {
-                readonly VexMethod *tm = VexGpu_findMethod(targetCls, mname);
-                if (tm && !(*tm).isIntrinsic) {
-                    VexGpu_collectDepsFromMethod((*ctx).ov, (*ctx).arena, targetCls, tm,
-                                                 (*ctx).visited, (*ctx).helpers, (*ctx).modVars, (*ctx).structs);
+                for (bytes mi = 0u; mi < (*targetCls).methodCount; mi++) {
+                    readonly VexMethod *tm = &(*targetCls).methods[mi];
+                    if (!(*tm).isConstruct && !(*tm).isDeconstruct && !(*tm).isIntrinsic &&
+                        (*tm).paramCount == (*e).as.call.argCount &&
+                        VexStr_equals((*tm).name, mname)) {
+                        VexGpu_collectDepsFromMethod((*ctx).ov, (*ctx).arena, targetCls, tm,
+                                                     (*ctx).visited, (*ctx).helpers, (*ctx).modVars, (*ctx).structs);
+                    }
                 }
             }
             break;
@@ -549,6 +554,69 @@ static void VexGpu_emitIntLit(VexGpuEmitCtx *ctx, VexStr lit)
     }
 }
 
+static bool VexGpu_isFix64Type(VexStr ty)
+{
+    return VexStr_equalsC(ty, "fix64") || VexStr_equalsC(ty, "vec2q") ||
+           VexStr_equalsC(ty, "vec3q") || VexStr_equalsC(ty, "vec4q");
+}
+
+static VexStr VexGpu_inferExprType(readonly VexGpuEmitCtx *ctx, readonly VexExpr *e)
+{
+    if (!ctx || !e) {
+        return VexStr_fromC("");
+    }
+    if ((*e).kind == VEX_EXPR_IDENT) {
+        VexStr nm = (*e).as.lit;
+        for (bytes i = (*ctx).localCount; i > 0u; i--) {
+            if (VexStr_equals((*ctx).localNames[i - 1u], nm)) {
+                return (*ctx).localTypes[i - 1u];
+            }
+        }
+        if ((*ctx).curMeth) {
+            for (bytes p = 0u; p < (*(*ctx).curMeth).paramCount; p++) {
+                if (VexStr_equals((*(*ctx).curMeth).params[p].name, nm)) {
+                    return (*(*ctx).curMeth).params[p].typeName;
+                }
+            }
+        }
+        if ((*ctx).entryMeth) {
+            for (bytes p = 0u; p < (*(*ctx).entryMeth).paramCount; p++) {
+                if (VexStr_equals((*(*ctx).entryMeth).params[p].name, nm)) {
+                    return (*(*ctx).entryMeth).params[p].typeName;
+                }
+            }
+        }
+        return VexStr_fromC("");
+    }
+    if ((*e).kind == VEX_EXPR_INDEX && (*e).as.index.object && (*(*e).as.index.object).kind == VEX_EXPR_IDENT) {
+        VexStr elemTy = VexStr_fromC("");
+        if (VexGpu_findSliceParam(ctx, (*(*e).as.index.object).as.lit, nullptr, &elemTy)) {
+            return elemTy;
+        }
+        return VexGpu_inferExprType(ctx, (*e).as.index.object);
+    }
+    if ((*e).kind == VEX_EXPR_CAST) {
+        return (*e).as.cast.typeName;
+    }
+    if ((*e).kind == VEX_EXPR_UNARY) {
+        return VexGpu_inferExprType(ctx, (*e).as.unary.operand);
+    }
+    if ((*e).kind == VEX_EXPR_BINARY) {
+        VexStr lt = VexGpu_inferExprType(ctx, (*e).as.binary.left);
+        if (lt.len > 0u) {
+            return lt;
+        }
+        return VexGpu_inferExprType(ctx, (*e).as.binary.right);
+    }
+    if ((*e).kind == VEX_EXPR_CALL && (*e).as.call.callee && (*(*e).as.call.callee).kind == VEX_EXPR_IDENT) {
+        VexStr cn = (*(*e).as.call.callee).as.lit;
+        if (vex_prim_is_vec(cn)) {
+            return cn;
+        }
+    }
+    return VexStr_fromC("");
+}
+
 static void VexGpu_emitExpr(VexGpuEmitCtx *ctx, readonly VexExpr *e)
 {
     if (!e) {
@@ -676,6 +744,31 @@ static void VexGpu_emitExpr(VexGpuEmitCtx *ctx, readonly VexExpr *e)
                 VexGpuBuf_putc(out, ')');
                 break;
             }
+            VexStr srcTy = VexGpu_inferExprType(ctx, op);
+            if (VexStr_equalsC(srcTy, "fix64") && VexStr_equalsC(dstTy, "f32")) {
+                VexGpuBuf_puts(out, "_vex_fix64_to_f32(");
+                VexGpu_emitExpr(ctx, op);
+                VexGpuBuf_putc(out, ')');
+                break;
+            }
+            if (VexStr_equalsC(srcTy, "vec2q") && VexStr_equalsC(dstTy, "vec2f")) {
+                VexGpuBuf_puts(out, "_vex_vec2q_to_f32(");
+                VexGpu_emitExpr(ctx, op);
+                VexGpuBuf_putc(out, ')');
+                break;
+            }
+            if (VexStr_equalsC(srcTy, "vec3q") && VexStr_equalsC(dstTy, "vec3f")) {
+                VexGpuBuf_puts(out, "_vex_vec3q_to_f32(");
+                VexGpu_emitExpr(ctx, op);
+                VexGpuBuf_putc(out, ')');
+                break;
+            }
+            if (VexStr_equalsC(srcTy, "vec4q") && VexStr_equalsC(dstTy, "vec4f")) {
+                VexGpuBuf_puts(out, "_vex_vec4q_to_f32(");
+                VexGpu_emitExpr(ctx, op);
+                VexGpuBuf_putc(out, ')');
+                break;
+            }
             if ((*ctx).target == VEX_GPU_METAL) {
                 VexGpuBuf_puts(out, "((");
                 VexGpu_emitType((*ctx).ov, (*ctx).target, out, dstTy);
@@ -702,7 +795,26 @@ static void VexGpu_emitExpr(VexGpuEmitCtx *ctx, readonly VexExpr *e)
             VexGpuBuf_puts(out, VexGpu_tokOp((*e).as.postfix.op));
             VexGpuBuf_putc(out, ')');
             break;
-        case VEX_EXPR_BINARY:
+        case VEX_EXPR_BINARY: {
+            VexStr lTy = VexGpu_inferExprType(ctx, (*e).as.binary.left);
+            VexStr rTy = VexGpu_inferExprType(ctx, (*e).as.binary.right);
+            bool isFix64Op = VexStr_equalsC(lTy, "fix64") || VexStr_equalsC(rTy, "fix64");
+            if (isFix64Op && (*e).as.binary.op == VEX_TOK_STAR) {
+                VexGpuBuf_puts(out, "_vex_fix64_mul(");
+                VexGpu_emitExpr(ctx, (*e).as.binary.left);
+                VexGpuBuf_puts(out, ", ");
+                VexGpu_emitExpr(ctx, (*e).as.binary.right);
+                VexGpuBuf_putc(out, ')');
+                break;
+            }
+            if (isFix64Op && (*e).as.binary.op == VEX_TOK_SLASH) {
+                VexGpuBuf_puts(out, "_vex_fix64_div(");
+                VexGpu_emitExpr(ctx, (*e).as.binary.left);
+                VexGpuBuf_puts(out, ", ");
+                VexGpu_emitExpr(ctx, (*e).as.binary.right);
+                VexGpuBuf_putc(out, ')');
+                break;
+            }
             VexGpuBuf_putc(out, '(');
             VexGpu_emitExpr(ctx, (*e).as.binary.left);
             VexGpuBuf_putc(out, ' ');
@@ -711,6 +823,7 @@ static void VexGpu_emitExpr(VexGpuEmitCtx *ctx, readonly VexExpr *e)
             VexGpu_emitExpr(ctx, (*e).as.binary.right);
             VexGpuBuf_putc(out, ')');
             break;
+        }
         case VEX_EXPR_TERNARY:
             VexGpuBuf_putc(out, '(');
             VexGpu_emitExpr(ctx, (*e).as.ternary.cond);
@@ -729,6 +842,8 @@ static void VexGpu_emitExpr(VexGpuEmitCtx *ctx, readonly VexExpr *e)
                 if (scCls && (*scCls).isScalar) {
                     VexGpuBuf_putStr(out, (*scCls).className);
                     isScalarCtor = true;
+                } else if (vex_prim_is_vec(fnName)) {
+                    VexGpu_emitType((*ctx).ov, (*ctx).target, out, fnName);
                 } else if (VexGpu_classHasExtern((*ctx).curCls, fnName)) {
                     string mapped = VexGpu_mapExternMath((*ctx).target, fnName);
                     if (mapped) {
@@ -754,18 +869,6 @@ static void VexGpu_emitExpr(VexGpuEmitCtx *ctx, readonly VexExpr *e)
                     VexGpuBuf_puts(out, "int(round(");
                     VexGpu_emitExpr(ctx, (*e).as.call.args[0]);
                     VexGpuBuf_puts(out, "))");
-                    break;
-                } else if (VexStr_equalsC(objName, "Math") &&
-                           VexStr_equalsC(fnName, "toRadians") && (*e).as.call.argCount == 1u) {
-                    VexGpuBuf_puts(out, "((");
-                    VexGpu_emitExpr(ctx, (*e).as.call.args[0]);
-                    VexGpuBuf_puts(out, (*ctx).target == VEX_GPU_METAL ? ") * 0.017453292519943295f)" : ") * 0.017453292519943295)");
-                    break;
-                } else if (VexStr_equalsC(objName, "Math") &&
-                           VexStr_equalsC(fnName, "toDegrees") && (*e).as.call.argCount == 1u) {
-                    VexGpuBuf_puts(out, "((");
-                    VexGpu_emitExpr(ctx, (*e).as.call.args[0]);
-                    VexGpuBuf_puts(out, (*ctx).target == VEX_GPU_METAL ? ") * 57.29577951308232f)" : ") * 57.29577951308232)");
                     break;
                 } else if (VexStr_equalsC(objName, "Math")) {
                     string mi = VexGpu_mapMathIntrinsic((*ctx).target, fnName);
@@ -810,6 +913,11 @@ static void VexGpu_emitStmt(VexGpuEmitCtx *ctx, readonly VexStmt *s)
     VexGpuBuf *out = (*ctx).out;
     switch ((*s).kind) {
         case VEX_STMT_VAR_DECL:
+            if ((*ctx).localCount < 64u) {
+                (*ctx).localNames[(*ctx).localCount] = (*s).as.varDecl.varName;
+                (*ctx).localTypes[(*ctx).localCount] = (*s).as.varDecl.typeName;
+                (*ctx).localCount = (*ctx).localCount + 1u;
+            }
             VexGpuBuf_indent(out, (*ctx).indent);
             VexGpu_emitType((*ctx).ov, (*ctx).target, out, (*s).as.varDecl.typeName);
             VexGpuBuf_putc(out, ' ');
@@ -975,17 +1083,98 @@ static void VexGpu_emitShader(readonly VexOverseer *ov,
     VexGpu_collectDepsFromStmts(ov, arena, entryCls, (*entryMeth).body, (*entryMeth).bodyCount,
                                 &visited, &helpers, &modVars, &structs);
 
+    bool usesFix64 = VexGpu_isFix64Type((*entryMeth).returnType);
+    for (bytes p = 0u; p < (*entryMeth).paramCount && !usesFix64; p++) {
+        if (VexGpu_isFix64Type((*entryMeth).params[p].typeName)) {
+            usesFix64 = true;
+        }
+    }
+    for (bytes h = 0u; h < helpers.count && !usesFix64; h++) {
+        readonly VexMethod *hm = helpers.items[h].meth;
+        if (VexGpu_isFix64Type((*hm).returnType)) {
+            usesFix64 = true;
+        }
+        for (bytes p = 0u; p < (*hm).paramCount && !usesFix64; p++) {
+            if (VexGpu_isFix64Type((*hm).params[p].typeName)) {
+                usesFix64 = true;
+            }
+        }
+    }
+    for (bytes si = 0u; si < (*entryMeth).bodyCount && !usesFix64; si++) {
+        readonly VexStmt *st = (*entryMeth).body[si];
+        if (st && (*st).kind == VEX_STMT_VAR_DECL && VexGpu_isFix64Type((*st).as.varDecl.typeName)) {
+            usesFix64 = true;
+        }
+    }
+
     if (target == VEX_GPU_METAL) {
         VexGpuBuf_puts(out, "#include <metal_stdlib>\nusing namespace metal;\n\n");
+        if (usesFix64) {
+            VexGpuBuf_puts(out,
+                "static inline long _vex_fix64_mul(long a, long b) {\n"
+                "    long hi = mulhi(a, b);\n"
+                "    ulong lo = ulong(a) * ulong(b);\n"
+                "    return (hi << 32) | long(lo >> 32);\n"
+                "}\n"
+                "static inline long _vex_fix64_div(long a, long b) {\n"
+                "    if (b == 0L) { return 0L; }\n"
+                "    bool neg = (a < 0L) != (b < 0L);\n"
+                "    ulong ua = a < 0L ? ulong(-a) : ulong(a);\n"
+                "    ulong ub = b < 0L ? ulong(-b) : ulong(b);\n"
+                "    ulong rem = ua >> 32;\n"
+                "    ulong lo = ua << 32;\n"
+                "    ulong q = 0UL;\n"
+                "    for (int i = 0; i < 64; i++) {\n"
+                "        rem = (rem << 1) | ((lo >> 63) & 1UL);\n"
+                "        lo <<= 1;\n"
+                "        q <<= 1;\n"
+                "        if (rem >= ub) { rem -= ub; q |= 1UL; }\n"
+                "    }\n"
+                "    return neg ? -long(q) : long(q);\n"
+                "}\n"
+                "static inline float _vex_fix64_to_f32(long v) { return float(v) * (1.0f / 4294967296.0f); }\n"
+                "static inline float2 _vex_vec2q_to_f32(long2 v) { return float2(v) * (1.0f / 4294967296.0f); }\n"
+                "static inline float3 _vex_vec3q_to_f32(long3 v) { return float3(v) * (1.0f / 4294967296.0f); }\n"
+                "static inline float4 _vex_vec4q_to_f32(long4 v) { return float4(v) * (1.0f / 4294967296.0f); }\n\n");
+        }
     } else {
         u32 lx = (*entryMeth).discreteLocalX > 0u ? (*entryMeth).discreteLocalX : 64u;
         u32 ly = (*entryMeth).discreteLocalY > 0u ? (*entryMeth).discreteLocalY : 1u;
         u32 lz = (*entryMeth).discreteLocalZ > 0u ? (*entryMeth).discreteLocalZ : 1u;
-        char layoutBuf[128];
+        char layoutBuf[192];
         snprintf(layoutBuf, sizeof(layoutBuf),
-                 "#version 450\nlayout(local_size_x = %u, local_size_y = %u, local_size_z = %u) in;\n\n",
+                 "#version 450\n%slayout(local_size_x = %u, local_size_y = %u, local_size_z = %u) in;\n\n",
+                 usesFix64 ? "#extension GL_ARB_gpu_shader_int64 : require\n" : "",
                  lx, ly, lz);
         VexGpuBuf_puts(out, layoutBuf);
+        if (usesFix64) {
+            VexGpuBuf_puts(out,
+                "int64_t _vex_fix64_mul(int64_t a, int64_t b) {\n"
+                "    bool neg = (a < 0L) != (b < 0L);\n"
+                "    uint64_t ua = a < 0L ? uint64_t(-a) : uint64_t(a);\n"
+                "    uint64_t ub = b < 0L ? uint64_t(-b) : uint64_t(b);\n"
+                "    uint64_t aLo = ua & 0xFFFFFFFFUL; uint64_t aHi = ua >> 32;\n"
+                "    uint64_t bLo = ub & 0xFFFFFFFFUL; uint64_t bHi = ub >> 32;\n"
+                "    uint64_t res = ((aLo * bLo) >> 32) + (aLo * bHi) + (aHi * bLo) + ((aHi * bHi) << 32);\n"
+                "    return neg ? -int64_t(res) : int64_t(res);\n"
+                "}\n"
+                "int64_t _vex_fix64_div(int64_t a, int64_t b) {\n"
+                "    if (b == 0L) { return 0L; }\n"
+                "    bool neg = (a < 0L) != (b < 0L);\n"
+                "    uint64_t ua = a < 0L ? uint64_t(-a) : uint64_t(a);\n"
+                "    uint64_t ub = b < 0L ? uint64_t(-b) : uint64_t(b);\n"
+                "    uint64_t rem = ua >> 32; uint64_t lo = ua << 32; uint64_t q = 0UL;\n"
+                "    for (int i = 0; i < 64; i++) {\n"
+                "        rem = (rem << 1) | ((lo >> 63) & 1UL); lo <<= 1; q <<= 1;\n"
+                "        if (rem >= ub) { rem -= ub; q |= 1UL; }\n"
+                "    }\n"
+                "    return neg ? -int64_t(q) : int64_t(q);\n"
+                "}\n"
+                "float _vex_fix64_to_f32(int64_t v) { return float(v) * (1.0 / 4294967296.0); }\n"
+                "vec2 _vex_vec2q_to_f32(i64vec2 v) { return vec2(v) * (1.0 / 4294967296.0); }\n"
+                "vec3 _vex_vec3q_to_f32(i64vec3 v) { return vec3(v) * (1.0 / 4294967296.0); }\n"
+                "vec4 _vex_vec4q_to_f32(i64vec4 v) { return vec4(v) * (1.0 / 4294967296.0); }\n\n");
+        }
     }
 
     for (bytes i = 0u; i < structs.count; i++) {
@@ -1167,7 +1356,7 @@ static bool VexGpu_writeFile(string path, readonly char *data, bytes len)
 {
     FILE *fp = fopen(path, "wb");
     if (!fp) {
-        fprintf(stderr, "vexc: cannot write GPU shader '%s': %s\n", path, strerror(errno));
+        vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "vexc: cannot write GPU shader '%s': %s\n", path, strerror(errno));
         return false;
     }
     if (len > 0u && fwrite(data, 1u, len, fp) != len) {
@@ -1221,7 +1410,7 @@ static bool VexGpu_compileSpirv(string compPath, string spvPath)
     snprintf(cmd, sizeof(cmd), "%s -V \"%s\" -o \"%s\" >/dev/null", tool, compPath, spvPath);
     int rc = system(cmd);
     if (rc != 0) {
-        fprintf(stderr, "vexc: SPIR-V compilation failed for '%s' (exit %d)\n", compPath, rc);
+        vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "vexc: SPIR-V compilation failed for '%s' (exit %d)\n", compPath, rc);
         return false;
     }
     return true;
@@ -1274,7 +1463,7 @@ bool vex_emit_gpu_program(readonly VexOverseer *ov,
     snprintf(hdrPath, sizeof(hdrPath), "%s/vex_gpu_shaders.h", outDir);
     FILE *hdr = fopen(hdrPath, "wb");
     if (!hdr) {
-        fprintf(stderr, "vexc: cannot create '%s': %s\n", hdrPath, strerror(errno));
+        vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "vexc: cannot create '%s': %s\n", hdrPath, strerror(errno));
         return false;
     }
     fputs("#ifndef VEX_GPU_SHADERS_H\n#define VEX_GPU_SHADERS_H\n\n", hdr);
