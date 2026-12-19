@@ -48,7 +48,8 @@ typedef union VexVmVal {
     f64            f;
     f32            f32v;
     bool           b;
-    string         s;
+    VexString      str;
+    VexRange       range;
     VexVmSliceVal  slice;
     VexVmHandleVal handle;
     VexColor       color;
@@ -65,9 +66,9 @@ typedef union VexVmVal {
  */
 typedef struct VexVmDep {
     u8     kind;
-    string path;
-    string alias;
-    string targetPrefix;
+    const char * path;
+    const char * alias;
+    const char * targetPrefix;
 } VexVmDep;
 
 /**
@@ -84,7 +85,7 @@ typedef struct VexVmName {
     u8     flags;
     u16    auxA;
     u16    auxB;
-    string text;
+    const char * text;
     bytes  len;
 } VexVmName;
 
@@ -150,8 +151,8 @@ typedef struct VexVmShader {
     u32    localX;
     u32    localY;
     u32    localZ;
-    string mslSrc;
-    string glslSrc;
+    const char * mslSrc;
+    const char * glslSrc;
     u8    *spvBytes;
     u32    spvByteLen;
 } VexVmShader;
@@ -299,10 +300,10 @@ typedef struct VexVmUnit {
     u16          structAlign;
     u16          structPadding;
     u16          parentTypeIdx;
-    string       className;
-    string       packageName;
-    string       symbolPrefix;
-    string       sourceFilename;
+    const char *       className;
+    const char *       packageName;
+    const char *       symbolPrefix;
+    const char *       sourceFilename;
     VexVmDep    *deps;
     u32          depCount;
     VexVmName   *names;
@@ -369,7 +370,7 @@ typedef bool (*VexVmHostCallback)(VexVmThread *t, const VexVmVal *args, u16 argc
                                   VexVmVal *outRet, void *ud);
 
 typedef struct VexVmHostFnEntry {
-    string            name;
+    const char *            name;
     VexVmHostCallback cb;
     void             *ud;
 } VexVmHostFnEntry;
@@ -391,7 +392,7 @@ struct VexVmThread {
     VexArena         *arena;
     VexCapContext    *caps;
     VexVmUnit        *unit;
-    string            sourceTag;
+    const char *            sourceTag;
     bool              denied;
     bool              trapped;
     i32               exitCode;
@@ -448,7 +449,7 @@ typedef struct VexVmReader {
  * @param out    receives populated VexVmUnit
  * @return true when valid and loaded cleanly
  */
-bool vex_vm_load_bytes(VexArena *arena, const u8 *data, bytes len, string source, VexVmUnit *out);
+bool vex_vm_load_bytes(VexArena *arena, const u8 *data, bytes len, const char * source, VexVmUnit *out);
 
 /**
  * Reads and decodes a .vexc v2 file from disk into a VexVmUnit allocated inside arena.
@@ -457,7 +458,7 @@ bool vex_vm_load_bytes(VexArena *arena, const u8 *data, bytes len, string source
  * @param out   receives populated VexVmUnit
  * @return true when valid and loaded cleanly
  */
-bool vex_vm_load_file(VexArena *arena, string path, VexVmUnit *out);
+bool vex_vm_load_file(VexArena *arena, const char * path, VexVmUnit *out);
 
 /**
  * Initializes a VM execution thread bound to arena, caps, and unit.
@@ -467,7 +468,7 @@ bool vex_vm_load_file(VexArena *arena, string path, VexVmUnit *out);
  * @param unit   loaded VexVmUnit
  * @param source diagnostic source tag
  */
-fn vex_vm_thread_init(VexVmThread *t, VexArena *arena, VexCapContext *caps, VexVmUnit *unit, string source);
+fn vex_vm_thread_init(VexVmThread *t, VexArena *arena, VexCapContext *caps, VexVmUnit *unit, const char * source);
 
 /**
  * Releases any host-side JIT contexts and module arenas owned by dynamically
@@ -484,7 +485,7 @@ fn vex_vm_thread_destroy(VexVmThread *t);
  * @param ud   opaque user data passed to cb
  * @return true on success
  */
-bool vex_vm_register_host_fn(VexVmThread *t, string name, VexVmHostCallback cb, void *ud);
+bool vex_vm_register_host_fn(VexVmThread *t, const char * name, VexVmHostCallback cb, void *ud);
 
 /**
  * Invokes an #export-ed function resolved via Function.get(mod, name).
@@ -510,7 +511,7 @@ bool vex_vm_exec_call_indirect(VexVmThread *t, u64 fnHandle, const VexVmVal *arg
 bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method, const VexVmVal *args, u16 argc, VexVmVal *outRet);
 
 fn vex_vm_method_loc(const VexVmUnit *unit, const VexVmMethod *m, u32 pc,
-                     string fallbackFile, string *outFile, u32 *outLine, u16 *outCol);
+                     const char * fallbackFile, const char * *outFile, u32 *outLine, u16 *outCol);
 
 bool vex_vm_call_guarded(VexVmThread *t, u32 methodIdx, const VexVmVal *args, u16 argc, VexVmVal *outRet);
 
@@ -546,11 +547,11 @@ typedef struct VexVmRunOptions {
     bool          jitStats;
     bool          untrusted;
     bool          requireSigned;
-    const string *trustKeySpecs;
+    const char *const *trustKeySpecs;
     u32           trustKeyCount;
-    const string *extraVexcPaths;
+    const char *const *extraVexcPaths;
     u32           extraCount;
-    const string *searchDirs;
+    const char *const *searchDirs;
     u32           searchDirCount;
 } VexVmRunOptions;
 
@@ -573,7 +574,7 @@ fn vex_vm_strip_proof_flags(VexVmUnit *unit);
  * @param trustKeyCount  number of pinned keys
  * @return true if allowed to execute, false if rejected
  */
-bool vex_vm_apply_trust_policy(VexVmUnit *unit, string source, bool isDynamic,
+bool vex_vm_apply_trust_policy(VexVmUnit *unit, const char * source, bool isDynamic,
                                bool forceUntrusted, bool requireSigned,
                                const u8 trustKeys[][32], u32 trustKeyCount);
 
@@ -584,7 +585,7 @@ bool vex_vm_apply_trust_policy(VexVmUnit *unit, string source, bool isDynamic,
  * @param scope        human-readable scope name for diagnostic output
  * @return true if allowed, false if denied
  */
-bool vex_vm_check_cap_gate(VexVmThread *t, u64 requiredCaps, string scope);
+bool vex_vm_check_cap_gate(VexVmThread *t, u64 requiredCaps, const char * scope);
 
 /**
  * Finds a method by name inside a loaded VexVmUnit.
@@ -592,7 +593,7 @@ bool vex_vm_check_cap_gate(VexVmThread *t, u64 requiredCaps, string scope);
  * @param name method name
  * @return matching method descriptor or nullptr
  */
-const VexVmMethod *vex_vm_find_method(const VexVmUnit *unit, string name);
+const VexVmMethod *vex_vm_find_method(const VexVmUnit *unit, const char * name);
 
 /**
  * Resolves field byte offset and size metadata from a unit's struct layout table.
@@ -674,7 +675,7 @@ fn vex_vm_do_cast(const VexVmUnit *unit, const VexVmMethod *cm,
  * @param argv        application argument vector
  * @return exit code returned by the guest program (77 on capability denial)
  */
-i32 vex_vm_run_file_ex(string vexcPath, u64 enabledCaps, VexVmCapSetupFn setupFn,
+i32 vex_vm_run_file_ex(const char * vexcPath, u64 enabledCaps, VexVmCapSetupFn setupFn,
                        void *userData, const VexVmRunOptions *opts, i32 argc, char **argv);
 
 /**
@@ -688,7 +689,7 @@ i32 vex_vm_run_file_ex(string vexcPath, u64 enabledCaps, VexVmCapSetupFn setupFn
  * @param argv        application argument vector
  * @return exit code returned by the guest program (77 on capability denial)
  */
-i32 vex_vm_run_file_with_setup(string vexcPath, u64 enabledCaps, VexVmCapSetupFn setupFn,
+i32 vex_vm_run_file_with_setup(const char * vexcPath, u64 enabledCaps, VexVmCapSetupFn setupFn,
                                void *userData, i32 argc, char **argv);
 
 #endif
