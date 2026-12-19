@@ -30,6 +30,8 @@ i64 vex_os_file_write_utf8(i32 fd, VexSlice_utf8 data);
 i64 vex_os_file_write_u8(i32 fd, VexSlice_u8 data);
 i64 vex_os_file_pwrite_u8(i32 fd, VexSlice_u8 data, i64 offset);
 VexSlice_u8 vex_os_file_read_all_u8(string path);
+bool vex_os_file_is_binary(string path, bytes probeBytes);
+string vex_os_file_read_all_text(string path);
 bool vex_os_file_write_all_u8(string path, VexSlice_u8 data);
 i64 vex_os_file_seek(i32 fd, i64 offset, i32 whence);
 bool vex_os_file_sync(i32 fd);
@@ -43,6 +45,7 @@ bool vex_os_file_remove(string path);
 bool vex_os_file_rename(string from, string to);
 bool vex_os_file_copy(string from, string to);
 u64 vex_os_file_inode(string path);
+i64 vex_os_file_mtime_ms(string path);
 fn vex_os_file_close(i32 fd);
 
 bool vex_os_dir_exists(string path);
@@ -50,6 +53,8 @@ bool vex_os_dir_create(string path);
 bool vex_os_dir_create_all(string path);
 bool vex_os_dir_remove(string path);
 VexSlice_string vex_os_dir_list(string path);
+string vex_os_dir_cwd(void);
+string vex_os_local_hms(void);
 
 i32 vex_os_platform_id(void);
 string vex_os_platform_name(void);
