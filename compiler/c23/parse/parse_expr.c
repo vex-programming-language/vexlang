@@ -29,8 +29,7 @@ static bool VexParser_looksLikeLambda(readonly VexParser *p)
         return VexParser_peekAt(p, off + 1u).kind == VEX_TOK_LBRACE;
     }
     while (VexParser_peekAt(p, off).kind != VEX_TOK_EOF) {
-        while (VexParser_peekAt(p, off).kind == VEX_TOK_DIR_ANNOTATION ||
-               VexParser_peekAt(p, off).kind == VEX_TOK_KW_ATOMIC) {
+        while (VexParser_peekAt(p, off).kind == VEX_TOK_DIR_ANNOTATION) {
             off = off + 1u;
         }
         if (VexParser_peekAt(p, off).kind != VEX_TOK_IDENT) {
@@ -77,15 +76,10 @@ static VexExpr *VexParser_lambdaExpr(VexParser *p)
             VexParam pr;
             memset(&pr, 0, sizeof(VexParam));
             pr.line = VexParser_peek(p).line;
-            while (VexParser_check(p, VEX_TOK_DIR_ANNOTATION) || VexParser_check(p, VEX_TOK_KW_ATOMIC)) {
-                if (VexParser_check(p, VEX_TOK_DIR_ANNOTATION)) {
-                    VexToken at = VexParser_advance(p);
-                    if (Annotation_is(VexParser_tokStr(at), ANNOT_FINAL)) {
-                        pr.isFinal = true;
-                    }
-                }
-                if (VexParser_match(p, VEX_TOK_KW_ATOMIC)) {
-                    pr.isAtomic = true;
+            while (VexParser_check(p, VEX_TOK_DIR_ANNOTATION)) {
+                VexToken at = VexParser_advance(p);
+                if (Annotation_is(VexParser_tokStr(at), ANNOT_FINAL)) {
+                    pr.isFinal = true;
                 }
             }
             VexToken firstTok = VexParser_expect(p, VEX_TOK_IDENT, "expected lambda parameter type or name");
@@ -147,8 +141,13 @@ static VexExpr *VexParser_primary(VexParser *p)
         bytes segCap = 8u;
         VexStr *segs = (VexStr*) VexCompilerArena_alloc((*p).arena, segCap * sizeof(VexStr));
         segs[0] = first;
+        u32 prevLine = t.line;
         while (VexParser_check(p, VEX_TOK_STRING)) {
             VexToken nxt = VexParser_advance(p);
+            if (nxt.line == prevLine) {
+                VexParser_error(p, nxt, "same-line adjacent string literals are not allowed; use '+' to concatenate or ',' to separate arguments");
+            }
+            prevLine = nxt.line;
             if (segCount == segCap) {
                 bytes nextCap = segCap * 2u;
                 segs = (VexStr*) VexCompilerArena_grow(
@@ -193,19 +192,6 @@ static VexExpr *VexParser_primary(VexParser *p)
         (*e).as.lit = VexParser_tokStr(t);
         return e;
     }
-    if (VexParser_match(p, VEX_TOK_KW_TRUE)) {
-        VexExpr *e = VexParser_allocExpr(p, VEX_EXPR_BOOL, t);
-        (*e).as.boolVal = true;
-        return e;
-    }
-    if (VexParser_match(p, VEX_TOK_KW_FALSE)) {
-        VexExpr *e = VexParser_allocExpr(p, VEX_EXPR_BOOL, t);
-        (*e).as.boolVal = false;
-        return e;
-    }
-    if (VexParser_match(p, VEX_TOK_KW_NULL)) {
-        return VexParser_allocExpr(p, VEX_EXPR_NULL, t);
-    }
     if (VexParser_check(p, VEX_TOK_LBRACE) &&
         VexParser_peekAt(p, 1u).kind == VEX_TOK_RBRACE) {
         (discard) VexParser_advance(p);
@@ -227,23 +213,30 @@ static VexExpr *VexParser_primary(VexParser *p)
         (*e).as.lit = VexParser_tokStr(t);
         return e;
     }
-    if (VexParser_check(p, VEX_TOK_KW_ATOMIC) &&
-        (VexParser_peekAt(p, 1u).kind == VEX_TOK_LT || VexParser_peekAt(p, 1u).kind == VEX_TOK_DOT)) {
-        (discard) VexParser_advance(p);
-        VexExpr *e = VexParser_allocExpr(p, VEX_EXPR_IDENT, t);
-        (*e).as.lit = VexParser_tokStr(t);
-        return e;
-    }
     if (VexParser_match(p, VEX_TOK_IDENT)) {
+        VexStr idStr = VexParser_tokStr(t);
+        if (VexStr_equalsC(idStr, "true")) {
+            VexExpr *e = VexParser_allocExpr(p, VEX_EXPR_BOOL, t);
+            (*e).as.boolVal = true;
+            return e;
+        }
+        if (VexStr_equalsC(idStr, "false")) {
+            VexExpr *e = VexParser_allocExpr(p, VEX_EXPR_BOOL, t);
+            (*e).as.boolVal = false;
+            return e;
+        }
+        if (VexStr_equalsC(idStr, "null")) {
+            return VexParser_allocExpr(p, VEX_EXPR_NULL, t);
+        }
         if (VexParser_match(p, VEX_TOK_COLON_COLON)) {
             VexToken target = VexParser_expect(p, VEX_TOK_IDENT, "expected function name after '::'");
             VexExpr *ref = VexParser_allocExpr(p, VEX_EXPR_FN_REF, t);
-            (*ref).as.fnRef.owner = VexParser_tokStr(t);
+            (*ref).as.fnRef.owner = idStr;
             (*ref).as.fnRef.target = VexParser_tokStr(target);
             return ref;
         }
         VexExpr *e = VexParser_allocExpr(p, VEX_EXPR_IDENT, t);
-        (*e).as.lit = VexParser_tokStr(t);
+        (*e).as.lit = idStr;
         return e;
     }
     if (VexParser_match(p, VEX_TOK_LBRACKET)) {
@@ -325,14 +318,21 @@ static VexExpr *VexParser_postfix(VexParser *p)
                 }
                 if (VexParser_match(p, VEX_TOK_COMMA)) {
                     VexExpr *endExpr = nullptr;
-                    if (!VexParser_check(p, VEX_TOK_RBRACKET)) {
+                    if (!VexParser_check(p, VEX_TOK_RBRACKET) && !VexParser_check(p, VEX_TOK_COMMA)) {
                         endExpr = VexParser_expr(p);
+                    }
+                    VexExpr *stepExpr = nullptr;
+                    if (VexParser_match(p, VEX_TOK_COMMA)) {
+                        if (!VexParser_check(p, VEX_TOK_RBRACKET)) {
+                            stepExpr = VexParser_expr(p);
+                        }
                     }
                     (discard) VexParser_expect(p, VEX_TOK_RBRACKET, "expected ']' after sub-block range");
                     VexExpr *sl = VexParser_allocExpr(p, VEX_EXPR_SLICE, lb);
                     (*sl).as.slice.object = expr;
                     (*sl).as.slice.start = idx;
                     (*sl).as.slice.end = endExpr;
+                    (*sl).as.slice.step = stepExpr;
                     expr = sl;
                 } else {
                     (discard) VexParser_expect(p, VEX_TOK_RBRACKET, "expected ']' after index");
@@ -349,8 +349,25 @@ static VexExpr *VexParser_postfix(VexParser *p)
             bool hasGenerics = false;
             if (((*expr).kind == VEX_EXPR_IDENT || (*expr).kind == VEX_EXPR_MEMBER) &&
                 VexParser_check(p, VEX_TOK_LT)) {
-                if (VexParser_parseGenericArgs(p, &gargs, &gcount) && VexParser_check(p, VEX_TOK_LPAREN)) {
-                    hasGenerics = true;
+                if (VexParser_parseGenericArgs(p, &gargs, &gcount)) {
+                    if (VexParser_check(p, VEX_TOK_LPAREN)) {
+                        hasGenerics = true;
+                    } else if ((*expr).kind == VEX_EXPR_IDENT && VexParser_match(p, VEX_TOK_LBRACKET)) {
+                        VexToken lb = VexParser_peek(p);
+                        VexExpr *idx = VexParser_expr(p);
+                        (discard) VexParser_expect(p, VEX_TOK_RBRACKET, "expected ']' after block length");
+                        VexExpr *node = VexParser_allocExpr(p, VEX_EXPR_INDEX, lb);
+                        (*node).as.index.object = expr;
+                        (*node).as.index.index = idx;
+                        (*node).as.index.genericArgs = gargs;
+                        (*node).as.index.genericArgCount = gcount;
+                        expr = node;
+                        continue;
+                    } else {
+                        (*p).pos = savePos;
+                        gargs = nullptr;
+                        gcount = 0u;
+                    }
                 } else {
                     (*p).pos = savePos;
                     gargs = nullptr;
@@ -418,15 +435,6 @@ static VexExpr *VexParser_unaryImpl(VexParser *p)
             (discard) VexParser_advance(p);
             VexExpr *c = VexParser_allocExpr(p, VEX_EXPR_CAST, t);
             (*c).as.cast.isDiscard = true;
-            (*c).as.cast.operand = VexParser_unary(p);
-            return c;
-        }
-        if (t1.kind == VEX_TOK_KW_ATOMIC && t2.kind == VEX_TOK_RPAREN) {
-            (discard) VexParser_advance(p);
-            (discard) VexParser_advance(p);
-            (discard) VexParser_advance(p);
-            VexExpr *c = VexParser_allocExpr(p, VEX_EXPR_CAST, t);
-            (*c).as.cast.isAtomicCast = true;
             (*c).as.cast.operand = VexParser_unary(p);
             return c;
         }
