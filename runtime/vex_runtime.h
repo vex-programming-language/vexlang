@@ -1,7 +1,7 @@
 #ifndef VEXLANG_RUNTIME_H
 #define VEXLANG_RUNTIME_H
 
-#define VEX_RUNTIME_ABI 2
+#define VEX_RUNTIME_ABI 3
 
 #include <math.h>
 #include <setjmp.h>
@@ -55,8 +55,95 @@ typedef float               f32;
 typedef double              f64;
 typedef size_t              bytes;
 typedef char                utf8;
-typedef const char         *str;
-typedef const char         *string;
+
+/**
+ * 16-byte immutable UTF-8 string view carrying pointer and byte length.
+ * Literals and arena-constructed strings also maintain a trailing NUL byte
+ * at ptr[len] so C FFI calls can pass ptr directly without copying.
+ * @field ptr pointer to UTF-8 byte sequence (nullptr for null string)
+ * @field len byte length excluding any trailing NUL
+ */
+typedef struct VexString {
+    const char *ptr;
+    bytes       len;
+} VexString;
+
+typedef VexString           str;
+typedef VexString           string;
+
+#define VEX_STR_INIT(lit) { (lit), (bytes) (sizeof(lit) - 1u) }
+#define VEX_STR_LIT(lit)  ((VexString) VEX_STR_INIT(lit))
+#define VEX_STR_EMPTY     ((VexString){ "", (bytes) 0u })
+#define VEX_STR_NULL      ((VexString){ nullptr, (bytes) 0u })
+
+static inline VexString vex_str_from_parts(const char *ptr, bytes len)
+{
+    VexString s;
+    s.ptr = ptr;
+    s.len = len;
+    return s;
+}
+
+static inline VexString vex_str_from_cstr(const char *cstr)
+{
+    VexString s;
+    if (!cstr) {
+        s.ptr = nullptr;
+        s.len = 0u;
+        return s;
+    }
+    s.ptr = cstr;
+    s.len = (bytes) strlen(cstr);
+    return s;
+}
+
+/**
+ * 16-byte half-open index range [start, end) carrying two signed 64-bit bounds.
+ * Serves as a reusable cursor for slice views, bit-window extraction, loops,
+ * and Range.of(min, max) compatibility.
+ * @field start inclusive lower bound (aliased as min)
+ * @field end   exclusive upper bound (aliased as max)
+ */
+typedef struct VexRange {
+    union {
+        i64 start;
+        i64 min;
+    };
+    union {
+        i64 end;
+        i64 max;
+    };
+} VexRange;
+
+typedef VexRange            range;
+
+static inline VexRange vex_range_make(i64 start, i64 end)
+{
+    VexRange r;
+    r.start = start;
+    r.end = end;
+    return r;
+}
+
+static inline bytes vex_range_len(VexRange r)
+{
+    if (r.end <= r.start) {
+        return 0u;
+    }
+    return (bytes) ((u64) r.end - (u64) r.start);
+}
+
+static inline u64 vex_bit_window_unchecked(u64 val, i64 start, i64 end)
+{
+    i64 w = end - start;
+    if (w <= 0) {
+        return 0ULL;
+    }
+    if (w >= 64) {
+        return val >> (u64) start;
+    }
+    return (val >> (u64) start) & ((1ULL << (u64) w) - 1ULL);
+}
 typedef u32                 rgba8;
 typedef u8                  bit1;
 typedef u8                  bit2;
@@ -240,67 +327,67 @@ VEX_SLICE_TYPEDEF(const VexType*, VexSlice_Type);
 VEX_SLICE_TYPEDEF(const VexClass*, VexSlice_Class);
 VEX_SLICE_TYPEDEF(const VexField*, VexSlice_Field);
 
-[[maybe_unused]] static const VexType VEX_TYPE_i8      = { 1u,  "i8",      sizeof(i8),            false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_i16     = { 2u,  "i16",     sizeof(i16),           false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_i32     = { 3u,  "i32",     sizeof(i32),           false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_i64     = { 4u,  "i64",     sizeof(i64),           false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_i128    = { 5u,  "i128",    sizeof(i128),          false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_u8      = { 6u,  "u8",      sizeof(u8),            false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_u16     = { 7u,  "u16",     sizeof(u16),           false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_u32     = { 8u,  "u32",     sizeof(u32),           false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_u64     = { 9u,  "u64",     sizeof(u64),           false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_u128    = { 10u, "u128",    sizeof(u128),          false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_bytes   = { 11u, "bytes",   sizeof(bytes),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_f16     = { 12u, "f16",     sizeof(f16),           false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_b16     = { 13u, "b16",     sizeof(b16),           false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_f32     = { 14u, "f32",     sizeof(f32),           false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_f64     = { 15u, "f64",     sizeof(f64),           false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_bool    = { 16u, "bool",    sizeof(bool),          false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_utf8    = { 17u, "utf8",    sizeof(utf8),          false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_string  = { 18u, "string",  sizeof(string),        false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_any     = { 19u, "any",     sizeof(VexAny),        false, false, nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_fn      = { 20u, "fn",      sizeof(void*),         false, false, nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_void    = { 21u, "void",    0u,                    false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_rgba8   = { 22u, "rgba8",   sizeof(rgba8),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_color   = { 23u, "color",   sizeof(VexColor),      false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_bit8    = { 24u, "bit8",    sizeof(bit8),          false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_bit16   = { 25u, "bit16",   sizeof(bit16),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_bit32   = { 26u, "bit32",   sizeof(bit32),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_bit64   = { 27u, "bit64",   sizeof(bit64),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_Class   = { 28u, "Class",   sizeof(const VexClass*), false, false, nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_Type    = { 29u, "Type",    sizeof(const VexType*),  false, false, nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_Range   = { 30u, "Range",   sizeof(i64) * 2u,      false, false, nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec2f   = { 31u, "vec2f",   sizeof(vec2f),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec3f   = { 32u, "vec3f",   sizeof(vec3f),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec4f   = { 33u, "vec4f",   sizeof(vec4f),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec2d   = { 34u, "vec2d",   sizeof(vec2d),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec3d   = { 35u, "vec3d",   sizeof(vec3d),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec4d   = { 36u, "vec4d",   sizeof(vec4d),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec2i   = { 37u, "vec2i",   sizeof(vec2i),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec3i   = { 38u, "vec3i",   sizeof(vec3i),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec4i   = { 39u, "vec4i",   sizeof(vec4i),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec2u   = { 40u, "vec2u",   sizeof(vec2u),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec3u   = { 41u, "vec3u",   sizeof(vec3u),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec4u   = { 42u, "vec4u",   sizeof(vec4u),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_mat2f   = { 43u, "mat2f",   sizeof(mat2f),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_mat3f   = { 44u, "mat3f",   sizeof(mat3f),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_mat4f   = { 45u, "mat4f",   sizeof(mat4f),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_mat2d   = { 46u, "mat2d",   sizeof(mat2d),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_mat3d   = { 47u, "mat3d",   sizeof(mat3d),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_mat4d   = { 48u, "mat4d",   sizeof(mat4d),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_Field   = { 49u, "Field",   sizeof(const VexField*), false, false, nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_bit1    = { 50u, "bit1",    sizeof(bit1),          false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_bit4    = { 51u, "bit4",    sizeof(bit4),          false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_fix64   = { 52u, "fix64",   sizeof(fix64),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_fix128  = { 53u, "fix128",  sizeof(fix128),        false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_bit2    = { 54u, "bit2",    sizeof(bit2),          false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec2q   = { 55u, "vec2q",   sizeof(vec2q),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec3q   = { 56u, "vec3q",   sizeof(vec3q),         false, true,  nullptr };
-[[maybe_unused]] static const VexType VEX_TYPE_vec4q   = { 57u, "vec4q",   sizeof(vec4q),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_i8      = { 1u,  VEX_STR_INIT("i8"),      sizeof(i8),            false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_i16     = { 2u,  VEX_STR_INIT("i16"),     sizeof(i16),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_i32     = { 3u,  VEX_STR_INIT("i32"),     sizeof(i32),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_i64     = { 4u,  VEX_STR_INIT("i64"),     sizeof(i64),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_i128    = { 5u,  VEX_STR_INIT("i128"),    sizeof(i128),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_u8      = { 6u,  VEX_STR_INIT("u8"),      sizeof(u8),            false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_u16     = { 7u,  VEX_STR_INIT("u16"),     sizeof(u16),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_u32     = { 8u,  VEX_STR_INIT("u32"),     sizeof(u32),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_u64     = { 9u,  VEX_STR_INIT("u64"),     sizeof(u64),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_u128    = { 10u, VEX_STR_INIT("u128"),    sizeof(u128),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bytes   = { 11u, VEX_STR_INIT("bytes"),   sizeof(bytes),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_f16     = { 12u, VEX_STR_INIT("f16"),     sizeof(f16),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_b16     = { 13u, VEX_STR_INIT("b16"),     sizeof(b16),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_f32     = { 14u, VEX_STR_INIT("f32"),     sizeof(f32),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_f64     = { 15u, VEX_STR_INIT("f64"),     sizeof(f64),           false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bool    = { 16u, VEX_STR_INIT("bool"),    sizeof(bool),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_utf8    = { 17u, VEX_STR_INIT("utf8"),    sizeof(utf8),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_string  = { 18u, VEX_STR_INIT("string"),  sizeof(string),        false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_any     = { 19u, VEX_STR_INIT("any"),     sizeof(VexAny),        false, false, nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_fn      = { 20u, VEX_STR_INIT("fn"),      sizeof(void*),         false, false, nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_void    = { 21u, VEX_STR_INIT("void"),    0u,                    false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_rgba8   = { 22u, VEX_STR_INIT("rgba8"),   sizeof(rgba8),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_color   = { 23u, VEX_STR_INIT("color"),   sizeof(VexColor),      false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bit8    = { 24u, VEX_STR_INIT("bit8"),    sizeof(bit8),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bit16   = { 25u, VEX_STR_INIT("bit16"),   sizeof(bit16),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bit32   = { 26u, VEX_STR_INIT("bit32"),   sizeof(bit32),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bit64   = { 27u, VEX_STR_INIT("bit64"),   sizeof(bit64),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_Class   = { 28u, VEX_STR_INIT("Class"),   sizeof(const VexClass*), false, false, nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_Type    = { 29u, VEX_STR_INIT("Type"),    sizeof(const VexType*),  false, false, nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_Range   = { 30u, VEX_STR_INIT("Range"),   sizeof(i64) * 2u,      false, false, nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec2f   = { 31u, VEX_STR_INIT("vec2f"),   sizeof(vec2f),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec3f   = { 32u, VEX_STR_INIT("vec3f"),   sizeof(vec3f),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec4f   = { 33u, VEX_STR_INIT("vec4f"),   sizeof(vec4f),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec2d   = { 34u, VEX_STR_INIT("vec2d"),   sizeof(vec2d),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec3d   = { 35u, VEX_STR_INIT("vec3d"),   sizeof(vec3d),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec4d   = { 36u, VEX_STR_INIT("vec4d"),   sizeof(vec4d),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec2i   = { 37u, VEX_STR_INIT("vec2i"),   sizeof(vec2i),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec3i   = { 38u, VEX_STR_INIT("vec3i"),   sizeof(vec3i),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec4i   = { 39u, VEX_STR_INIT("vec4i"),   sizeof(vec4i),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec2u   = { 40u, VEX_STR_INIT("vec2u"),   sizeof(vec2u),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec3u   = { 41u, VEX_STR_INIT("vec3u"),   sizeof(vec3u),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec4u   = { 42u, VEX_STR_INIT("vec4u"),   sizeof(vec4u),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_mat2f   = { 43u, VEX_STR_INIT("mat2f"),   sizeof(mat2f),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_mat3f   = { 44u, VEX_STR_INIT("mat3f"),   sizeof(mat3f),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_mat4f   = { 45u, VEX_STR_INIT("mat4f"),   sizeof(mat4f),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_mat2d   = { 46u, VEX_STR_INIT("mat2d"),   sizeof(mat2d),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_mat3d   = { 47u, VEX_STR_INIT("mat3d"),   sizeof(mat3d),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_mat4d   = { 48u, VEX_STR_INIT("mat4d"),   sizeof(mat4d),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_Field   = { 49u, VEX_STR_INIT("Field"),   sizeof(const VexField*), false, false, nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bit1    = { 50u, VEX_STR_INIT("bit1"),    sizeof(bit1),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bit4    = { 51u, VEX_STR_INIT("bit4"),    sizeof(bit4),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_fix64   = { 52u, VEX_STR_INIT("fix64"),   sizeof(fix64),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_fix128  = { 53u, VEX_STR_INIT("fix128"),  sizeof(fix128),        false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_bit2    = { 54u, VEX_STR_INIT("bit2"),    sizeof(bit2),          false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec2q   = { 55u, VEX_STR_INIT("vec2q"),   sizeof(vec2q),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec3q   = { 56u, VEX_STR_INIT("vec3q"),   sizeof(vec3q),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_vec4q   = { 57u, VEX_STR_INIT("vec4q"),   sizeof(vec4q),         false, true,  nullptr };
 
 static inline string VexType_name(const VexType *t)
 {
-    return t ? (*t).name : "";
+    return t ? (*t).name : VEX_STR_EMPTY;
 }
 
 static inline bytes VexType_size(const VexType *t)
@@ -364,15 +451,6 @@ VEX_SLICE_TYPEDEF(vec4q, VexSlice_vec4q);
 VEX_SLICE_TYPEDEF(VexColor, VexSlice_color);
 VEX_SLICE_TYPEDEF(VexAny, VexSlice_any);
 
-/**
- * Half-open integer range [min, max) used by Range.of(min, max).
- * @field min inclusive lower bound
- * @field max exclusive upper bound
- */
-typedef struct VexRange {
-    i64 min;
-    i64 max;
-} VexRange;
 
 #define VEX_MEMORY_HEADER_SIZE  32u
 #define VEX_MEMORY_PAYLOAD_ALIGN 32u
@@ -461,8 +539,8 @@ u64 vex_arena_exhaustions(const VexArena *arena);
 
 void *vex_arena_alloc(VexArena *arena, u64 typeTag, bytes sz, u64 *outHandleId);
 void *vex_arena_try_alloc(VexArena *arena, u64 typeTag, bytes sz, u64 *outHandleId);
-bool vex_arena_free_raw(VexArena *arena, void *ptr, string file, u32 line);
-bool vex_arena_free_handle(u64 *handleId, void **handlePtr, string file, u32 line);
+bool vex_arena_free_raw(VexArena *arena, void *ptr, const char *file, u32 line);
+bool vex_arena_free_handle(u64 *handleId, void **handlePtr, const char *file, u32 line);
 
 bool vex_mem_is_freed(const void *ptr);
 u64 vex_mem_type(const void *ptr);
@@ -476,7 +554,7 @@ fn vex_arena_leave(VexArenaMark mark);
 typedef struct VexTrapFrame {
     jmp_buf              env;
     struct VexTrapFrame *prev;
-    string               file;
+    const char          *file;
     u32                  line;
     utf8                 msgBuf[256];
 } VexTrapFrame;
@@ -485,16 +563,77 @@ fn vex_trap_frame_push(VexTrapFrame *f);
 fn vex_trap_frame_pop(VexTrapFrame *f);
 bool vex_trap_frame_active(void);
 
-fn vex_throw_prefix(string file, u32 line);
-_Noreturn fn vex_crash_dump(string kind, string file, u32 line, string msg,
-                            const void *ptr, const VexArena *arena, string tip);
+fn vex_throw_prefix(const char *file, u32 line);
+_Noreturn fn vex_crash_dump(const char *kind, const char *file, u32 line, const char *msg,
+                            const void *ptr, const VexArena *arena, const char *tip);
 #include "vex_trap_gen.h"
-_Noreturn fn vex_crash_msg(string file, u32 line, string msg);
-_Noreturn fn vex_crash_now(string file, u32 line);
+_Noreturn fn vex_crash_msg(const char *file, u32 line, string msg);
+_Noreturn fn vex_crash_now(const char *file, u32 line);
 
-bytes vex_str_len(string s);
-bool vex_str_eq(str a, str b);
-string vex_str_slice(VexArena *arena, string s, i64 start, i64 end, string file, u32 line);
+static inline const char *vex_str_cstr(VexArena *arena, VexString s)
+{
+    if (!s.ptr || s.len == 0u) {
+        return "";
+    }
+    if (s.ptr[s.len] == '\0') {
+        return s.ptr;
+    }
+    VexArena *target = arena ? arena : vex_ctx_temp();
+    char *buf = (char*) vex_arena_alloc(target, 0x0002u, s.len + 1u, nullptr);
+    memcpy(buf, s.ptr, s.len);
+    buf[s.len] = '\0';
+    return buf;
+}
+
+static inline bytes vex_str_len(string s)
+{
+    return s.ptr ? s.len : 0u;
+}
+
+static inline bool vex_str_eq(str a, str b)
+{
+    if (a.len != b.len) {
+        return false;
+    }
+    if (a.ptr == b.ptr) {
+        return true;
+    }
+    if (!a.ptr || !b.ptr) {
+        return false;
+    }
+    return a.len == 0u || memcmp(a.ptr, b.ptr, a.len) == 0;
+}
+
+static inline bool vex_cstr_eq(const char *a, const char *b)
+{
+    if (a == b) {
+        return true;
+    }
+    if (!a || !b) {
+        return false;
+    }
+    return strcmp(a, b) == 0;
+}
+
+static inline bool vex_str_contains(str haystack, str needle)
+{
+    if (needle.len == 0u) {
+        return haystack.ptr != nullptr;
+    }
+    if (!haystack.ptr || !needle.ptr || needle.len > haystack.len) {
+        return false;
+    }
+    bytes limit = haystack.len - needle.len;
+    for (bytes i = 0u; i <= limit; i = i + 1u) {
+        if (haystack.ptr[i] == needle.ptr[0] &&
+            memcmp(haystack.ptr + i, needle.ptr, needle.len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+string vex_str_slice(VexArena *arena, string s, i64 start, i64 end, const char *file, u32 line);
 VexSlice_string vex_args_from_argv(VexArena *arena, i32 argc, char **argv);
 void *vex_slice_alloc_raw(VexArena *arena, bytes elemSize, bytes count);
 void *vex_block_copy_raw(VexArena *arena, const void *srcPtr, bytes elemSize, bytes count);
@@ -509,7 +648,7 @@ string vex_console_read_line(VexArena *arena);
 i32 vex_console_read_char(void);
 bool vex_console_is_tty(void);
 fn vex_console_clear(void);
-fn vex_console_warn_prefix(string file, u32 line);
+fn vex_console_warn_prefix(const char *file, u32 line);
 fn vex_console_color_begin_color(VexColor c);
 fn vex_console_color_begin_rgba8(u32 hex);
 fn vex_console_color_end(void);
@@ -560,25 +699,25 @@ static inline bool vex_probable_roll(u64 *seed, u32 weight, u32 total)
 static inline u64 vex_hash_str(string s)
 {
     u64 h = 14695981039346656037ULL;
-    if (!s) {
+    if (!s.ptr) {
         return h;
     }
-    while (*s != '\0') {
-        h = h ^ (u64) (u8) (*s);
+    for (bytes i = 0u; i < s.len; i = i + 1u) {
+        h = h ^ (u64) (u8) s.ptr[i];
         h = h * 1099511628211ULL;
-        s = s + 1;
     }
     return h;
 }
 
-static inline fn vex_require_not_null(bool isNull, string msg, string file, u32 line)
+static inline fn vex_require_not_null(bool isNull, string msg, const char *file, u32 line)
 {
     if (isNull) {
-        vex_trap_emit_msg(VEX_TRAP_NULL_FAULT_NULL_REFERENCE_PASSED_OBJECT_REQUIRENOTNULL, file, (u32)(line), msg, nullptr, nullptr);
+        const char *cmsg = (msg.ptr && msg.len > 0u) ? vex_str_cstr(vex_ctx_temp(), msg) : nullptr;
+        vex_trap_emit_msg(VEX_TRAP_NULL_FAULT_NULL_REFERENCE_PASSED_OBJECT_REQUIRENOTNULL, file, (u32)(line), cmsg, nullptr, nullptr);
     }
 }
 
-static inline bytes vex_checked_alloc_len(i64 n, string file, u32 line)
+static inline bytes vex_checked_alloc_len(i64 n, const char *file, u32 line)
 {
     if (n < 0) {
         vex_trap_emit(VEX_TRAP_INDEX_FAULT_NEGATIVE_BLOCK_ALLOCATION_LENGTH, file, (u32)(line), nullptr, nullptr);
@@ -589,7 +728,7 @@ static inline bytes vex_checked_alloc_len(i64 n, string file, u32 line)
 static inline string vex_utf8_to_string(VexArena *arena, VexSlice_utf8 s)
 {
     if (!s.ptr || s.len == 0u) {
-        return "";
+        return VEX_STR_EMPTY;
     }
     if (s.len == SIZE_MAX) {
         vex_trap_emit(VEX_TRAP_ALLOC_OVERFLOW_UTF8_STRING_LENGTH_OVERFLOW, "vex_runtime.h", (u32)((u32) __LINE__), nullptr, nullptr);
@@ -597,7 +736,7 @@ static inline string vex_utf8_to_string(VexArena *arena, VexSlice_utf8 s)
     utf8 *buf = (utf8*) vex_slice_alloc_raw(arena, 1u, s.len + 1u);
     memcpy(buf, s.ptr, s.len);
     buf[s.len] = '\0';
-    return (string) buf;
+    return vex_str_from_parts((const char*) buf, s.len);
 }
 
 static inline VexSlice_utf8 vex_utf8_from_string(VexArena *arena, string s)
@@ -607,7 +746,7 @@ static inline VexSlice_utf8 vex_utf8_from_string(VexArena *arena, string s)
         return (VexSlice_utf8){ nullptr, 0u };
     }
     utf8 *buf = (utf8*) vex_slice_alloc_raw(arena, 1u, len);
-    memcpy(buf, s, len);
+    memcpy(buf, s.ptr, len);
     return (VexSlice_utf8){ buf, len };
 }
 
@@ -755,7 +894,7 @@ static inline fix64 vex_fix64_mul(fix64 a, fix64 b)
     return (fix64)(((i128) a * (i128) b) >> 32);
 }
 
-static inline fix64 vex_fix64_div(fix64 a, fix64 b, string file, u32 line)
+static inline fix64 vex_fix64_div(fix64 a, fix64 b, const char *file, u32 line)
 {
     if (b == 0) {
         fprintf(stderr, "[vex] %s:%u: fix64 division by zero\n", file ? file : "?", line);
@@ -916,7 +1055,7 @@ static inline fix128 vex_fix128_mul(fix128 a, fix128 b)
     return vex_fix128_from_f64(vex_fix128_to_f64(a) * vex_fix128_to_f64(b));
 }
 
-static inline fix128 vex_fix128_div(fix128 a, fix128 b, string file, u32 line)
+static inline fix128 vex_fix128_div(fix128 a, fix128 b, const char *file, u32 line)
 {
     if (b == 0) {
         fprintf(stderr, "[vex] %s:%u: fix128 division by zero\n", file ? file : "?", line);
@@ -925,42 +1064,42 @@ static inline fix128 vex_fix128_div(fix128 a, fix128 b, string file, u32 line)
     return vex_fix128_from_f64(vex_fix128_to_f64(a) / vex_fix128_to_f64(b));
 }
 
-static inline fn vex_varutf8_copy(u8 *dst, u16 *outLen, u32 cap, string src, string file, u32 line)
+static inline fn vex_varutf8_copy(u8 *dst, u16 *outLen, u32 cap, string src, const char *file, u32 line)
 {
-    bytes slen = src ? vex_str_len(src) : 0u;
+    bytes slen = vex_str_len(src);
     if (slen > (bytes) cap) {
         fprintf(stderr, "[vex] %s:%u: varutf8(%u) capacity exceeded (got %zu bytes)\n",
                 file ? file : "?", line, cap, slen);
         abort();
     }
     if (slen > 0u) {
-        memcpy(dst, src, slen);
+        memcpy(dst, src.ptr, slen);
     }
     dst[slen] = 0u;
     *outLen = (u16) slen;
 }
 
-static inline fn vex_varutf16_copy(u16 *dst, u16 *outLen, u32 cap, string src, string file, u32 line)
+static inline fn vex_varutf16_copy(u16 *dst, u16 *outLen, u32 cap, string src, const char *file, u32 line)
 {
-    bytes slen = src ? vex_str_len(src) : 0u;
+    bytes slen = vex_str_len(src);
     bytes i = 0u;
     u32 out = 0u;
     while (i < slen) {
-        u8 b0 = (u8) src[i];
+        u8 b0 = (u8) src.ptr[i];
         u32 cp = 0u;
         if (b0 < 0x80u) {
             cp = b0;
             i = i + 1u;
         } else if ((b0 & 0xE0u) == 0xC0u && i + 1u < slen) {
-            cp = ((u32)(b0 & 0x1Fu) << 6u) | (u32)((u8) src[i + 1u] & 0x3Fu);
+            cp = ((u32)(b0 & 0x1Fu) << 6u) | (u32)((u8) src.ptr[i + 1u] & 0x3Fu);
             i = i + 2u;
         } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < slen) {
-            cp = ((u32)(b0 & 0x0Fu) << 12u) | ((u32)((u8) src[i + 1u] & 0x3Fu) << 6u) |
-                 (u32)((u8) src[i + 2u] & 0x3Fu);
+            cp = ((u32)(b0 & 0x0Fu) << 12u) | ((u32)((u8) src.ptr[i + 1u] & 0x3Fu) << 6u) |
+                 (u32)((u8) src.ptr[i + 2u] & 0x3Fu);
             i = i + 3u;
         } else if ((b0 & 0xF8u) == 0xF0u && i + 3u < slen) {
-            cp = ((u32)(b0 & 0x07u) << 18u) | ((u32)((u8) src[i + 1u] & 0x3Fu) << 12u) |
-                 ((u32)((u8) src[i + 2u] & 0x3Fu) << 6u) | (u32)((u8) src[i + 3u] & 0x3Fu);
+            cp = ((u32)(b0 & 0x07u) << 18u) | ((u32)((u8) src.ptr[i + 1u] & 0x3Fu) << 12u) |
+                 ((u32)((u8) src.ptr[i + 2u] & 0x3Fu) << 6u) | (u32)((u8) src.ptr[i + 3u] & 0x3Fu);
             i = i + 4u;
         } else {
             cp = 0xFFFDu;
@@ -991,7 +1130,7 @@ static inline fn vex_varutf16_copy(u16 *dst, u16 *outLen, u32 cap, string src, s
 static inline string vex_varutf16_to_string(VexArena *arena, const u16 *src, u16 len)
 {
     if (!src || len == 0u) {
-        return "";
+        return VEX_STR_EMPTY;
     }
     bytes maxBytes = (bytes) len * 3u + 1u;
     u8 *buf = (u8*) vex_slice_alloc_raw(arena, 1u, maxBytes);
@@ -1026,21 +1165,21 @@ static inline string vex_varutf16_to_string(VexArena *arena, const u16 *src, u16
         }
     }
     buf[pos] = 0u;
-    return (string) buf;
+    return vex_str_from_parts((const char*) buf, pos);
 }
 
-static inline VexSlice_utf8 vex_str_view_slice(string s, i64 start, i64 end, string file, u32 line)
+static inline VexSlice_utf8 vex_str_view_slice(string s, i64 start, i64 end, const char *file, u32 line)
 {
-    bytes slen = s ? vex_str_len(s) : 0u;
+    bytes slen = vex_str_len(s);
     if (start < 0 || end < start || (bytes) end > slen) {
         fprintf(stderr, "[vex] %s:%u: utf8[] substring view [%lld, %lld] out of bounds (len=%zu)\n",
                 file ? file : "?", line, (long long) start, (long long) end, slen);
         abort();
     }
-    return (VexSlice_utf8){ (utf8*)(s + start), (bytes)(end - start) };
+    return (VexSlice_utf8){ (utf8*)(s.ptr + start), (bytes)(end - start) };
 }
 
-static inline VexSlice_utf8 vex_varutf8_view_slice(const u8 *data, u16 len, i64 start, i64 end, string file, u32 line)
+static inline VexSlice_utf8 vex_varutf8_view_slice(const u8 *data, u16 len, i64 start, i64 end, const char *file, u32 line)
 {
     if (start < 0 || end < start || (u64) end > (u64) len) {
         fprintf(stderr, "[vex] %s:%u: varutf8 substring view [%lld, %lld] out of bounds (len=%u)\n",
@@ -1063,7 +1202,7 @@ static inline const VexClass *VexClass_of(VexAny val)
 
 static inline string VexClass_name(const VexClass *cls)
 {
-    return cls ? (*cls).name : "";
+    return cls ? (*cls).name : VEX_STR_EMPTY;
 }
 
 static inline VexSlice_Field VexClass_fields(const VexClass *cls)
@@ -1107,7 +1246,7 @@ static inline VexSlice_string VexClass_interfaces(const VexClass *cls)
 
 static inline string VexField_name(const VexField *f)
 {
-    return f ? (*f).name : "";
+    return f ? (*f).name : VEX_STR_EMPTY;
 }
 
 static inline const VexType *VexField_type(const VexField *f)
@@ -1170,7 +1309,7 @@ static inline f64 vex_pow_f64(f64 base, f64 exp)
     return pow(base, exp);
 }
 
-static inline f32 vex_checked_f32(f32 v, string file, u32 line)
+static inline f32 vex_checked_f32(f32 v, const char *file, u32 line)
 {
     if (isnan(v)) {
         vex_trap_emit(VEX_TRAP_FLOAT_NAN_FAULT_FLOATING_POINT_OPERATION_PRODUCED_NAN, file, (u32)(line), nullptr, nullptr);
@@ -1178,7 +1317,7 @@ static inline f32 vex_checked_f32(f32 v, string file, u32 line)
     return v;
 }
 
-static inline f64 vex_checked_f64(f64 v, string file, u32 line)
+static inline f64 vex_checked_f64(f64 v, const char *file, u32 line)
 {
     if (isnan(v)) {
         vex_trap_emit(VEX_TRAP_FLOAT_NAN_FAULT_FLOATING_POINT_OPERATION_PRODUCED_NAN, file, (u32)(line), nullptr, nullptr);
@@ -1186,7 +1325,7 @@ static inline f64 vex_checked_f64(f64 v, string file, u32 line)
     return v;
 }
 
-static inline f64 vex_checked_pow_f64(f64 base, f64 exp, string file, u32 line)
+static inline f64 vex_checked_pow_f64(f64 base, f64 exp, const char *file, u32 line)
 {
     f64 out = pow(base, exp);
     if (isnan(out)) {
@@ -1204,17 +1343,17 @@ static inline u64 vex_handle_id_from_ptr(const void *ptr)
     return (*hdr).typeId;
 }
 
-void vex_checked_handle_live(u64 id, const void *ptr, string file, u32 line);
-void vex_checked_handle_field(u64 id, const void *ptr, u64 offset, u64 size, string file, u32 line);
-bool vex_handle_truthy(u64 id, const void *ptr, string file, u32 line);
-u64  vex_unbox_handle(VexAny val, const VexClass *expected, string file, u32 line);
+void vex_checked_handle_live(u64 id, const void *ptr, const char *file, u32 line);
+void vex_checked_handle_field(u64 id, const void *ptr, u64 offset, u64 size, const char *file, u32 line);
+bool vex_handle_truthy(u64 id, const void *ptr, const char *file, u32 line);
+u64  vex_unbox_handle(VexAny val, const VexClass *expected, const char *file, u32 line);
 
-static inline void vex_checked_handle(u64 id, const void *ptr, string file, u32 line)
+static inline void vex_checked_handle(u64 id, const void *ptr, const char *file, u32 line)
 {
     vex_checked_handle_live(id, ptr, file, line);
 }
 
-static inline bytes vex_checked_idx(i64 idx, bytes len, string file, u32 line)
+static inline bytes vex_checked_idx(i64 idx, bytes len, const char *file, u32 line)
 {
     if (idx < 0 || (bytes) idx >= len) {
         vex_trap_emit(VEX_TRAP_BOUNDS_FAULT_INDEX_OUT_BOUNDS, file, (u32)(line), nullptr, nullptr);
@@ -1222,7 +1361,7 @@ static inline bytes vex_checked_idx(i64 idx, bytes len, string file, u32 line)
     return (bytes) idx;
 }
 
-static inline bytes vex_checked_slice_len(i64 start, i64 end, bytes len, string file, u32 line)
+static inline bytes vex_checked_slice_len(i64 start, i64 end, bytes len, const char *file, u32 line)
 {
     if (start < 0 || end < start || (bytes) end > len) {
         vex_trap_emit(VEX_TRAP_SLICE_BOUNDS_SLICE_RANGE_OUT_BOUNDS, file, (u32)(line), nullptr, nullptr);
@@ -1230,7 +1369,15 @@ static inline bytes vex_checked_slice_len(i64 start, i64 end, bytes len, string 
     return (bytes) (end - start);
 }
 
-static inline i64 vex_checked_div_i64(i64 a, i64 b, string file, u32 line)
+static inline u64 vex_bit_window(u64 val, i64 start, i64 end, u32 width, const char *file, u32 line)
+{
+    if (start < 0 || end < start || end > (i64) width) {
+        vex_trap_emit(VEX_TRAP_BOUNDS_FAULT_INDEX_OUT_BOUNDS, file, (u32)(line), nullptr, nullptr);
+    }
+    return vex_bit_window_unchecked(val, start, end);
+}
+
+static inline i64 vex_checked_div_i64(i64 a, i64 b, const char *file, u32 line)
 {
     if (b == 0) {
         vex_trap_emit(VEX_TRAP_DIV_ZERO_INTEGER_DIVISION_ZERO, file, (u32)(line), nullptr, nullptr);
@@ -1241,7 +1388,7 @@ static inline i64 vex_checked_div_i64(i64 a, i64 b, string file, u32 line)
     return a / b;
 }
 
-static inline i64 vex_checked_mod_i64(i64 a, i64 b, string file, u32 line)
+static inline i64 vex_checked_mod_i64(i64 a, i64 b, const char *file, u32 line)
 {
     if (b == 0) {
         vex_trap_emit(VEX_TRAP_DIV_ZERO_INTEGER_MODULO_ZERO, file, (u32)(line), nullptr, nullptr);
@@ -1252,7 +1399,7 @@ static inline i64 vex_checked_mod_i64(i64 a, i64 b, string file, u32 line)
     return a % b;
 }
 
-static inline u64 vex_checked_div_u64(u64 a, u64 b, string file, u32 line)
+static inline u64 vex_checked_div_u64(u64 a, u64 b, const char *file, u32 line)
 {
     if (b == 0u) {
         vex_trap_emit(VEX_TRAP_DIV_ZERO_UNSIGNED_DIVISION_ZERO, file, (u32)(line), nullptr, nullptr);
@@ -1260,7 +1407,7 @@ static inline u64 vex_checked_div_u64(u64 a, u64 b, string file, u32 line)
     return a / b;
 }
 
-static inline u64 vex_checked_mod_u64(u64 a, u64 b, string file, u32 line)
+static inline u64 vex_checked_mod_u64(u64 a, u64 b, const char *file, u32 line)
 {
     if (b == 0u) {
         vex_trap_emit(VEX_TRAP_DIV_ZERO_UNSIGNED_MODULO_ZERO, file, (u32)(line), nullptr, nullptr);
@@ -1268,7 +1415,7 @@ static inline u64 vex_checked_mod_u64(u64 a, u64 b, string file, u32 line)
     return a % b;
 }
 
-static inline f32 vex_div_f32(f32 a, f32 b, string file, u32 line)
+static inline f32 vex_div_f32(f32 a, f32 b, const char *file, u32 line)
 {
 #ifdef VEX_DEBUG
     if (b == 0.0f) {
@@ -1286,7 +1433,7 @@ static inline f32 vex_div_f32(f32 a, f32 b, string file, u32 line)
 #endif
 }
 
-static inline f64 vex_div_f64(f64 a, f64 b, string file, u32 line)
+static inline f64 vex_div_f64(f64 a, f64 b, const char *file, u32 line)
 {
 #ifdef VEX_DEBUG
     if (b == 0.0) {
@@ -1304,7 +1451,7 @@ static inline f64 vex_div_f64(f64 a, f64 b, string file, u32 line)
 #endif
 }
 
-static inline f64 vex_checked_div_f64(f64 a, f64 b, string file, u32 line)
+static inline f64 vex_checked_div_f64(f64 a, f64 b, const char *file, u32 line)
 {
     if (b == 0.0) {
         vex_trap_emit(VEX_TRAP_DIV_ZERO_F64_DIVISION_ZERO, file, (u32)(line), nullptr, nullptr);
@@ -1414,7 +1561,7 @@ static inline i64 vex_math_roundl_f64(f64 v)
     return (i64) llround(v);
 }
 
-static inline i64 vex_checked_shl_i64(i64 a, i64 b, u32 width, string file, u32 line)
+static inline i64 vex_checked_shl_i64(i64 a, i64 b, u32 width, const char *file, u32 line)
 {
     if (b < 0 || (u64) b >= (u64) width) {
         vex_trap_emit(VEX_TRAP_SHIFT_FAULT_SIGNED_LEFT_SHIFT_COUNT_NEGATIVE, file, (u32)(line), nullptr, nullptr);
@@ -1422,7 +1569,7 @@ static inline i64 vex_checked_shl_i64(i64 a, i64 b, u32 width, string file, u32 
     return (i64) ((u64) a << (u32) b);
 }
 
-static inline i64 vex_checked_shr_i64(i64 a, i64 b, u32 width, string file, u32 line)
+static inline i64 vex_checked_shr_i64(i64 a, i64 b, u32 width, const char *file, u32 line)
 {
     if (b < 0 || (u64) b >= (u64) width) {
         vex_trap_emit(VEX_TRAP_SHIFT_FAULT_SIGNED_RIGHT_SHIFT_COUNT_NEGATIVE, file, (u32)(line), nullptr, nullptr);
@@ -1430,7 +1577,7 @@ static inline i64 vex_checked_shr_i64(i64 a, i64 b, u32 width, string file, u32 
     return a >> (u32) b;
 }
 
-static inline u64 vex_checked_shl_u64(u64 a, i64 b, u32 width, string file, u32 line)
+static inline u64 vex_checked_shl_u64(u64 a, i64 b, u32 width, const char *file, u32 line)
 {
     if (b < 0 || (u64) b >= (u64) width) {
         vex_trap_emit(VEX_TRAP_SHIFT_FAULT_UNSIGNED_LEFT_SHIFT_COUNT_NEGATIVE, file, (u32)(line), nullptr, nullptr);
@@ -1438,7 +1585,7 @@ static inline u64 vex_checked_shl_u64(u64 a, i64 b, u32 width, string file, u32 
     return a << (u32) b;
 }
 
-static inline u64 vex_checked_shr_u64(u64 a, i64 b, u32 width, string file, u32 line)
+static inline u64 vex_checked_shr_u64(u64 a, i64 b, u32 width, const char *file, u32 line)
 {
     if (b < 0 || (u64) b >= (u64) width) {
         vex_trap_emit(VEX_TRAP_SHIFT_FAULT_UNSIGNED_RIGHT_SHIFT_COUNT_NEGATIVE, file, (u32)(line), nullptr, nullptr);
@@ -1446,7 +1593,7 @@ static inline u64 vex_checked_shr_u64(u64 a, i64 b, u32 width, string file, u32 
     return a >> (u32) b;
 }
 
-static inline i32 vex_checked_f64_to_i32(f64 v, string file, u32 line)
+static inline i32 vex_checked_f64_to_i32(f64 v, const char *file, u32 line)
 {
     if (isnan(v) || isinf(v) || v < (f64) INT32_MIN || v > (f64) INT32_MAX) {
         vex_trap_emit(VEX_TRAP_FLOAT_CAST_FAULT_FLOAT_I32_CAST_NAN_INF, file, (u32)(line), nullptr, nullptr);
@@ -1454,7 +1601,7 @@ static inline i32 vex_checked_f64_to_i32(f64 v, string file, u32 line)
     return (i32) v;
 }
 
-static inline i64 vex_checked_f64_to_i64(f64 v, string file, u32 line)
+static inline i64 vex_checked_f64_to_i64(f64 v, const char *file, u32 line)
 {
     if (isnan(v) || isinf(v) || v < -9223372036854775808.0 || v >= 9223372036854775808.0) {
         vex_trap_emit(VEX_TRAP_FLOAT_CAST_FAULT_FLOAT_I64_CAST_NAN_INF, file, (u32)(line), nullptr, nullptr);
@@ -1462,7 +1609,7 @@ static inline i64 vex_checked_f64_to_i64(f64 v, string file, u32 line)
     return (i64) v;
 }
 
-static inline u32 vex_checked_f64_to_u32(f64 v, string file, u32 line)
+static inline u32 vex_checked_f64_to_u32(f64 v, const char *file, u32 line)
 {
     if (isnan(v) || isinf(v) || v < 0.0 || v > (f64) UINT32_MAX) {
         vex_trap_emit(VEX_TRAP_FLOAT_CAST_FAULT_FLOAT_U32_CAST_NAN_INF, file, (u32)(line), nullptr, nullptr);
@@ -1470,7 +1617,7 @@ static inline u32 vex_checked_f64_to_u32(f64 v, string file, u32 line)
     return (u32) v;
 }
 
-static inline u64 vex_checked_f64_to_u64(f64 v, string file, u32 line)
+static inline u64 vex_checked_f64_to_u64(f64 v, const char *file, u32 line)
 {
     if (isnan(v) || isinf(v) || v < 0.0 || v >= 18446744073709551616.0) {
         vex_trap_emit(VEX_TRAP_FLOAT_CAST_FAULT_FLOAT_U64_CAST_NAN_INF, file, (u32)(line), nullptr, nullptr);
@@ -1518,7 +1665,7 @@ static inline u64 vex_checked_f64_to_u64(f64 v, string file, u32 line)
     bytes: vex_checked_mod_u64((u64)(a), (u64)(b), file, line), \
     default: vex_checked_mod_i64((i64)(a), (i64)(b), file, line))
 
-static inline i64 vex_checked_add_i64(i64 a, i64 b, string file, u32 line)
+static inline i64 vex_checked_add_i64(i64 a, i64 b, const char *file, u32 line)
 {
     i64 out = 0;
     if (__builtin_add_overflow(a, b, &out)) {
@@ -1527,7 +1674,7 @@ static inline i64 vex_checked_add_i64(i64 a, i64 b, string file, u32 line)
     return out;
 }
 
-static inline i64 vex_checked_sub_i64(i64 a, i64 b, string file, u32 line)
+static inline i64 vex_checked_sub_i64(i64 a, i64 b, const char *file, u32 line)
 {
     i64 out = 0;
     if (__builtin_sub_overflow(a, b, &out)) {
@@ -1536,7 +1683,7 @@ static inline i64 vex_checked_sub_i64(i64 a, i64 b, string file, u32 line)
     return out;
 }
 
-static inline i64 vex_checked_mul_i64(i64 a, i64 b, string file, u32 line)
+static inline i64 vex_checked_mul_i64(i64 a, i64 b, const char *file, u32 line)
 {
     i64 out = 0;
     if (__builtin_mul_overflow(a, b, &out)) {
@@ -1547,7 +1694,23 @@ static inline i64 vex_checked_mul_i64(i64 a, i64 b, string file, u32 line)
 
 static inline fn vex_print_str_stream(FILE *out, str s)
 {
+    if (!s.ptr) {
+        fputs("(null)", out);
+        return;
+    }
+    if (s.len > 0u) {
+        fwrite(s.ptr, 1u, s.len, out);
+    }
+}
+
+static inline fn vex_print_cstr_stream(FILE *out, const char *s)
+{
     fputs(s ? s : "(null)", out);
+}
+
+static inline fn vex_print_range_stream(FILE *out, VexRange r)
+{
+    fprintf(out, "[%lld, %lld]", (long long) r.start, (long long) r.end);
 }
 
 static inline fn vex_print_utf8_slice_stream(FILE *out, VexSlice_utf8 s)
@@ -1637,12 +1800,12 @@ static inline fn vex_print_bool_stream(FILE *out, bool v)
 
 static inline fn vex_print_class_stream(FILE *out, const VexClass *c)
 {
-    fputs(c ? (*c).name : "null", out);
+    vex_print_str_stream(out, c ? (*c).name : VEX_STR_LIT("null"));
 }
 
 static inline fn vex_print_type_stream(FILE *out, const VexType *t)
 {
-    fputs(t ? (*t).name : "null", out);
+    vex_print_str_stream(out, t ? (*t).name : VEX_STR_LIT("null"));
 }
 
 static inline fn vex_print_vec2f_stream(FILE *out, vec2f v)
@@ -1671,8 +1834,10 @@ static inline fn vex_print_nl(void)
 }
 
 #define vex_print_stream(out, x) _Generic((x), \
-    char *: vex_print_str_stream, \
-    const char *: vex_print_str_stream, \
+    VexString: vex_print_str_stream, \
+    VexRange: vex_print_range_stream, \
+    char *: vex_print_cstr_stream, \
+    const char *: vex_print_cstr_stream, \
     VexSlice_utf8: vex_print_utf8_slice_stream, \
     const VexClass *: vex_print_class_stream, \
     const VexType *: vex_print_type_stream, \
@@ -1748,13 +1913,21 @@ static inline string vex_string_copy_cstr(VexArena *arena, const char *src, byte
         memcpy(buf, src, len);
     }
     buf[len] = '\0';
-    return (string) buf;
+    return vex_str_from_parts((const char*) buf, len);
 }
 
 static inline string vex_string_parse_str(VexArena *arena, string s)
 {
+    if (!s.ptr) {
+        return VEX_STR_LIT("null");
+    }
+    return vex_string_copy_cstr(arena, s.ptr, s.len);
+}
+
+static inline string vex_string_parse_cstr(VexArena *arena, const char *s)
+{
     if (!s) {
-        return "null";
+        return VEX_STR_LIT("null");
     }
     return vex_string_copy_cstr(arena, s, strlen(s));
 }
@@ -1766,12 +1939,12 @@ static inline string vex_string_parse_utf8_slice(VexArena *arena, VexSlice_utf8 
 
 static inline string vex_string_parse_class(VexArena *arena, const VexClass *c)
 {
-    return vex_string_parse_str(arena, c ? (*c).name : "null");
+    return vex_string_parse_str(arena, c ? (*c).name : VEX_STR_LIT("null"));
 }
 
 static inline string vex_string_parse_type(VexArena *arena, const VexType *t)
 {
-    return vex_string_parse_str(arena, t ? (*t).name : "null");
+    return vex_string_parse_str(arena, t ? (*t).name : VEX_STR_LIT("null"));
 }
 
 static inline string vex_string_parse_bool(VexArena *arena, bool v)
@@ -2047,8 +2220,9 @@ static inline string vex_string_parse_mat4d(VexArena *arena, mat4d m)
 }
 
 #define vex_string_parse(arena, x) _Generic((x), \
-    char *: vex_string_parse_str, \
-    const char *: vex_string_parse_str, \
+    VexString: vex_string_parse_str, \
+    char *: vex_string_parse_cstr, \
+    const char *: vex_string_parse_cstr, \
     VexSlice_utf8: vex_string_parse_utf8_slice, \
     const VexClass *: vex_string_parse_class, \
     const VexType *: vex_string_parse_type, \
