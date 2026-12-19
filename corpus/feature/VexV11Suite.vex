@@ -22,6 +22,10 @@ class VexV11Suite {
         Console.print("xor=", xored, " x^=0xFF=", x, " 2**12=", pw);
 
         utf8[] mutStr = UTF8.fromString("abcdefg");
+        if (mutStr.len < 4) {
+            deconstruct(mutStr);
+            return;
+        }
         mutStr[0] = 'Z';
         utf8[] sub = mutStr[1, 4];
         utf8[] subCopy = Array.copy(mutStr[1, 4]);
@@ -30,7 +34,12 @@ class VexV11Suite {
         deconstruct(subCopy);
         deconstruct(mutStr);
 
-        i32[] fixed = i32[4];
+        array<i32> fixedBuf = Array(4);
+        i32[] fixed = Array.view(fixedBuf);
+        if (fixed.len < 4) {
+            deconstruct(fixedBuf);
+            return;
+        }
         fixed[0] = 10;
         fixed[1] = 20;
         fixed[2] = 30;
@@ -44,23 +53,33 @@ class VexV11Suite {
         }
         Console.print("slice_sum=", slSum, " sl_len=", sl.len);
         deconstruct(slCopy);
-        deconstruct(fixed);
+        deconstruct(fixedBuf);
 
         i32[] empty = {};
         Console.print("empty_len=", empty.len);
 
-        utf8[] cb = utf8[2];
+        array<utf8> cbBuf = Array(2);
+        utf8[] cb = Array.view(cbBuf);
+        if (cb.len < 2) {
+            deconstruct(cbBuf);
+            return;
+        }
         cb[0] = 'o';
         cb[1] = 'k';
         Console.print("cb=", cb);
-        deconstruct(cb);
+        deconstruct(cbBuf);
         cb = {};
 
-        u8[] dyn = u8[4];
+        array<u8> dynBuf = Array(4);
+        u8[] dyn = Array.view(dynBuf);
+        if (dyn.len < 4) {
+            deconstruct(dynBuf);
+            return;
+        }
         dyn[0] = 7;
         dyn[3] = 9;
         Console.print("dyn_len=", dyn.len, " d0=", dyn[0], " d3=", dyn[3]);
-        deconstruct(dyn);
+        deconstruct(dynBuf);
 
         Counter c = Counter(5);
         Console.print("handle_bytes=", Object.size(Counter), " c=", Counter.current(c));
