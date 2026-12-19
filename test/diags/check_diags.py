@@ -48,8 +48,8 @@ def check_codegen_freshness():
 def check_zero_raw_diags():
     bad = []
     raw_re = re.compile(r"\b(?:fprintf|vfprintf)\s*\(\s*stderr\b|\bVexCheck_warnf\b")
-    for p in sorted(COMP_DIR.glob("*.[ch]")):
-        if p.name == "vex_diag_gen.c":
+    for p in sorted(COMP_DIR.rglob("*.[ch]")):
+        if p.name in ("vex_diag_gen.c", "diag.c"):
             continue
         txt = p.read_text(encoding="utf-8")
         for lno, line in enumerate(txt.splitlines(), 1):
@@ -72,8 +72,8 @@ def check_zero_raw_diags():
 def check_zero_dead_enforced(entries: list):
     comp_src = "\n".join(
         p.read_text(encoding="utf-8")
-        for p in sorted(COMP_DIR.glob("*.[ch]"))
-        if p.name not in ("vex_diag_gen.h", "vex_diag_gen.c")
+        for p in sorted(COMP_DIR.rglob("*.[ch]"))
+        if p.name not in ("vex_diag_gen.h", "vex_diag_gen.c", "diag.h", "diag.c")
     )
     rt_src = "\n".join(
         (RT_DIR / fname).read_text(encoding="utf-8")
