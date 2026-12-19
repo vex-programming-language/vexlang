@@ -44,7 +44,10 @@ bool vex_ast_walk_expr(readonly VexExpr *e,
             if (!vex_ast_walk_expr((*e).as.slice.start, onExpr, onStmt, ud)) {
                 return false;
             }
-            return vex_ast_walk_expr((*e).as.slice.end, onExpr, onStmt, ud);
+            if (!vex_ast_walk_expr((*e).as.slice.end, onExpr, onStmt, ud)) {
+                return false;
+            }
+            return vex_ast_walk_expr((*e).as.slice.step, onExpr, onStmt, ud);
         case VEX_EXPR_CAST:
             return vex_ast_walk_expr((*e).as.cast.operand, onExpr, onStmt, ud);
         case VEX_EXPR_UNARY:
