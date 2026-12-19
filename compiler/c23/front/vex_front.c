@@ -1,4 +1,5 @@
 #include "vex_front.h"
+#include "vex_front_internal.h"
 
 #include "base/base.h"
 #include "check/check.h"
@@ -757,6 +758,818 @@ bool vex_front_compile_file(const char *path,
                                        allowGpuShellOut, outBytes, outLen, errBuf, errCap);
     free(buf);
     return ok;
+}
+
+static char *VexFront_heapDupParts(string data, bytes len)
+{
+    char *out = (char *) malloc(len + 1u);
+    if (!out) {
+        return nullptr;
+    }
+    if (len > 0u && data) {
+        memcpy(out, data, len);
+    }
+    out[len] = '\0';
+    return out;
+}
+
+static char *VexFront_heapDupC(string s)
+{
+    if (!s) {
+        return VexFront_heapDupParts("", 0u);
+    }
+    return VexFront_heapDupParts(s, strlen(s));
+}
+
+static char *VexFront_heapDupVex(VexStr s)
+{
+    return VexFront_heapDupParts(s.data, s.len);
+}
+
+static char *VexFront_heapDupType(VexStr typeName, bool isSlice)
+{
+    bytes extra = isSlice ? 2u : 0u;
+    char *out = (char *) malloc(typeName.len + extra + 1u);
+    if (!out) {
+        return nullptr;
+    }
+    if (typeName.len > 0u && typeName.data) {
+        memcpy(out, typeName.data, typeName.len);
+    }
+    if (isSlice) {
+        out[typeName.len] = '[';
+        out[typeName.len + 1u] = ']';
+    }
+    out[typeName.len + extra] = '\0';
+    return out;
+}
+
+static fn VexFrontDiagVec_push(VexFrontDiagVec *vec, VexFrontDiag item)
+{
+    if ((*vec).count == (*vec).cap) {
+        size_t next = (*vec).cap > 0u ? (*vec).cap * 2u : 32u;
+        VexFrontDiag *grown = (VexFrontDiag *) realloc((*vec).items, next * sizeof(VexFrontDiag));
+        if (!grown) {
+            return;
+        }
+        (*vec).items = grown;
+        (*vec).cap = next;
+    }
+    (*vec).items[(*vec).count] = item;
+    (*vec).count = (*vec).count + 1u;
+}
+
+static fn VexFrontSymVec_push(VexFrontSymVec *vec, VexFrontSymbol item)
+{
+    if ((*vec).count == (*vec).cap) {
+        size_t next = (*vec).cap > 0u ? (*vec).cap * 2u : 64u;
+        VexFrontSymbol *grown = (VexFrontSymbol *) realloc((*vec).items, next * sizeof(VexFrontSymbol));
+        if (!grown) {
+            return;
+        }
+        (*vec).items = grown;
+        (*vec).cap = next;
+    }
+    (*vec).items[(*vec).count] = item;
+    (*vec).count = (*vec).count + 1u;
+}
+
+static fn VexFrontImpVec_push(VexFrontImpVec *vec, VexFrontImport item)
+{
+    if ((*vec).count == (*vec).cap) {
+        size_t next = (*vec).cap > 0u ? (*vec).cap * 2u : 16u;
+        VexFrontImport *grown = (VexFrontImport *) realloc((*vec).items, next * sizeof(VexFrontImport));
+        if (!grown) {
+            return;
+        }
+        (*vec).items = grown;
+        (*vec).cap = next;
+    }
+    (*vec).items[(*vec).count] = item;
+    (*vec).count = (*vec).count + 1u;
+}
+
+static fn VexFrontExprVec_push(VexFrontExprVec *vec, VexFrontExprInfo item)
+{
+    if ((*vec).count == (*vec).cap) {
+        size_t next = (*vec).cap > 0u ? (*vec).cap * 2u : 64u;
+        VexFrontExprInfo *grown = (VexFrontExprInfo *) realloc((*vec).items, next * sizeof(VexFrontExprInfo));
+        if (!grown) {
+            return;
+        }
+        (*vec).items = grown;
+        (*vec).cap = next;
+    }
+    (*vec).items[(*vec).count] = item;
+    (*vec).count = (*vec).count + 1u;
+}
+
+static string VexFront_cleanDiagMessage(string formattedLine)
+{
+    if (!formattedLine) {
+        return "";
+    }
+    string bracket = strstr(formattedLine, "]: ");
+    if (bracket) {
+        return bracket + 3;
+    }
+    return formattedLine;
+}
+
+static fn VexFront_analyzeDiagSink(VexDiagSeverity sev, string code, string file,
+                                   u32 line, u32 col, string formattedLine, void *ud)
+{
+    if (!ud) {
+        return;
+    }
+    VexFrontDiagVec *vec = (VexFrontDiagVec *) ud;
+    string clean = VexFront_cleanDiagMessage(formattedLine);
+    bytes mlen = strlen(clean);
+    while (mlen > 0u && (clean[mlen - 1u] == '\n' || clean[mlen - 1u] == '\r')) {
+        mlen = mlen - 1u;
+    }
+    VexFrontDiag d;
+    memset(&d, 0, sizeof(d));
+    d.severity = (uint8_t) sev;
+    d.code = VexFront_heapDupC(code ? code : "");
+    d.file = VexFront_heapDupC(file ? file : "");
+    d.line = (uint32_t) line;
+    d.col = (uint32_t) col;
+    d.message = VexFront_heapDupParts(clean, mlen);
+    VexFrontDiagVec_push(vec, d);
+}
+
+static fn VexFront_formatMethodSig(readonly VexMethod *m, char *buf, size_t cap)
+{
+    size_t pos = 0u;
+    if ((*m).isConstruct) {
+        pos = (size_t) snprintf(buf, cap, "construct(");
+    } else {
+        pos = (size_t) snprintf(buf, cap, "%.*s%s %.*s(",
+                                (i32) (*m).returnType.len, (*m).returnType.data ? (*m).returnType.data : "",
+                                (*m).returnIsSlice ? "[]" : "",
+                                (i32) (*m).name.len, (*m).name.data ? (*m).name.data : "");
+    }
+    if (pos >= cap) {
+        pos = cap - 1u;
+    }
+    bool first = true;
+    if ((*m).hasSelf && !(*m).isConstruct) {
+        int w = snprintf(buf + pos, cap - pos, "self");
+        if (w > 0) {
+            pos = pos + (size_t) w;
+            if (pos >= cap) {
+                pos = cap - 1u;
+            }
+        }
+        first = false;
+    }
+    for (bytes i = 0u; i < (*m).paramCount && pos + 2u < cap; i++) {
+        VexParam p = (*m).params[i];
+        if (p.isSelf) {
+            continue;
+        }
+        int w = snprintf(buf + pos, cap - pos, "%s%.*s%s %.*s",
+                         first ? "" : ", ",
+                         (i32) p.typeName.len, p.typeName.data ? p.typeName.data : "",
+                         p.isSlice ? "[]" : "",
+                         (i32) p.name.len, p.name.data ? p.name.data : "");
+        if (w > 0) {
+            pos = pos + (size_t) w;
+            if (pos >= cap) {
+                pos = cap - 1u;
+            }
+        }
+        first = false;
+    }
+    if (pos + 2u <= cap) {
+        buf[pos] = ')';
+        buf[pos + 1u] = '\0';
+    }
+}
+
+static bool VexFront_collectLocalStmt(readonly VexStmt *s, any ud)
+{
+    if (!s || !ud) {
+        return true;
+    }
+    VexFrontLocalCtx *ctx = (VexFrontLocalCtx *) ud;
+    if ((*s).kind == VEX_STMT_VAR_DECL && (*s).as.varDecl.varName.len > 0u) {
+        char sig[256];
+        snprintf(sig, sizeof(sig), "%.*s%s %.*s",
+                 (i32) (*s).as.varDecl.typeName.len,
+                 (*s).as.varDecl.typeName.data ? (*s).as.varDecl.typeName.data : "",
+                 (*s).as.varDecl.isSlice ? "[]" : "",
+                 (i32) (*s).as.varDecl.varName.len, (*s).as.varDecl.varName.data);
+        VexFrontSymbol sym;
+        memset(&sym, 0, sizeof(sym));
+        sym.kind = (uint8_t) VEX_FSYM_LOCAL;
+        sym.name = VexFront_heapDupVex((*s).as.varDecl.varName);
+        sym.owner = VexFront_heapDupC((*ctx).ownerName);
+        sym.typeName = VexFront_heapDupType((*s).as.varDecl.typeName, (*s).as.varDecl.isSlice);
+        sym.signature = VexFront_heapDupC(sig);
+        sym.doc = VexFront_heapDupC("");
+        sym.file = VexFront_heapDupC((*ctx).fileName);
+        sym.line = (uint32_t) (*s).line;
+        sym.scopeStartLine = (*ctx).scopeStartLine;
+        sym.scopeEndLine = (*ctx).scopeEndLine;
+        sym.isPrimaryFile = true;
+        VexFrontSymVec_push((*ctx).syms, sym);
+    } else if ((*s).kind == VEX_STMT_FOR_IN && (*s).as.forIn.varName.len > 0u) {
+        char sig[256];
+        snprintf(sig, sizeof(sig), "%.*s%s %.*s",
+                 (i32) (*s).as.forIn.typeName.len,
+                 (*s).as.forIn.typeName.data ? (*s).as.forIn.typeName.data : "",
+                 (*s).as.forIn.isSlice ? "[]" : "",
+                 (i32) (*s).as.forIn.varName.len, (*s).as.forIn.varName.data);
+        VexFrontSymbol sym;
+        memset(&sym, 0, sizeof(sym));
+        sym.kind = (uint8_t) VEX_FSYM_LOCAL;
+        sym.name = VexFront_heapDupVex((*s).as.forIn.varName);
+        sym.owner = VexFront_heapDupC((*ctx).ownerName);
+        sym.typeName = VexFront_heapDupType((*s).as.forIn.typeName, (*s).as.forIn.isSlice);
+        sym.signature = VexFront_heapDupC(sig);
+        sym.doc = VexFront_heapDupC("");
+        sym.file = VexFront_heapDupC((*ctx).fileName);
+        sym.line = (uint32_t) (*s).line;
+        sym.scopeStartLine = (*ctx).scopeStartLine;
+        sym.scopeEndLine = (*ctx).scopeEndLine;
+        sym.isPrimaryFile = true;
+        VexFrontSymVec_push((*ctx).syms, sym);
+    } else if ((*s).kind == VEX_STMT_FOR_C) {
+        for (bytes i = 0u; i < (*s).as.forC.initCount; i++) {
+            VexForInitVar v = (*s).as.forC.inits[i];
+            if (v.varName.len == 0u) {
+                continue;
+            }
+            char sig[256];
+            snprintf(sig, sizeof(sig), "%.*s%s %.*s",
+                     (i32) v.typeName.len, v.typeName.data ? v.typeName.data : "",
+                     v.isSlice ? "[]" : "",
+                     (i32) v.varName.len, v.varName.data);
+            VexFrontSymbol sym;
+            memset(&sym, 0, sizeof(sym));
+            sym.kind = (uint8_t) VEX_FSYM_LOCAL;
+            sym.name = VexFront_heapDupVex(v.varName);
+            sym.owner = VexFront_heapDupC((*ctx).ownerName);
+            sym.typeName = VexFront_heapDupType(v.typeName, v.isSlice);
+            sym.signature = VexFront_heapDupC(sig);
+            sym.doc = VexFront_heapDupC("");
+            sym.file = VexFront_heapDupC((*ctx).fileName);
+            sym.line = (uint32_t) (*s).line;
+            sym.scopeStartLine = (*ctx).scopeStartLine;
+            sym.scopeEndLine = (*ctx).scopeEndLine;
+            sym.isPrimaryFile = true;
+            VexFrontSymVec_push((*ctx).syms, sym);
+        }
+    }
+    return true;
+}
+
+static bool VexFront_maxLineStmt(readonly VexStmt *s, any ud)
+{
+    if (!s || !ud) {
+        return true;
+    }
+    uint32_t *maxLine = (uint32_t *) ud;
+    if ((uint32_t) (*s).line > *maxLine) {
+        *maxLine = (uint32_t) (*s).line;
+    }
+    return true;
+}
+
+static fn VexFront_collectFileSymbols(readonly VexFile *f, bool isPrimary,
+                                      string reportFile, VexFrontSymVec *syms)
+{
+    string fname = reportFile ? reportFile : ((*f).filename ? (*f).filename : "");
+    char ownerBuf[256];
+    snprintf(ownerBuf, sizeof(ownerBuf), "%.*s",
+             (i32) (*f).className.len, (*f).className.data ? (*f).className.data : "");
+
+    if ((*f).className.len > 0u) {
+        char sig[512];
+        if ((*f).parentName.len > 0u) {
+            snprintf(sig, sizeof(sig), "%sclass %.*s : %.*s",
+                     (*f).isAbstract ? "abstract " : ((*f).isFinal ? "final " : ""),
+                     (i32) (*f).className.len, (*f).className.data,
+                     (i32) (*f).parentName.len, (*f).parentName.data);
+        } else {
+            snprintf(sig, sizeof(sig), "%sclass %.*s",
+                     (*f).isAbstract ? "abstract " : ((*f).isFinal ? "final " : ""),
+                     (i32) (*f).className.len, (*f).className.data);
+        }
+        VexFrontSymbol cls;
+        memset(&cls, 0, sizeof(cls));
+        cls.kind = (uint8_t) VEX_FSYM_CLASS;
+        cls.name = VexFront_heapDupVex((*f).className);
+        cls.owner = VexFront_heapDupC("");
+        cls.typeName = VexFront_heapDupVex((*f).className);
+        cls.signature = VexFront_heapDupC(sig);
+        cls.doc = VexFront_heapDupVex((*f).docComment);
+        cls.file = VexFront_heapDupC(fname);
+        cls.line = 1u;
+        cls.isPrimaryFile = isPrimary;
+        cls.isPrivate = (*f).isPrivate;
+        VexFrontSymVec_push(syms, cls);
+    }
+
+    for (bytes i = 0u; i < (*f).fieldCount; i++) {
+        VexField fld = (*f).fields[i];
+        char sig[256];
+        snprintf(sig, sizeof(sig), "%.*s%s %.*s",
+                 (i32) fld.typeName.len, fld.typeName.data ? fld.typeName.data : "",
+                 fld.isSlice ? "[]" : "",
+                 (i32) fld.name.len, fld.name.data ? fld.name.data : "");
+        VexFrontSymbol sym;
+        memset(&sym, 0, sizeof(sym));
+        sym.kind = (uint8_t) VEX_FSYM_FIELD;
+        sym.name = VexFront_heapDupVex(fld.name);
+        sym.owner = VexFront_heapDupC(ownerBuf);
+        sym.typeName = VexFront_heapDupType(fld.typeName, fld.isSlice);
+        sym.signature = VexFront_heapDupC(sig);
+        sym.doc = VexFront_heapDupVex(fld.docComment);
+        sym.file = VexFront_heapDupC(fname);
+        sym.line = (uint32_t) fld.line;
+        sym.isPrimaryFile = isPrimary;
+        sym.isPrivate = fld.isPrivate;
+        VexFrontSymVec_push(syms, sym);
+    }
+
+    for (bytes i = 0u; i < (*f).modVarCount; i++) {
+        VexModuleVar mv = (*f).modVars[i];
+        char sig[256];
+        snprintf(sig, sizeof(sig), "%.*s%s %.*s",
+                 (i32) mv.typeName.len, mv.typeName.data ? mv.typeName.data : "",
+                 mv.isSlice ? "[]" : "",
+                 (i32) mv.name.len, mv.name.data ? mv.name.data : "");
+        VexFrontSymbol sym;
+        memset(&sym, 0, sizeof(sym));
+        sym.kind = (uint8_t) VEX_FSYM_MOD_VAR;
+        sym.name = VexFront_heapDupVex(mv.name);
+        sym.owner = VexFront_heapDupC(ownerBuf);
+        sym.typeName = VexFront_heapDupType(mv.typeName, mv.isSlice);
+        sym.signature = VexFront_heapDupC(sig);
+        sym.doc = VexFront_heapDupC("");
+        sym.file = VexFront_heapDupC(fname);
+        sym.line = (uint32_t) mv.line;
+        sym.isPrimaryFile = isPrimary;
+        sym.isStatic = true;
+        VexFrontSymVec_push(syms, sym);
+    }
+
+    for (bytes i = 0u; i < (*f).enumCount; i++) {
+        VexEnumDecl en = (*f).enums[i];
+        char enName[256];
+        snprintf(enName, sizeof(enName), "%.*s",
+                 (i32) en.name.len, en.name.data ? en.name.data : "");
+        char sig[300];
+        snprintf(sig, sizeof(sig), "enum %s", enName);
+        VexFrontSymbol sym;
+        memset(&sym, 0, sizeof(sym));
+        sym.kind = (uint8_t) VEX_FSYM_ENUM;
+        sym.name = VexFront_heapDupVex(en.name);
+        sym.owner = VexFront_heapDupC(ownerBuf);
+        sym.typeName = VexFront_heapDupVex(en.name);
+        sym.signature = VexFront_heapDupC(sig);
+        sym.doc = VexFront_heapDupC("");
+        sym.file = VexFront_heapDupC(fname);
+        sym.line = (uint32_t) en.line;
+        sym.isPrimaryFile = isPrimary;
+        VexFrontSymVec_push(syms, sym);
+
+        for (bytes v = 0u; v < en.variantCount; v++) {
+            char vsig[320];
+            snprintf(vsig, sizeof(vsig), "%s.%.*s",
+                     enName, (i32) en.variants[v].len,
+                     en.variants[v].data ? en.variants[v].data : "");
+            VexFrontSymbol vsym;
+            memset(&vsym, 0, sizeof(vsym));
+            vsym.kind = (uint8_t) VEX_FSYM_ENUM_MEMBER;
+            vsym.name = VexFront_heapDupVex(en.variants[v]);
+            vsym.owner = VexFront_heapDupC(enName);
+            vsym.typeName = VexFront_heapDupC(enName);
+            vsym.signature = VexFront_heapDupC(vsig);
+            vsym.doc = VexFront_heapDupC("");
+            vsym.file = VexFront_heapDupC(fname);
+            vsym.line = (uint32_t) en.line;
+            vsym.isPrimaryFile = isPrimary;
+            vsym.isStatic = true;
+            VexFrontSymVec_push(syms, vsym);
+        }
+    }
+
+    for (bytes i = 0u; i < (*f).annotationCount; i++) {
+        VexAnnotationItem an = (*f).annotations[i];
+        char sig[256];
+        snprintf(sig, sizeof(sig), "#%.*s",
+                 (i32) an.name.len, an.name.data ? an.name.data : "");
+        VexFrontSymbol sym;
+        memset(&sym, 0, sizeof(sym));
+        sym.kind = (uint8_t) VEX_FSYM_ANNOTATION;
+        sym.name = VexFront_heapDupVex(an.name);
+        sym.owner = VexFront_heapDupC(ownerBuf);
+        sym.typeName = VexFront_heapDupC("Annotation");
+        sym.signature = VexFront_heapDupC(sig);
+        sym.doc = VexFront_heapDupC("");
+        sym.file = VexFront_heapDupC(fname);
+        sym.line = (uint32_t) an.line;
+        sym.isPrimaryFile = isPrimary;
+        sym.isPrivate = an.isPrivate;
+        VexFrontSymVec_push(syms, sym);
+    }
+
+    for (bytes i = 0u; i < (*f).methodCount; i++) {
+        readonly VexMethod *m = &(*f).methods[i];
+        char sig[512];
+        VexFront_formatMethodSig(m, sig, sizeof(sig));
+        VexFrontSymbol sym;
+        memset(&sym, 0, sizeof(sym));
+        sym.kind = (uint8_t) ((*m).isConstruct ? VEX_FSYM_CONSTRUCTOR : VEX_FSYM_METHOD);
+        sym.name = (*m).isConstruct ? VexFront_heapDupC("construct") : VexFront_heapDupVex((*m).name);
+        sym.owner = VexFront_heapDupC(ownerBuf);
+        sym.typeName = (*m).isConstruct
+            ? VexFront_heapDupC(ownerBuf)
+            : VexFront_heapDupType((*m).returnType, (*m).returnIsSlice);
+        sym.signature = VexFront_heapDupC(sig);
+        sym.doc = VexFront_heapDupVex((*m).docComment);
+        sym.file = VexFront_heapDupC(fname);
+        sym.line = (uint32_t) (*m).line;
+        sym.isPrimaryFile = isPrimary;
+        sym.isStatic = !(*m).hasSelf && !(*m).isConstruct;
+        sym.isPrivate = (*m).isPrivate;
+        VexFrontSymVec_push(syms, sym);
+
+        if (isPrimary) {
+            uint32_t endLine = (uint32_t) (*m).line;
+            vex_ast_walk_stmts((*m).body, (*m).bodyCount, nullptr, VexFront_maxLineStmt, &endLine);
+            endLine = endLine + 2u;
+
+            for (bytes p = 0u; p < (*m).paramCount; p++) {
+                VexParam pr = (*m).params[p];
+                if (pr.isSelf || pr.name.len == 0u) {
+                    continue;
+                }
+                char psig[256];
+                snprintf(psig, sizeof(psig), "%.*s%s %.*s",
+                         (i32) pr.typeName.len, pr.typeName.data ? pr.typeName.data : "",
+                         pr.isSlice ? "[]" : "",
+                         (i32) pr.name.len, pr.name.data);
+                VexFrontSymbol psym;
+                memset(&psym, 0, sizeof(psym));
+                psym.kind = (uint8_t) VEX_FSYM_PARAM;
+                psym.name = VexFront_heapDupVex(pr.name);
+                psym.owner = VexFront_heapDupC(ownerBuf);
+                psym.typeName = VexFront_heapDupType(pr.typeName, pr.isSlice);
+                psym.signature = VexFront_heapDupC(psig);
+                psym.doc = VexFront_heapDupC("");
+                psym.file = VexFront_heapDupC(fname);
+                psym.line = (uint32_t) (pr.line > 0u ? pr.line : (*m).line);
+                psym.scopeStartLine = (uint32_t) (*m).line;
+                psym.scopeEndLine = endLine;
+                psym.isPrimaryFile = true;
+                VexFrontSymVec_push(syms, psym);
+            }
+
+            VexFrontLocalCtx lctx;
+            lctx.syms = syms;
+            lctx.ownerName = ownerBuf;
+            lctx.fileName = fname;
+            lctx.scopeStartLine = (uint32_t) (*m).line;
+            lctx.scopeEndLine = endLine;
+            vex_ast_walk_stmts((*m).body, (*m).bodyCount, nullptr, VexFront_collectLocalStmt, &lctx);
+        }
+    }
+}
+
+bool vex_front_analyze_source(const char *src, size_t srcLen, const char *virtualName,
+                              const char *const *stdlibDirs, size_t stdlibDirCount,
+                              VexFrontAnalysis *out)
+{
+    if (!out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!src) {
+        return false;
+    }
+
+    VexCompilerArena arena;
+    if (!VexCompilerArena_init(&arena, VEXC_ARENA_CAP)) {
+        return false;
+    }
+
+    VexFrontDiagVec diagVec;
+    memset(&diagVec, 0, sizeof(diagVec));
+    VexFrontSymVec symVec;
+    memset(&symVec, 0, sizeof(symVec));
+    VexFrontImpVec impVec;
+    memset(&impVec, 0, sizeof(impVec));
+    VexFrontExprVec exprVec;
+    memset(&exprVec, 0, sizeof(exprVec));
+
+    vex_diag_set_sink(VexFront_analyzeDiagSink, &diagVec);
+
+    string vname = (virtualName && virtualName[0] != '\0') ? virtualName : "<memory>";
+
+    struct VexFrontStrVec dirs;
+    memset(&dirs, 0, sizeof(dirs));
+    VexFront_collectStdlibDirs(&arena, stdlibDirs, stdlibDirCount, vname, &dirs);
+
+    struct VexFrontStrVec worklist;
+    memset(&worklist, 0, sizeof(worklist));
+
+    VexFile *files = nullptr;
+    bytes fileCount = 0u;
+    bytes fileCap = 0u;
+
+    char *srcCopy = (char *) VexCompilerArena_alloc(&arena, srcLen + 1u);
+    bool parseOk = false;
+    bool importsOk = true;
+    if (srcCopy) {
+        if (srcLen > 0u) {
+            memcpy(srcCopy, src, srcLen);
+        }
+        srcCopy[srcLen] = '\0';
+
+        VexTokenList rootToks;
+        memset(&rootToks, 0, sizeof(rootToks));
+        if (vex_lex_all(&arena, srcCopy, srcLen, vname, &rootToks)) {
+            VexFile rootFile;
+            memset(&rootFile, 0, sizeof(rootFile));
+            if (vex_parse_file(&arena, &rootToks, vname, srcCopy, &rootFile)) {
+                parseOk = true;
+                if (rootFile.className.len > 0u &&
+                    !VexFront_basenameMatches(vname, rootFile.className) &&
+                    !(rootFile.primitiveAlias.len > 0u &&
+                      VexFront_basenameMatches(vname, rootFile.primitiveAlias))) {
+                    bytes synLen = rootFile.className.len + 5u;
+                    char *synName = (char *) VexCompilerArena_alloc(&arena, synLen);
+                    if (synName) {
+                        memcpy(synName, rootFile.className.data, rootFile.className.len);
+                        memcpy(synName + rootFile.className.len, ".vex", 5u);
+                        rootFile.filename = synName;
+                    }
+                }
+                if (VexFront_appendFileSlot(&arena, &files, &fileCount, &fileCap, rootFile)) {
+                    for (bytes nIdx = 0u; nIdx < files[0].nestedClassCount; nIdx++) {
+                        (discard) VexFront_appendFileSlot(&arena, &files, &fileCount, &fileCap,
+                                                          files[0].nestedClasses[nIdx]);
+                    }
+                }
+            }
+        }
+    }
+
+    (*out).parseOk = parseOk;
+    if (parseOk && fileCount > 0u) {
+        (*out).primaryClass = VexFront_heapDupVex(files[0].className);
+
+        for (bytes impIdx = 0u; impIdx < files[0].importCount; impIdx++) {
+            VexImport imp = files[0].imports[impIdx];
+            string resolved = nullptr;
+            bool found = false;
+            if (!imp.isExtern && !VexFront_isBuiltinSkip(imp.className)) {
+                found = VexFront_resolveImportPath(&arena, vname, &dirs, imp, &resolved);
+                if (found) {
+                    if (!VexFrontStrVec_contains(&worklist, resolved)) {
+                        VexFrontStrVec_push(&arena, &worklist, resolved);
+                    }
+                } else {
+                    vex_err_import_cannot_resolve_import(
+                        vname, (u32) imp.line,
+                        VexStr_fromParts(imp.path.data, (bytes) ((i32) imp.path.len)));
+                    importsOk = false;
+                }
+            }
+            VexFrontImport fi;
+            memset(&fi, 0, sizeof(fi));
+            fi.path = VexFront_heapDupVex(imp.path);
+            fi.className = VexFront_heapDupVex(imp.className);
+            fi.resolvedFile = VexFront_heapDupC(found && resolved ? resolved : "");
+            fi.line = (uint32_t) imp.line;
+            VexFrontImpVec_push(&impVec, fi);
+        }
+
+        for (bytes idx = 0u; idx < worklist.count; idx++) {
+            string path = worklist.items[idx];
+            bytes depLen = 0u;
+            char *depSrc = VexFront_readFileArena(&arena, path, &depLen);
+            if (!depSrc) {
+                continue;
+            }
+            VexTokenList toks;
+            if (!vex_lex_all(&arena, depSrc, depLen, path, &toks)) {
+                continue;
+            }
+            VexFile depFile;
+            if (!vex_parse_file(&arena, &toks, path, depSrc, &depFile)) {
+                continue;
+            }
+            bytes parsedIdx = fileCount;
+            if (!VexFront_appendFileSlot(&arena, &files, &fileCount, &fileCap, depFile)) {
+                break;
+            }
+            for (bytes nIdx = 0u; nIdx < files[parsedIdx].nestedClassCount; nIdx++) {
+                (discard) VexFront_appendFileSlot(&arena, &files, &fileCount, &fileCap,
+                                                  files[parsedIdx].nestedClasses[nIdx]);
+            }
+            for (bytes impIdx = 0u; impIdx < files[parsedIdx].importCount; impIdx++) {
+                VexImport imp = files[parsedIdx].imports[impIdx];
+                if (imp.isExtern || VexFront_isBuiltinSkip(imp.className)) {
+                    continue;
+                }
+                bool alreadyLoaded = false;
+                for (bytes k = 0u; k < fileCount; k++) {
+                    if (VexStr_equals(files[k].className, imp.className)) {
+                        alreadyLoaded = true;
+                        break;
+                    }
+                }
+                if (alreadyLoaded) {
+                    continue;
+                }
+                string resolved = nullptr;
+                if (VexFront_resolveImportPath(&arena, path, &dirs, imp, &resolved)) {
+                    if (!VexFrontStrVec_contains(&worklist, resolved)) {
+                        VexFrontStrVec_push(&arena, &worklist, resolved);
+                    }
+                }
+            }
+        }
+
+        static readonly string preludeNames[] = {
+            "Primitive", "AnnotationTarget", "AnnotationRetention", "Annotation",
+            "Array", "Atomic", "Final", "Future", "Lazy", "Mail", "Maybe",
+            "Parallel", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual"
+        };
+        bytes preludeCount = sizeof(preludeNames) / sizeof(preludeNames[0]);
+        string primDir = nullptr;
+        for (bytes s = 0u; s < dirs.count && !primDir; s++) {
+            string base = dirs.items[s];
+            bytes blen = strlen(base);
+            char *p1 = (char *) VexCompilerArena_alloc(&arena, blen + 32u);
+            snprintf(p1, blen + 32u, "%s/core/primitive/Primitive.vex", base);
+            if (VexFront_fileExists(p1)) {
+                char *d1 = (char *) VexCompilerArena_alloc(&arena, blen + 18u);
+                snprintf(d1, blen + 18u, "%s/core/primitive", base);
+                primDir = d1;
+                break;
+            }
+            char *p2 = (char *) VexCompilerArena_alloc(&arena, blen + 28u);
+            snprintf(p2, blen + 28u, "%s/primitive/Primitive.vex", base);
+            if (VexFront_fileExists(p2)) {
+                char *d2 = (char *) VexCompilerArena_alloc(&arena, blen + 14u);
+                snprintf(d2, blen + 14u, "%s/primitive", base);
+                primDir = d2;
+                break;
+            }
+        }
+        if (primDir) {
+            bytes dlen = strlen(primDir);
+            for (bytes pi = 0u; pi < preludeCount; pi++) {
+                string cname = preludeNames[pi];
+                bool alreadyLoaded = false;
+                for (bytes k = 0u; k < fileCount; k++) {
+                    if (VexStr_equalsC(files[k].className, cname)) {
+                        alreadyLoaded = true;
+                        break;
+                    }
+                }
+                if (alreadyLoaded) {
+                    continue;
+                }
+                bytes plen = dlen + strlen(cname) + 8u;
+                char *ppath = (char *) VexCompilerArena_alloc(&arena, plen);
+                snprintf(ppath, plen, "%s/%s.vex", primDir, cname);
+                if (!VexFront_fileExists(ppath)) {
+                    continue;
+                }
+                bytes pSrcLen = 0u;
+                char *pSrc = VexFront_readFileArena(&arena, ppath, &pSrcLen);
+                if (!pSrc) {
+                    continue;
+                }
+                VexTokenList toks;
+                if (!vex_lex_all(&arena, pSrc, pSrcLen, ppath, &toks)) {
+                    continue;
+                }
+                VexFile pFile;
+                if (!vex_parse_file(&arena, &toks, ppath, pSrc, &pFile)) {
+                    continue;
+                }
+                bytes parsedIdx = fileCount;
+                if (!VexFront_appendFileSlot(&arena, &files, &fileCount, &fileCap, pFile)) {
+                    break;
+                }
+                for (bytes nIdx = 0u; nIdx < files[parsedIdx].nestedClassCount; nIdx++) {
+                    (discard) VexFront_appendFileSlot(&arena, &files, &fileCount, &fileCap,
+                                                      files[parsedIdx].nestedClasses[nIdx]);
+                }
+            }
+        }
+
+        for (bytes fi = 0u; fi < fileCount; fi++) {
+            bool isPrim = (fi == 0u);
+            VexFront_collectFileSymbols(&files[fi], isPrim, isPrim ? vname : files[fi].filename, &symVec);
+        }
+
+        if (importsOk) {
+            VexOverseer overseer;
+            memset(&overseer, 0, sizeof(overseer));
+            bool ovOk = vex_overseer_run(&overseer, &arena, files, fileCount, false);
+            if (ovOk) {
+                VexMirProgram mir;
+                memset(&mir, 0, sizeof(mir));
+                bool docOk = vex_doctor_check(&overseer, &mir);
+                bool chkOk = vex_check_program(&overseer, &arena, files, fileCount);
+                (*out).checkOk = docOk && chkOk;
+            }
+            for (bytes ei = 0u; ei < overseer.exprMetaCount; ei++) {
+                VexExprMeta em = overseer.exprMeta[ei];
+                if (!em.expr || !em.type.isKnown || em.type.name.len == 0u) {
+                    continue;
+                }
+                VexFrontExprInfo info;
+                memset(&info, 0, sizeof(info));
+                info.line = (uint32_t) (*em.expr).line;
+                info.col = (uint32_t) (*em.expr).col;
+                info.typeName = VexFront_heapDupVex(em.type.name);
+                info.isSlice = em.type.isSlice;
+                if (em.ownerClass) {
+                    info.ownerClass = VexFront_heapDupVex((*em.ownerClass).className);
+                    info.defFile = VexFront_heapDupC((*em.ownerClass).filename ? (*em.ownerClass).filename : "");
+                } else {
+                    info.ownerClass = VexFront_heapDupC("");
+                    info.defFile = VexFront_heapDupC("");
+                }
+                if (em.calleeMethod) {
+                    info.memberName = (*em.calleeMethod).isConstruct
+                        ? VexFront_heapDupC("construct")
+                        : VexFront_heapDupVex((*em.calleeMethod).name);
+                    info.defLine = (uint32_t) (*em.calleeMethod).line;
+                } else if (em.resolvedField) {
+                    info.memberName = VexFront_heapDupVex((*em.resolvedField).name);
+                    info.defLine = (uint32_t) (*em.resolvedField).line;
+                } else {
+                    info.memberName = VexFront_heapDupC("");
+                    info.defLine = 0u;
+                }
+                VexFrontExprVec_push(&exprVec, info);
+            }
+        }
+    } else {
+        (*out).primaryClass = VexFront_heapDupC("");
+    }
+
+    (*out).diags = diagVec.items;
+    (*out).diagCount = diagVec.count;
+    (*out).symbols = symVec.items;
+    (*out).symbolCount = symVec.count;
+    (*out).imports = impVec.items;
+    (*out).importCount = impVec.count;
+    (*out).exprs = exprVec.items;
+    (*out).exprCount = exprVec.count;
+
+    vex_diag_set_sink(nullptr, nullptr);
+    VexCompilerArena_destroy(&arena);
+    return true;
+}
+
+void vex_front_analysis_free(VexFrontAnalysis *analysis)
+{
+    if (!analysis) {
+        return;
+    }
+    free((*analysis).primaryClass);
+    for (size_t i = 0u; i < (*analysis).diagCount; i++) {
+        free((*analysis).diags[i].code);
+        free((*analysis).diags[i].file);
+        free((*analysis).diags[i].message);
+    }
+    free((*analysis).diags);
+    for (size_t i = 0u; i < (*analysis).symbolCount; i++) {
+        free((*analysis).symbols[i].name);
+        free((*analysis).symbols[i].owner);
+        free((*analysis).symbols[i].typeName);
+        free((*analysis).symbols[i].signature);
+        free((*analysis).symbols[i].doc);
+        free((*analysis).symbols[i].file);
+    }
+    free((*analysis).symbols);
+    for (size_t i = 0u; i < (*analysis).importCount; i++) {
+        free((*analysis).imports[i].path);
+        free((*analysis).imports[i].className);
+        free((*analysis).imports[i].resolvedFile);
+    }
+    free((*analysis).imports);
+    for (size_t i = 0u; i < (*analysis).exprCount; i++) {
+        free((*analysis).exprs[i].typeName);
+        free((*analysis).exprs[i].ownerClass);
+        free((*analysis).exprs[i].memberName);
+        free((*analysis).exprs[i].defFile);
+    }
+    free((*analysis).exprs);
+    memset(analysis, 0, sizeof(*analysis));
 }
 
 void vex_front_free_bytes(uint8_t *bytes)
