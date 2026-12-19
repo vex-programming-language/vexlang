@@ -2,6 +2,8 @@
 set -euo pipefail
 
 BUNDLE_DIR="$(cd "$(dirname "$0")" && pwd)"
+LANG_DIR="$(cd "${BUNDLE_DIR}/../.." && pwd)"
+LSP_BIN="${LANG_DIR}/build/vex-lsp"
 CLION_OPTS="${HOME}/Library/Application Support/JetBrains/CLion2026.3/options"
 
 if [[ ! -d "$CLION_OPTS" ]]; then
@@ -9,7 +11,18 @@ if [[ ! -d "$CLION_OPTS" ]]; then
     exit 1
 fi
 
-python3 - "$BUNDLE_DIR" "$CLION_OPTS" <<'PY'
+if [[ ! -x "$LSP_BIN" ]]; then
+    export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+    echo "Building pure C23 vex-lsp at ${LSP_BIN}..."
+    cmake -S "$LANG_DIR" -B "${LANG_DIR}/build"
+    cmake --build "${LANG_DIR}/build" --target vex-lsp -j 4
+fi
+
+if pgrep -x "clion" >/dev/null 2>&1; then
+    echo "Warning: CLion appears to be running. Quit it before running this script or it may overwrite options/*.xml on exit." >&2
+fi
+
+python3 - "$BUNDLE_DIR" "$CLION_OPTS" "$LSP_BIN" <<'PY'
 import json
 import sys
 import xml.etree.ElementTree as ET
@@ -17,7 +30,7 @@ from pathlib import Path
 
 bundle_dir = Path(sys.argv[1]).resolve()
 clion_opts = Path(sys.argv[2])
-lsp_script = bundle_dir / "vex_lsp.py"
+lsp_bin = Path(sys.argv[3]).resolve()
 workspace_root = bundle_dir.parent.parent.parent
 
 # 1. Update textmate.xml preserving any existing bundles
@@ -67,8 +80,8 @@ entry = ET.SubElement(map_el, "entry", {"key": "vex-lsp"})
 val = ET.SubElement(entry, "value")
 item = ET.SubElement(val, "UserDefinedLanguageServerItemSettings")
 ET.SubElement(item, "option", {"name": "serverId", "value": "vex-lsp"})
-ET.SubElement(item, "option", {"name": "serverName", "value": "vex lang (vexc)"})
-ET.SubElement(item, "option", {"name": "commandLine", "value": f"python3 {lsp_script}"})
+ET.SubElement(item, "option", {"name": "serverName", "value": "vex lang (vex-lsp)"})
+ET.SubElement(item, "option", {"name": "commandLine", "value": str(lsp_bin)})
 ET.SubElement(item, "option", {"name": "workingDir", "value": str(workspace_root)})
 ET.SubElement(item, "option", {"name": "includeSystemEnvironmentVariables", "value": "true"})
 mappings_opt = ET.SubElement(item, "option", {"name": "mappings"})
@@ -79,10 +92,11 @@ ft_el = ET.SubElement(ft_opt, "fileType", {"name": "vex"})
 pats_opt = ET.SubElement(ft_el, "option", {"name": "patterns"})
 pats_list = ET.SubElement(pats_opt, "list")
 ET.SubElement(pats_list, "option", {"value": "*.vex"})
+ET.SubElement(pats_list, "option", {"value": "*.main"})
 
 ET.indent(root, space="  ")
 lsp_xml.write_text(ET.tostring(root, encoding="unicode") + "\n")
 
 print(f"Updated {tm_xml}")
-print(f"Updated {lsp_xml}")
+print(f"Updated {lsp_xml} -> {lsp_bin}")
 PY
