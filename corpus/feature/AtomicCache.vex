@@ -3,11 +3,11 @@
 #import core.lang.Console
 
 /**
- * Verifies symmetric (atomic) write and (cache) read casts plus atomic RMW.
+ * Verifies atomic<u64> cached reads, atomic writes, and atomic RMW.
  */
 class AtomicCache {
     i32 main(string... args) {
-        atomic u64 counter = (atomic) ((u64) 10);
+        atomic<u64> counter = (u64) 10;
         counter++;
         counter += 4;
         u64 snap = counter;
@@ -15,7 +15,7 @@ class AtomicCache {
             Console.print("FAIL AtomicCache snap=", snap);
             return 1;
         }
-        counter = (atomic) (snap + 5);
+        counter = snap + 5;
         u64 finalVal = counter;
         if (finalVal != 20) {
             Console.print("FAIL AtomicCache #final=", finalVal);
