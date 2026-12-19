@@ -19,7 +19,7 @@ typedef bool (*VexJitHostCallback)(VexVmThread *t, const VexVmVal *args, u16 arg
  * @field fn   native C callback
  */
 typedef struct VexJitHostFn {
-    string             name;
+    const char *             name;
     VexJitHostCallback callback;
 } VexJitHostFn;
 
@@ -109,7 +109,7 @@ fn vex_jit_destroy(VexJitContext *ctx);
  * @param fn   callback pointer
  * @return true on success
  */
-bool vex_jit_register_host_fn(VexJitContext *ctx, string name, VexJitHostCallback callback);
+bool vex_jit_register_host_fn(VexJitContext *ctx, const char * name, VexJitHostCallback callback);
 
 /**
  * Adds an already-loaded VexVmUnit to the JIT compilation group.
@@ -129,8 +129,8 @@ bool vex_jit_add_unit(VexJitContext *ctx, VexVmUnit *unit);
  * @param outMain        receives pointer to the loaded entry unit
  * @return true on success
  */
-bool vex_jit_load_unit_file(VexJitContext *ctx, VexArena *arena, string path,
-                            const string *searchDirs, u32 searchDirCount,
+bool vex_jit_load_unit_file(VexJitContext *ctx, VexArena *arena, const char * path,
+                            const char *const *searchDirs, u32 searchDirCount,
                             VexVmUnit **outMain);
 
 /**
@@ -147,7 +147,7 @@ bool vex_jit_compile_all(VexJitContext *ctx);
  * @param methodName    target method name
  * @return matching compiled method descriptor or nullptr
  */
-const VexJitMethod *vex_jit_find(const VexJitContext *ctx, string classOrPrefix, string methodName);
+const VexJitMethod *vex_jit_find(const VexJitContext *ctx, const char * classOrPrefix, const char * methodName);
 
 /**
  * Invokes a compiled JIT method using the uniform VexVmVal ABI wrapper.
