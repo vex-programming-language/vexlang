@@ -19,6 +19,7 @@ typedef struct VexEmitLocal {
     bool          isFnVar;
     bool          fnVariadic;
     VexStr        fnVarParam0;
+    VexStr        paramVariant;
 } VexEmitLocal;
 
 /**
@@ -82,6 +83,7 @@ typedef struct VexEmitCtx {
     bytes                 parThunkCap;
     u32                   nextParThunkId;
     bool                  inConstruct;
+    bool                  inInterface;
     bool                  inConstInit;
     bool                  isDebug;
     bool                  hadError;
@@ -97,6 +99,9 @@ bool VexEmit_classHasClose(readonly VexFile *cls);
 bool VexEmit_classHasEnum(readonly VexFile *cls, VexStr enumName);
 bool VexEmit_classHasExportedConst(readonly VexFile *cls, VexStr name);
 bool VexEmit_classHasExternFn(readonly VexFile *cls, VexStr fnName);
+readonly VexExternFn *VexEmit_findExternFn(readonly VexFile *cls, VexStr fnName,
+                                           VexStr *outHeader);
+bool VexEmit_externHeaderIsRawC(VexStr header);
 bool VexEmit_classHasMethod(readonly VexFile *cls, VexStr name);
 bool VexEmit_classHasOwnFnField(readonly VexFile *cls, VexStr fieldName);
 u64 VexEmit_classTag(VexStr name);
@@ -136,8 +141,11 @@ bool VexEmit_isFloatTypeName(VexStr ty);
 bool VexEmit_isHeaderConstExpr(readonly VexExpr *e);
 bool VexEmit_isLocalAtomic(readonly VexEmitCtx *ctx, VexStr name);
 bool VexEmit_isProofSafe(readonly VexEmitCtx *ctx, const void *node, VexMirCheckKind kind);
+bool VexEmit_classHasAbstractMethods(readonly VexFile *cls);
+bool VexEmit_isStatefulAbstract(readonly VexFile *cls);
 bool VexEmit_isStatelessAbstract(readonly VexFile *cls);
 bool VexEmit_isSubclassOf(readonly VexEmitCtx *ctx, VexStr subName, VexStr baseName);
+bool VexEmit_isAtomicWrapperField(readonly VexField *f);
 bool VexEmit_isTargetAtomic(readonly VexEmitCtx *ctx, readonly VexExpr *e);
 bool VexEmit_isValueClass(readonly VexFile *cls);
 bool VexEmit_isVariadicPackType(readonly VexEmitCtx *ctx, VexStr ty, bytes *outPackIdx);
@@ -165,6 +173,7 @@ bool VexEmit_resolveExprGenericArgs(readonly VexEmitCtx *ctx, readonly VexExpr *
                                     const VexStr **outArgs, bytes *outCount, VexStr *outMangled);
 bool VexEmit_resolveCoexistArmIndex(readonly VexEmitCtx *ctx, const VexStr *arms, bytes armCount,
                                     VexStr valTy, bool valIsSlice, bytes *outIdx);
+bool VexEmit_methodUsesGenericParam(readonly VexFile *f, readonly VexMethod *m);
 fn VexEmit_setLastLocalGenericArgs(VexEmitCtx *ctx, const VexStr *args, bytes count);
 
 #endif
