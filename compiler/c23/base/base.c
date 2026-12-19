@@ -162,20 +162,23 @@ readonly VexPrimMeta *vex_prim_find(VexStr name)
         { "i8",     VEX_PRIM_INT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      8u,   "char",   "int"    },
         { "i16",    VEX_PRIM_INT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      16u,  "short",  "int"    },
         { "i32",    VEX_PRIM_INT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      32u,  "int",    "int"    },
-        { "i64",    VEX_PRIM_INT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      64u,  "int",    "int"    },
+        { "i64",    VEX_PRIM_INT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      64u,  "long",   "int64_t" },
         { "i128",   VEX_PRIM_INT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      128u, nullptr,  nullptr  },
         { "u8",     VEX_PRIM_INT | VEX_PRIM_UNSIGNED | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,  8u,   "uchar",  "uint"   },
         { "u16",    VEX_PRIM_INT | VEX_PRIM_UNSIGNED | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,  16u,  "ushort", "uint"   },
         { "u32",    VEX_PRIM_INT | VEX_PRIM_UNSIGNED | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,  32u,  "uint",   "uint"   },
-        { "u64",    VEX_PRIM_INT | VEX_PRIM_UNSIGNED | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,  64u,  "ulong",  "uint"   },
+        { "u64",    VEX_PRIM_INT | VEX_PRIM_UNSIGNED | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,  64u,  "ulong",  "uint64_t" },
         { "u128",   VEX_PRIM_INT | VEX_PRIM_UNSIGNED | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,  128u, nullptr,  nullptr  },
         { "bytes",  VEX_PRIM_INT | VEX_PRIM_UNSIGNED | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,  64u,  "ulong",  "uint"   },
         { "rgba8",  VEX_PRIM_COLOR | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                    32u,  "uint",   "uint"   },
         { "color",  VEX_PRIM_COLOR | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                    0u,   "float4", "vec4"   },
+        { "bit1",   VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                     1u,   "uchar",  "uint"   },
+        { "bit2",   VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                     2u,   "uchar",  "uint"   },
+        { "bit4",   VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                     4u,   "uchar",  "uint"   },
         { "bit8",   VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                     8u,   "uchar",  "uint"   },
         { "bit16",  VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                     16u,  "ushort", "uint"   },
         { "bit32",  VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                     32u,  "uint",   "uint"   },
-        { "bit64",  VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                     64u,  "ulong",  "uint"   },
+        { "bit64",  VEX_PRIM_BITS | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                     64u,  "ulong",  "uint64_t" },
         { "b16",    VEX_PRIM_FLOAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                    16u,  nullptr,  nullptr  },
         { "f16",    VEX_PRIM_FLOAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                    16u,  nullptr,  nullptr  },
         { "f32",    VEX_PRIM_FLOAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                    32u,  "float",  "float"  },
@@ -183,26 +186,33 @@ readonly VexPrimMeta *vex_prim_find(VexStr name)
         { "bool",   VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                                     0u,   "bool",   "bool"   },
         { "utf8",   VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                                     8u,   nullptr,  nullptr  },
         { "string", VEX_PRIM_RESERVED,                                                             0u,   nullptr,  nullptr  },
+        { "range",  VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                                     0u,   nullptr,  nullptr  },
         { "any",    VEX_PRIM_RESERVED,                                                             0u,   nullptr,  nullptr  },
         { "enum",   VEX_PRIM_RESERVED,                                                             0u,   nullptr,  nullptr  },
-        { "vec2f",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "vec3f",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "vec4f",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "vec2d",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "vec3d",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "vec4d",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "vec2i",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "vec3i",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "vec4i",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "vec2u",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "vec3u",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "vec4u",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "mat2f",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "mat3f",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "mat4f",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "mat2d",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "mat3d",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  },
-        { "mat4d",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   nullptr,  nullptr  }
+        { "vec2f",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float2",   "vec2"    },
+        { "vec3f",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float3",   "vec3"    },
+        { "vec4f",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float4",   "vec4"    },
+        { "vec2d",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float2",   "dvec2"   },
+        { "vec3d",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float3",   "dvec3"   },
+        { "vec4d",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float4",   "dvec4"   },
+        { "vec2i",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "int2",     "ivec2"   },
+        { "vec3i",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "int3",     "ivec3"   },
+        { "vec4i",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "int4",     "ivec4"   },
+        { "vec2u",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "uint2",    "uvec2"   },
+        { "vec3u",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "uint3",    "uvec3"   },
+        { "vec4u",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "uint4",    "uvec4"   },
+        { "vec2q",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "long2",    "i64vec2" },
+        { "vec3q",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "long3",    "i64vec3" },
+        { "vec4q",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "long4",    "i64vec4" },
+        { "mat2f",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float2x2", "mat2"    },
+        { "mat3f",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float3x3", "mat3"    },
+        { "mat4f",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float4x4", "mat4"    },
+        { "mat2d",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float2x2", "dmat2"   },
+        { "mat3d",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float3x3", "dmat3"   },
+        { "mat4d",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float4x4", "dmat4"   },
+        { "fix64",  VEX_PRIM_FIXED | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                    64u,  "long",     "int64_t" },
+        { "fix128", VEX_PRIM_FIXED | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                    128u, "long2",    "i64vec2" },
+        { "range",  VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                                     128u, "long2",    "i64vec2" }
     };
     bytes count = sizeof(table) / sizeof(table[0]);
     for (bytes i = 0u; i < count; i++) {
@@ -260,6 +270,59 @@ bool vex_prim_is_non_nullable_scalar(VexStr name)
 bool vex_prim_is_bits(VexStr name)
 {
     return vex_prim_has_flag(name, VEX_PRIM_BITS);
+}
+
+bool vex_prim_is_fixed(VexStr name)
+{
+    return vex_prim_has_flag(name, VEX_PRIM_FIXED);
+}
+
+static bool vex_prim_parse_varutf_cap(VexStr name, string prefix, bytes prefixLen, u32 *outCap)
+{
+    if (name.len <= prefixLen || memcmp(name.data, prefix, prefixLen) != 0) {
+        return false;
+    }
+    u64 cap = 0u;
+    for (bytes i = prefixLen; i < name.len; i++) {
+        char ch = name.data[i];
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        cap = cap * 10u + (u64)(ch - '0');
+        if (cap > 65535u) {
+            return false;
+        }
+    }
+    if (cap == 0u) {
+        return false;
+    }
+    if (outCap) {
+        *outCap = (u32) cap;
+    }
+    return true;
+}
+
+bool vex_prim_is_varutf8(VexStr name, u32 *outCap)
+{
+    return vex_prim_parse_varutf_cap(name, "varutf8_", 8u, outCap);
+}
+
+bool vex_prim_is_varutf16(VexStr name, u32 *outCap)
+{
+    return vex_prim_parse_varutf_cap(name, "varutf16_", 9u, outCap);
+}
+
+bool vex_prim_is_varutf(VexStr name, u32 *outCap, bool *outIs16)
+{
+    if (vex_prim_is_varutf8(name, outCap)) {
+        if (outIs16) { *outIs16 = false; }
+        return true;
+    }
+    if (vex_prim_is_varutf16(name, outCap)) {
+        if (outIs16) { *outIs16 = true; }
+        return true;
+    }
+    return false;
 }
 
 u32 vex_prim_int_bit_width(VexStr name)
