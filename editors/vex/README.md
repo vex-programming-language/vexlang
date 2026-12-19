@@ -1,36 +1,41 @@
 # vex lang Editor Support (`language/editors/vex`)
 
-TextMate syntax highlighting, bracket/comment rules, and a lightweight LSP server (`vex_lsp.py`) for **vex lang** (`.vex`) v0.1.2.
+TextMate syntax highlighting, bracket/comment rules, and JetBrains/VS Code integration for **vex lang** (`.vex`, `.main`) backed by the pure C23 **`vex-lsp`** binary (`language/build/vex-lsp`).
 
 ## Contents
 
-- `package.json`: VS Code extension manifest (`0.1.2`) registering the `vex` language for `.vex` files.
+- `package.json`: VS Code extension manifest registering the `vex` language for `.vex` and `.main` files.
 - `language-configuration.json`: bracket pairs (`{}`, `[]`, `()`, `<>`), auto-closing quotes/Javadocs, and comment rules.
-- `syntaxes/vex.tmLanguage.json`: TextMate grammar (`source.vex`) highlighting v0.1.2 primitives, SIMD types, postfix `T[]`, `{}`, `nullptr`, `**`, `::`, `...`, `#package`/`#import`/annotations, Javadoc `@param`/`@return`/`@field`, and flagging `->`, `__dunder`, and `..` outside comments/strings (mirrored in `language/compiler/vex.tmLanguage.json`).
-- `vex_lsp.py`: zero-dependency Python 3 LSP server providing:
-  - Live `vexc check` diagnostics (`[DISCARD]`, `[UAF]`, `[DOUBLE-FREE]`, `[NULL]`, `[HOT]`, `[PKG]`, etc.)
-  - Hover Javadocs (`/** ... */`) for classes, methods, constants, and individual entries inside `annotation { ... }`
-  - Go-to-definition for `#import`, `ClassName.member`, `ClassName::member`, and `#annotation`
-  - Completions for `#` annotations, `ClassName.` / `ClassName::` members, and `.vex` v0.1.2 keywords/types
-- `install_clion.sh`: registers this bundle and `vex_lsp.py` in CLion 2026.3 (`textmate.xml` + LSP4IJ `UserDefinedLanguageServerSettings.xml`).
+- `syntaxes/vex.tmLanguage.json`: TextMate grammar (`source.vex`) highlighting primitives, SIMD types, postfix `T[]`, `{}`, `nullptr`, `**`, `::`, `...`, `#package`/`#import`/annotations, Javadoc `@param`/`@return`/`@field`, and flagging `->`, `__dunder`, and `..` outside comments/strings (mirrored in `language/compiler/vex.tmLanguage.json`).
+- `language/build/vex-lsp`: pure C23 LSP server linked directly against `libvex_front.a` (zero Python runtime required) providing:
+  - Live `lex -> parse -> overseer -> doctor -> check` diagnostics (`[DISCARD]`, `[UAF]`, `[DOUBLE-FREE]`, `[UNCLOSED]`, `[NULL]`, `[HOT]`, `[PKG]`, etc.)
+  - Document symbols (`textDocument/documentSymbol`)
+  - Hover with type signatures and Javadoc (`/** ... */`)
+  - Go-to-definition (`textDocument/definition`) for `#import`, members, locals, and types
+  - Signature help (`textDocument/signatureHelp`) with active parameter tracking
+  - Completions (`textDocument/completion`) for `#` annotations, `.` members, and keywords/types
+  - Automatic `VEX_HOME` and executable-relative `core/` + `volatile/` stdlib discovery so external projects resolve stdlib imports out of the box
+- `install_clion.sh`: builds `vex-lsp` if needed and registers this bundle + `language/build/vex-lsp` (`*.vex`, `*.main`) in CLion 2026.3 (`textmate.xml` + LSP4IJ `UserDefinedLanguageServerSettings.xml`).
+- `install_ij.sh`: builds `vex-lsp` if needed and registers this bundle + `language/build/vex-lsp` (`*.vex`, `*.main`) + External Tools in IntelliJ IDEA (`--project /path/to/project` also adds `.idea/runConfigurations`).
 
-## CLion Setup
+## CLion & IntelliJ IDEA Setup
 
 Run the installer script (preserving any existing TextMate bundles and LSP4IJ servers):
 
 ```zsh
 /Users/vexgraph/~vexlang/language/editors/vex/install_clion.sh
+/Users/vexgraph/~vexlang/language/editors/vex/install_ij.sh
 ```
 
-> **Important:** If CLion 2026.3 was open when `install_clion.sh` ran, CLion may overwrite `options/*.xml` in memory when you quit. Quit CLion, run `install_clion.sh`, and reopen CLion.
+> **Important:** If CLion or IntelliJ IDEA was open when the installer ran, the IDE may overwrite `options/*.xml` in memory when you quit. Quit the IDE, run the installer, and reopen the IDE.
 
 ### Manual UI Setup (Fallback)
 
-1. **Syntax Highlighting:** `Settings > Editor > TextMate Bundles` -> `+` -> select `/Users/vexgraph/~vexlang/language/editors/vex` -> `Apply`.
-2. **LSP4IJ (Diagnostics, Hover, Go-to-Def, Completion):** `Settings > Languages & Frameworks > Language Servers` -> `+`:
-   - Name: `vex lang (vexc)`
-   - Command: `python3 /Users/vexgraph/~vexlang/language/editors/vex/vex_lsp.py`
-   - Mappings -> File name patterns: `*.vex` (Language ID: `vex`)
+1. **Syntax Highlighting:** `Settings > Editor > TextMate Bundles` -- `+` -- select `/Users/vexgraph/~vexlang/language/editors/vex` -- `Apply`.
+2. **LSP4IJ (Diagnostics, Hover, Go-to-Def, Signature Help, Completion):** `Settings > Languages & Frameworks > Language Servers` -- `+`:
+   - Name: `vex lang (vex-lsp)`
+   - Command: `/Users/vexgraph/~vexlang/language/build/vex-lsp`
+   - Mappings -- File name patterns: `*.vex`, `*.main` (Language ID: `vex`)
 
 ## VS Code / Cursor Setup
 
@@ -45,16 +50,3 @@ Each repository containing `.vex` files (`language/`, `core/`, and `~vexlang/`) 
 ```
 
 GitHub Linguist requires a language to be registered in `github-linguist/linguist` (`lib/linguist/languages.yml`) before `Vex` appears in GitHub's repository language bar (`.vex` is currently unclaimed in `languages.yml`). For temporary GitHub syntax highlighting and bar counting before upstream registration, change `linguist-language=Vex` to `linguist-language=Java` or `linguist-language=C`.
-
-When submitting upstream to `github-linguist/linguist`, add `Vex` referencing `source.vex` (`editors/vex/syntaxes/vex.tmLanguage.json`):
-
-```yaml
-Vex:
-  type: programming
-  color: "#4B6BFB"
-  extensions:
-  - ".vex"
-  tm_scope: source.vex
-  ace_mode: java
-  language_id: ...
-```
