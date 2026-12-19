@@ -19,7 +19,7 @@
  * u32    len  - byte length excluding NUL terminator
  */
 typedef struct VexMachoStr {
-    string text;
+    const char * text;
     u32    off;
     u32    len;
 } VexMachoStr;
@@ -40,11 +40,11 @@ typedef struct VexMachoAdrpFix {
 } VexMachoAdrpFix;
 
 /**
- * Deferred BL branch relocation record targeting a stub or compiled method.
+ * Deferred BL branch relocation record targeting a stub, method, or external symbol.
  *
  * u32 instrIdx   - instruction word index of BL in code buffer
- * u32 targetKind - 0=micro-runtime stub, 1=compiled Vex method
- * u32 targetIdx  - stub ID or global method index
+ * u32 targetKind - 0=micro-runtime stub, 1=compiled Vex method, 2=external symbol
+ * u32 targetIdx  - stub ID, global method index, or external symbol index
  */
 typedef struct VexMachoBlFix {
     u32 instrIdx;
@@ -66,7 +66,8 @@ typedef struct VexMachoBlFix {
  * u32 writeBoolOff - stdout boolean literal stub
  * u32 writeNlOff   - stdout newline stub
  * u32 trapOff      - stderr trap message + exit(1) stub
- * u32 entryOff     - LC_MAIN entry stub initializing arena and calling main
+ * u32 writeF64Off  - stdout decimal floating-point stub
+ * u32 entryOff     - LC_MAIN or _main entry stub initializing arena and calling main
  */
 typedef struct VexMachoStubs {
     u32 strlenOff;
@@ -80,8 +81,21 @@ typedef struct VexMachoStubs {
     u32 writeBoolOff;
     u32 writeNlOff;
     u32 trapOff;
+    u32 writeF64Off;
+    u32 fix64DivOff;
     u32 entryOff;
 } VexMachoStubs;
+
+/**
+ * Mach-O 64-bit relocation entry for MH_OBJECT emission.
+ *
+ * u32 address - byte offset inside __text section
+ * u32 word    - packed symbolnum/pcrel/length/extern/type bitfield
+ */
+typedef struct VexMachoObjReloc {
+    u32 address;
+    u32 word;
+} VexMachoObjReloc;
 
 /**
  * Whole-image compilation and linking context for direct Mach-O emission.
@@ -103,11 +117,15 @@ typedef struct VexMachoStubs {
  * VexMachoBlFix      *bls            - pending BL relocations
  * u32                 blCount        - count of pending BL relocations
  * u32                 blCap          - allocated capacity of bls
+ * string             *extSyms        - interned external C symbol names (unprefixed)
+ * u32                 extSymCount    - number of interned external symbols
+ * u32                 extSymCap      - allocated capacity of extSyms
  * VexMachoStubs       stubs          - word offsets of emitted stubs
  * u32                 trapStrIdx     - interned index of trap string
  * u32                 trueStrIdx     - interned index of "true"
  * u32                 falseStrIdx    - interned index of "false"
  * u32                 nlStrIdx       - interned index of newline
+ * u32                 dotStrIdx      - interned index of decimal point
  * bool                failed         - sticky failure flag
  */
 typedef struct VexMachoCtx {
@@ -128,11 +146,15 @@ typedef struct VexMachoCtx {
     VexMachoBlFix      *bls;
     u32                 blCount;
     u32                 blCap;
+    const char *             *extSyms;
+    u32                 extSymCount;
+    u32                 extSymCap;
     VexMachoStubs       stubs;
     u32                 trapStrIdx;
     u32                 trueStrIdx;
     u32                 falseStrIdx;
     u32                 nlStrIdx;
+    u32                 dotStrIdx;
     bool                failed;
 } VexMachoCtx;
 
@@ -191,6 +213,10 @@ typedef struct VexMachoSv {
  * bool               usedCalleeGpr - used flags for x20..x28
  * u8                 savedGprList  - compact list of callee-saved GPRs
  * u32                savedGprCount - count of callee-saved GPRs
+ * bool              *stackSlice    - per-vreg stack-allocated slice flags
+ * u32               *stackSliceOff - per-vreg stack slice frame byte offsets
+ * u32               *stackSliceBytes - per-vreg stack slice byte sizes
+ * u32                vecScratchOff - frame offset of 48-byte NEON loop scratch save area
  */
 typedef struct VexMachoMState {
     VexMachoCtx       *mc;
@@ -223,6 +249,81 @@ typedef struct VexMachoMState {
     bool              *stackSlice;
     u32               *stackSliceOff;
     u32               *stackSliceBytes;
+    u32                vecScratchOff;
 } VexMachoMState;
+
+/**
+ * Recognized counted slice loop descriptor for ARM64 NEON 128-bit auto-vectorization.
+ *
+ * u8   kind            - 1=slice-slice map, 2=slice-scalar map, 3=AXPY, 4=sum reduction, 5=dot reduction
+ * u8   op              - arithmetic opcode (ADD, SUB, MUL, DIV)
+ * u8   elemSize        - element byte width (4 or 8)
+ * u8   elemKind        - element storage kind (0=signed int, 1=unsigned int, 3=f64)
+ * u8   lanes           - NEON lane count per 128-bit vector (2 or 4)
+ * bool scalarFirst     - true when scalar operand appears on the left of op
+ * bool scalarIsImm     - true when scalar operand is an immediate constant defined in the loop body
+ * bool limitIsSliceLen - true when loop bound is loaded from limitSliceReg.len
+ * u16  idxReg          - induction variable virtual register
+ * u16  limitReg        - loop bound virtual register when limitIsSliceLen is false
+ * u16  limitSliceReg   - slice virtual register when limitIsSliceLen is true
+ * u16  dstSlice        - destination slice virtual register for map and AXPY loops
+ * u16  srcASlice       - primary source slice virtual register
+ * u16  srcBSlice       - secondary source slice virtual register for binary map and dot loops
+ * u16  scalarReg       - loop-invariant scalar operand virtual register
+ * u16  accReg          - reduction accumulator virtual register
+ * u64  scalarImm       - raw 64-bit constant bit-pattern when scalarIsImm is true
+ * u32  hdrPc           - bytecode PC of loop header LABEL
+ * u32  endPc           - bytecode PC of loop back-edge JMP
+ */
+typedef struct VexMachoVecLoop {
+    u8   kind;
+    u8   op;
+    u8   elemSize;
+    u8   elemKind;
+    u8   lanes;
+    bool scalarFirst;
+    bool scalarIsImm;
+    bool limitIsSliceLen;
+    u16  idxReg;
+    u16  limitReg;
+    u16  limitSliceReg;
+    u16  dstSlice;
+    u16  srcASlice;
+    u16  srcBSlice;
+    u16  scalarReg;
+    u16  accReg;
+    u64  scalarImm;
+    u32  hdrPc;
+    u32  endPc;
+} VexMachoVecLoop;
+
+/**
+ * Symbolic body value entry used during single-block auto-vectorization matching.
+ *
+ * u8   tag         - 0=none, 1=slice load, 2=slice-slice op, 3=slice-scalar op, 4=AXPY, 5=body const
+ * u8   op          - arithmetic opcode for compound values
+ * u8   elemSize    - element byte width (4 or 8)
+ * u8   elemKind    - element storage kind (0=signed int, 1=unsigned int, 3=f64)
+ * bool scalarFirst - true when scalar operand is on the left
+ * bool scalarIsImm - true when scalar operand uses scalarImm instead of scalarReg
+ * u16  vreg        - virtual register holding this value
+ * u16  sliceA      - primary source slice virtual register
+ * u16  sliceB      - secondary source slice or destination slice for AXPY
+ * u16  scalarReg   - invariant scalar operand virtual register
+ * u64  scalarImm   - raw 64-bit constant bit-pattern for body constants
+ */
+typedef struct VexMachoVecVal {
+    u8   tag;
+    u8   op;
+    u8   elemSize;
+    u8   elemKind;
+    bool scalarFirst;
+    bool scalarIsImm;
+    u16  vreg;
+    u16  sliceA;
+    u16  sliceB;
+    u16  scalarReg;
+    u64  scalarImm;
+} VexMachoVecVal;
 
 #endif
