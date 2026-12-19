@@ -1,8 +1,9 @@
 class ErrSwitchBadExpr {
     i32 main(string... args) {
-        switch ("abc") {
-            default:
+        switch (1.5) {
+            else: {
                 return 0;
+            }
         }
         return 0;
     }
