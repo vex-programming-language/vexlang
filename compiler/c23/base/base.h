@@ -75,7 +75,8 @@ typedef enum VexPrimFlags {
     VEX_PRIM_NON_NULLABLE = 1u << 5,
     VEX_PRIM_RESERVED     = 1u << 6,
     VEX_PRIM_COLOR        = 1u << 7,
-    VEX_PRIM_BITS         = 1u << 8
+    VEX_PRIM_BITS         = 1u << 8,
+    VEX_PRIM_FIXED        = 1u << 9
 } VexPrimFlags;
 
 /**
@@ -195,6 +196,10 @@ bool vex_prim_is_vec(VexStr name);
 bool vex_prim_is_mat(VexStr name);
 bool vex_prim_is_non_nullable_scalar(VexStr name);
 bool vex_prim_is_bits(VexStr name);
+bool vex_prim_is_fixed(VexStr name);
+bool vex_prim_is_varutf8(VexStr name, u32 *outCap);
+bool vex_prim_is_varutf16(VexStr name, u32 *outCap);
+bool vex_prim_is_varutf(VexStr name, u32 *outCap, bool *outIs16);
 u32  vex_prim_int_bit_width(VexStr name);
 
 #endif
