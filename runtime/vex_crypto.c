@@ -813,7 +813,7 @@ fn vex_hex_encode(const u8 *in, bytes len, char *outHex)
     outHex[len * 2u] = '\0';
 }
 
-bool vex_hex_decode(string hex, u8 *out, bytes expectedBytes)
+bool vex_hex_decode(const char *hex, u8 *out, bytes expectedBytes)
 {
     if (!hex || !out) {
         return false;
@@ -844,17 +844,17 @@ bool vex_hex_decode(string hex, u8 *out, bytes expectedBytes)
 
 bool vex_ed25519_self_test(void)
 {
-    static string kSeeds[3] = {
+    static const char * kSeeds[3] = {
         "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
         "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
         "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"
     };
-    static string kPubs[3] = {
+    static const char * kPubs[3] = {
         "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
         "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
         "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
     };
-    static string kSigs[3] = {
+    static const char * kSigs[3] = {
         "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
         "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
         "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
@@ -897,7 +897,7 @@ bool vex_ed25519_self_test(void)
     return true;
 }
 
-bool vex_crypto_load_key32(string spec, u8 outKey[32])
+bool vex_crypto_load_key32(const char * spec, u8 outKey[32])
 {
     if (!spec || spec[0] == '\0' || !outKey) {
         return false;
@@ -918,7 +918,7 @@ bool vex_crypto_load_key32(string spec, u8 outKey[32])
         vex_secure_wipe_mem(buf, sizeof(buf));
         return true;
     }
-    bool ok = vex_hex_decode((string) buf, outKey, 32u);
+    bool ok = vex_hex_decode((const char *) buf, outKey, 32u);
     vex_secure_wipe_mem(buf, sizeof(buf));
     return ok;
 }
@@ -953,7 +953,7 @@ bool vex_vexc_has_sig_trailer(const u8 *data, bytes len, u8 outPub[32],
     return true;
 }
 
-static u8 *vex_crypto_read_file(string path, bytes *outLen)
+static u8 *vex_crypto_read_file(const char * path, bytes *outLen)
 {
     *outLen = 0u;
     FILE *fp = fopen(path, "rb");
@@ -983,7 +983,7 @@ static u8 *vex_crypto_read_file(string path, bytes *outLen)
     return buf;
 }
 
-bool vex_vexc_sign_file(string inPath, string outPath, const u8 seed[32])
+bool vex_vexc_sign_file(const char * inPath, const char * outPath, const u8 seed[32])
 {
     if (!inPath || !outPath || !seed) {
         return false;
@@ -1031,7 +1031,7 @@ bool vex_vexc_sign_file(string inPath, string outPath, const u8 seed[32])
     return ok;
 }
 
-bool vex_vexc_verify_file(string path, const u8 *expectedPub,
+bool vex_vexc_verify_file(const char * path, const u8 *expectedPub,
                           bool *outHasSig, u8 outSignerPub[32])
 {
     if (outHasSig) {
