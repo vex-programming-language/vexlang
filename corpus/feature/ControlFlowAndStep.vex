@@ -41,6 +41,9 @@ class ControlFlowAndStep {
      * @return `idx`
      */
     u32 bumpAndGet(u32[] calls, u32 idx) {
+        if (calls.len < 1) {
+            return idx;
+        }
         calls[0] = calls[0] + 1;
         return idx;
     }
@@ -68,7 +71,7 @@ class ControlFlowAndStep {
                 picked = 42;
                 break;
             }
-            default: {
+            else: {
                 picked = 0;
                 break;
             }
@@ -77,21 +80,39 @@ class ControlFlowAndStep {
             return 2;
         }
 
-        u32[] arr = u32[6];
+        array<u32> arrBuf = Array(6);
+        u32[] arr = Array.view(arrBuf);
+        if (arr.len < 6) {
+            deconstruct(arrBuf);
+            return 3;
+        }
         for (u32 k = 0; k < 6; k = k + 1) {
             arr[k] = k * 10;
         }
-        u32[] calls = u32[1];
-        u32[] sub = arr[bumpAndGet(calls, 1), bumpAndGet(calls, 4)];
-        if (calls[0] != 2 || sub.len != 3 || sub[0] != 10 || sub[2] != 30) {
-            deconstruct(calls);
-            deconstruct(arr);
+        array<u32> callsBuf = Array(1);
+        u32[] calls = Array.view(callsBuf);
+        if (calls.len < 1) {
+            deconstruct(callsBuf);
+            deconstruct(arrBuf);
+            return 3;
+        }
+        u32 s0 = bumpAndGet(calls, 1);
+        u32 s1 = bumpAndGet(calls, 4);
+        if (s0 > s1 || (bytes) s1 > arr.len) {
+            deconstruct(callsBuf);
+            deconstruct(arrBuf);
+            return 3;
+        }
+        u32[] sub = arr[s0, s1];
+        if (sub.len != 3 || calls[0] != 2 || sub[0] != 10 || sub[2] != 30) {
+            deconstruct(callsBuf);
+            deconstruct(arrBuf);
             return 3;
         }
 
         Console.print("stage_a:", sum, diff, picked, sub.len, calls[0]);
-        deconstruct(calls);
-        deconstruct(arr);
+        deconstruct(callsBuf);
+        deconstruct(arrBuf);
         return 0;
     }
 }
