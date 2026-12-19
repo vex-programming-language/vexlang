@@ -101,6 +101,38 @@ bool vex_macho_emit_vexc_file_ex(const char *vexcPath, const char *outPath,
                                  const char *const *extraVexcPaths, uint32_t extraCount,
                                  const char *const *searchDirs, uint32_t searchDirCount);
 
+/**
+ * Compiles one or more .vexc files directly into a relocatable ARM64 Mach-O
+ * object file (.o, MH_OBJECT) for linking via /usr/bin/ld with zero Clang.
+ * @param vexcPath       path to entry .vexc file
+ * @param outPath        output .o object file path
+ * @param untrusted      true to strip all PROVED_* flags before codegen
+ * @param extraVexcPaths optional array of extra .vexc files to include
+ * @param extraCount     number of entries in extraVexcPaths
+ * @param searchDirs     optional directories searched for .vexc deps
+ * @param searchDirCount number of entries in searchDirs
+ * @return true on success, false on unsupported opcode or I/O error
+ */
+bool vex_macho_emit_obj_file_ex(const char *vexcPath, const char *outPath,
+                                bool untrusted,
+                                const char *const *extraVexcPaths, uint32_t extraCount,
+                                const char *const *searchDirs, uint32_t searchDirCount);
+
+/**
+ * Compiles one or more .vexc files directly into a relocatable ARM64 Mach-O
+ * object file (.o, MH_OBJECT) with trusted Doctor proof flags enabled.
+ * @param vexcPath       path to entry .vexc file
+ * @param outPath        output .o object file path
+ * @param extraVexcPaths optional array of extra .vexc files to include
+ * @param extraCount     number of entries in extraVexcPaths
+ * @param searchDirs     optional directories searched for .vexc deps
+ * @param searchDirCount number of entries in searchDirs
+ * @return true on success, false on unsupported opcode or I/O error
+ */
+bool vex_macho_emit_obj_file(const char *vexcPath, const char *outPath,
+                             const char *const *extraVexcPaths, uint32_t extraCount,
+                             const char *const *searchDirs, uint32_t searchDirCount);
+
 typedef bool (*VexVmCompileSourceFn)(const char *src, size_t srcLen, const char *virtualName,
                                      bool allowGpuShellOut,
                                      uint8_t **outBytes, size_t *outLen,
