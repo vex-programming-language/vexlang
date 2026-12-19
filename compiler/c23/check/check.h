@@ -34,6 +34,7 @@ typedef struct VexLocalVar {
     VexStr      *fnParamTypes;
     bool        *fnParamSlices;
     bytes        fnParamCount;
+    VexStr       paramVariant;
     u32          liveGroupId;
     u32          scopeDepth;
     u32          declLine;
@@ -202,6 +203,7 @@ bool VexCheck_isCoexistType(VexStr ty);
 bool VexCheck_coexistAccepts(readonly VexScope *sc, const VexStr *arms, bytes armCount, VexInferredType src);
 bool VexCheck_resolveExprGenericArgs(VexScope *sc, readonly VexExpr *e, const VexStr **outArgs, bytes *outCount);
 bool VexCheck_typesCompatible(readonly VexScope *sc, VexStr dstTy, bool dstSlice, VexInferredType src);
+bool VexCheck_validateRangeLit(VexScope *sc, readonly VexExpr *e);
 bytes VexCheck_strLitByteLen(VexStr raw);
 fn VexScope_add(VexScope *sc, VexStr name, VexStr typeName, bool isSlice,
                        bool isFinal, bool isAtomic, bool isNotNull, bool isNullKnown,
