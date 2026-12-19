@@ -479,6 +479,7 @@ static fn substrate_evalExpr(SubstrateReport *rep, readonly VexOverseer *ov,
             substrate_evalExpr(rep, ov, curFile, (*e).as.slice.object, out);
             substrate_evalExpr(rep, ov, curFile, (*e).as.slice.start, out);
             substrate_evalExpr(rep, ov, curFile, (*e).as.slice.end, out);
+            substrate_evalExpr(rep, ov, curFile, (*e).as.slice.step, out);
             break;
         case VEX_EXPR_TERNARY: {
             substrate_evalExpr(rep, ov, curFile, (*e).as.ternary.cond, out);
