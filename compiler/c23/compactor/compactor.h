@@ -53,6 +53,7 @@ typedef enum VexCompOp {
     VEX_OP_NEG               = VEX_OP_NEG_VAL,
     VEX_OP_NOT               = VEX_OP_NOT_VAL,
     VEX_OP_BNOT              = VEX_OP_BNOT_VAL,
+    VEX_OP_BIT_WINDOW        = VEX_OP_BIT_WINDOW_VAL,
 
     VEX_OP_CMP_EQ            = VEX_OP_CMP_EQ_VAL,
     VEX_OP_CMP_NEQ           = VEX_OP_CMP_NEQ_VAL,
@@ -81,6 +82,7 @@ typedef enum VexCompOp {
     VEX_OP_SECURE_READ       = VEX_OP_SECURE_READ_VAL,
     VEX_OP_SECURE_WRITE      = VEX_OP_SECURE_WRITE_VAL,
     VEX_OP_SECURE_WIPE       = VEX_OP_SECURE_WIPE_VAL,
+    VEX_OP_RANGE_MAKE        = VEX_OP_RANGE_MAKE_VAL,
 
     VEX_OP_CALL_LOCAL        = VEX_OP_CALL_LOCAL_VAL,
     VEX_OP_CALL_EXTERN       = VEX_OP_CALL_EXTERN_VAL,
@@ -91,6 +93,8 @@ typedef enum VexCompOp {
     VEX_OP_GPU_FROM_DISCRETE = VEX_OP_GPU_FROM_DISCRETE_VAL,
     VEX_OP_CALL_INDIRECT     = VEX_OP_CALL_INDIRECT_VAL,
     VEX_OP_CONST_FN          = VEX_OP_CONST_FN_VAL,
+    VEX_OP_RANGE_START       = VEX_OP_RANGE_START_VAL,
+    VEX_OP_RANGE_END         = VEX_OP_RANGE_END_VAL,
 
     VEX_OP_LABEL             = VEX_OP_LABEL_VAL,
     VEX_OP_JMP               = VEX_OP_JMP_VAL,
@@ -308,6 +312,8 @@ typedef struct VexCompLocal {
     u8     regFlags;
     bool   isSlice;
     bool   isFnVar;
+    VexStr paramDeclName;
+    VexStr paramVariant;
 } VexCompLocal;
 
 /**
