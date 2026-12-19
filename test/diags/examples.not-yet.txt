@@ -18,6 +18,14 @@ compiler.err.arity.expects_least_argument_got
 compiler.err.arity.expects_pack_argument_got
 compiler.err.arity.lambda_has_parameter_but_expects
 compiler.err.array.raw_slice_allocation_forbidden_non
+compiler.err.atomic.assigning_non_atomic_value_atomic
+compiler.err.atomic.assigning_non_atomic_value_atomic_file_line_col
+compiler.err.atomic.atomic_field_requires_scalar_numeric
+compiler.err.atomic.atomic_not_valid_function_variable
+compiler.err.atomic.atomic_only_valid_scalar_numeric
+compiler.err.atomic.atomic_only_valid_scalar_numeric_file_line
+compiler.err.atomic.atomic_parameter_requires_scalar_numeric
+compiler.err.atomic.initializing_atomic_non_atomic_value
 compiler.err.cli.ar_archive_failed
 compiler.err.cli.c23_compile_failed_exit
 compiler.err.cli.cannot_open
@@ -95,7 +103,6 @@ compiler.warn.w_empty_001.empty_while_body
 compiler.warn.w_empty_004.compound_assignment_0_has_no
 compiler.warn.w_empty_004.compound_assignment_1_has_no
 compiler.warn.w_empty_004.self_assignment_has_no_effect
-compiler.warn.w_empty_005.redundant_cast_expression_already_has
 compiler.warn.w_mem_002.lazy_revalidate_called_inside_loop
 compiler.warn.w_mem_007.array_0_allocates_zero_length
 compiler.warn.w_mem_008.string_concatenation_inside_loop_allocates
@@ -184,3 +191,6 @@ lint.doc.javadoc_empty
 lint.doc.param_mismatch
 runtime.trap.utf8_bound.codepoint_split
 compiler.err.type.unknown_type
+compiler.hint.h_style_001.excessive_parentheses
+compiler.hint.h_style_002.simplifiable_expression
+compiler.hint.h_style_003.redundant_cast
