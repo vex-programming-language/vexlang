@@ -10,15 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-
-
-
-
-
-
-
-
-
 VexLiveness VexDoctor_joinLiveness(VexLiveness a, VexLiveness b)
 {
     if (a == VEX_LIVENESS_UNINIT) {
@@ -351,6 +342,11 @@ static u32 VexDoctor_buildStmts(VexDocCfgBuilder *b, u32 curBlock,
                 break;
             }
 
+            case VEX_STMT_BLOCK: {
+                curBlock = VexDoctor_buildStmts(b, curBlock, (*s).as.block.stmts, (*s).as.block.count);
+                break;
+            }
+
             case VEX_STMT_BREAK: {
                 if ((*b).targetDepth > 0u) {
                     VexDocLoopCtx top = (*b).targets[(*b).targetDepth - 1u];
@@ -528,6 +524,7 @@ static fn VexDoctor_collectSlotsExpr(VexDocMethodCtx *mc, readonly VexExpr *e)
             VexDoctor_collectSlotsExpr(mc, (*e).as.slice.object);
             VexDoctor_collectSlotsExpr(mc, (*e).as.slice.start);
             VexDoctor_collectSlotsExpr(mc, (*e).as.slice.end);
+            VexDoctor_collectSlotsExpr(mc, (*e).as.slice.step);
             break;
         default:
             break;
@@ -585,12 +582,29 @@ fn VexDoctor_collectSlotsStmts(VexDocMethodCtx *mc, VexStmt *readonly *stmts, by
                 VexDoctor_collectSlotsExpr(mc, (*s).as.forC.step);
                 VexDoctor_collectSlotsStmts(mc, (*s).as.forC.body, (*s).as.forC.bodyCount);
                 break;
-            case VEX_STMT_FOR_IN:
-                VexDoctor_addSlot(mc, (*s).as.forIn.varName, (*s).as.forIn.typeName,
+            case VEX_STMT_FOR_IN: {
+                VexStr slotTy = (*s).as.forIn.typeName;
+                readonly VexExpr *it = (*s).as.forIn.iterable;
+                if (slotTy.len == 0u && it && (*it).kind == VEX_EXPR_SLICE &&
+                    (*it).as.slice.object && (*(*it).as.slice.object).kind == VEX_EXPR_IDENT &&
+                    vex_prim_is_int((*(*it).as.slice.object).as.lit)) {
+                    slotTy = (*(*it).as.slice.object).as.lit;
+                } else if (slotTy.len == 0u && it && (*it).kind == VEX_EXPR_VIEW_LIT &&
+                           ((*it).as.viewLit.itemCount == 2u || (*it).as.viewLit.itemCount == 3u)) {
+                    slotTy = VexStr_fromC("i32");
+                } else if (slotTy.len == 0u && it && (*it).kind == VEX_EXPR_IDENT) {
+                    bytes rSlot = VexDoctor_findSlot(mc, (*it).as.lit, false);
+                    if (rSlot != (bytes) -1 && !(*mc).slots[rSlot].isSlice &&
+                        VexStr_equalsC((*mc).slots[rSlot].typeName, "range")) {
+                        slotTy = VexStr_fromC("i64");
+                    }
+                }
+                VexDoctor_addSlot(mc, (*s).as.forIn.varName, slotTy,
                                   (*s).as.forIn.isSlice, false, false, false);
                 VexDoctor_collectSlotsExpr(mc, (*s).as.forIn.iterable);
                 VexDoctor_collectSlotsStmts(mc, (*s).as.forIn.body, (*s).as.forIn.bodyCount);
                 break;
+            }
             case VEX_STMT_SWITCH:
                 VexDoctor_collectSlotsExpr(mc, (*s).as.switchStmt.expr);
                 for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
@@ -606,6 +620,9 @@ fn VexDoctor_collectSlotsStmts(VexDocMethodCtx *mc, VexStmt *readonly *stmts, by
                 break;
             case VEX_STMT_DECONSTRUCT:
                 VexDoctor_collectSlotsExpr(mc, (*s).as.decon.target);
+                break;
+            case VEX_STMT_BLOCK:
+                VexDoctor_collectSlotsStmts(mc, (*s).as.block.stmts, (*s).as.block.count);
                 break;
             case VEX_STMT_EXPR:
                 VexDoctor_collectSlotsExpr(mc, (*s).as.exprStmt.expr);
