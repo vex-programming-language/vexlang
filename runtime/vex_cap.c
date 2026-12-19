@@ -23,7 +23,7 @@
 extern char **environ;
 #endif
 
-static bool vex_cap_token_eq(string start, bytes len, string lit)
+static bool vex_cap_token_eq(const char * start, bytes len, const char * lit)
 {
     bytes litLen = strlen(lit);
     if (len != litLen) {
@@ -83,13 +83,13 @@ bool vex_cap_allows(const VexCapContext *ctx, u64 requiredMask)
     return ((*ctx).enabledCaps & requiredMask) == requiredMask;
 }
 
-u64 vex_cap_parse_csv(string csv)
+u64 vex_cap_parse_csv(const char * csv)
 {
     if (!csv || (*csv) == '\0') {
         return VEX_CAP_NONE;
     }
     u64 mask = VEX_CAP_NONE;
-    string cur = csv;
+    const char * cur = csv;
     while ((*cur) != '\0') {
         while ((*cur) == ' ' || (*cur) == '\t' || (*cur) == ',') {
             cur = cur + 1;
@@ -97,7 +97,7 @@ u64 vex_cap_parse_csv(string csv)
         if ((*cur) == '\0') {
             break;
         }
-        string start = cur;
+        const char * start = cur;
         while ((*cur) != '\0' && (*cur) != ',') {
             cur = cur + 1;
         }
@@ -176,7 +176,7 @@ fn vex_cap_register_control(VexCapContext *ctx, const VexCapControlOps *ops)
     (*ctx).controlOps = ops;
 }
 
-string vex_cap_sys_os_name(const VexCapContext *ctx)
+const char * vex_cap_sys_os_name(const VexCapContext *ctx)
 {
     if (!vex_cap_allows(ctx, VEX_CAP_SYS)) {
         return NULL;
@@ -192,7 +192,7 @@ string vex_cap_sys_os_name(const VexCapContext *ctx)
 #endif
 }
 
-string vex_cap_sys_arch(const VexCapContext *ctx)
+const char * vex_cap_sys_arch(const VexCapContext *ctx)
 {
     if (!vex_cap_allows(ctx, VEX_CAP_SYS)) {
         return NULL;
@@ -247,7 +247,7 @@ u64 vex_cap_sys_millis(const VexCapContext *ctx)
     return vex_cap_sys_nano_time(ctx) / 1000000ULL;
 }
 
-string vex_cap_sys_env(const VexCapContext *ctx, string name)
+const char * vex_cap_sys_env(const VexCapContext *ctx, const char * name)
 {
     if (!vex_cap_allows(ctx, VEX_CAP_SYS)) {
         return NULL;
@@ -276,7 +276,7 @@ bool vex_cap_sys_probe_gpu(const VexCapContext *ctx, VexCapGpuProbe *outProbe)
     return true;
 }
 
-u64 vex_cap_proc_spawn(VexCapContext *ctx, string exePath, VexSlice_string args,
+u64 vex_cap_proc_spawn(VexCapContext *ctx, const char * exePath, const char *const *args, bytes argCount,
                        bool captureStdout, bool pipeStdin)
 {
     if (!vex_cap_allows(ctx, VEX_CAP_IO)) {
@@ -286,10 +286,10 @@ u64 vex_cap_proc_spawn(VexCapContext *ctx, string exePath, VexSlice_string args,
         return 0u;
     }
 #if !defined(_WIN32)
-    if (args.len + 2u > VEX_CAP_MAX_ARGV) {
+    if (argCount + 2u > VEX_CAP_MAX_ARGV) {
         return 0u;
     }
-    if (args.len > 0u && !args.ptr) {
+    if (argCount > 0u && !args) {
         return 0u;
     }
 
@@ -306,10 +306,10 @@ u64 vex_cap_proc_spawn(VexCapContext *ctx, string exePath, VexSlice_string args,
 
     utf8 *argv[VEX_CAP_MAX_ARGV];
     argv[0] = (utf8 *) (uintptr_t) exePath;
-    for (bytes i = 0u; i < args.len; i++) {
-        argv[i + 1u] = (utf8 *) (uintptr_t) args.ptr[i];
+    for (bytes i = 0u; i < argCount; i++) {
+        argv[i + 1u] = (utf8 *) (uintptr_t) args[i];
     }
-    argv[args.len + 1u] = NULL;
+    argv[argCount + 1u] = NULL;
 
     i32 stdoutPipe[2] = { -1, -1 };
     i32 stdinPipe[2] = { -1, -1 };
@@ -559,7 +559,7 @@ fn vex_cap_gpu_device_destroy(const VexCapContext *ctx, u64 devHandle)
     (*(*ctx).gpuOps).deviceDestroy(devHandle);
 }
 
-string vex_cap_gpu_device_name(const VexCapContext *ctx, u64 devHandle)
+const char * vex_cap_gpu_device_name(const VexCapContext *ctx, u64 devHandle)
 {
     if (!vex_cap_allows(ctx, VEX_CAP_GPU)) {
         return "none";
@@ -639,7 +639,7 @@ bool vex_cap_gpu_buffer_read(const VexCapContext *ctx, u64 bufHandle, bytes srcO
 }
 
 u64 vex_cap_gpu_pipeline_create_msl(const VexCapContext *ctx, u64 devHandle,
-                                    string mslSource, string entryName)
+                                    const char * mslSource, const char * entryName)
 {
     if (!vex_cap_allows(ctx, VEX_CAP_GPU)) {
         return 0u;
@@ -651,7 +651,7 @@ u64 vex_cap_gpu_pipeline_create_msl(const VexCapContext *ctx, u64 devHandle,
 }
 
 u64 vex_cap_gpu_pipeline_create_spv(const VexCapContext *ctx, u64 devHandle,
-                                    const u32 *spvWords, bytes byteLen, string entryName)
+                                    const u32 *spvWords, bytes byteLen, const char * entryName)
 {
     if (!vex_cap_allows(ctx, VEX_CAP_GPU)) {
         return 0u;
@@ -685,7 +685,7 @@ bool vex_cap_gpu_dispatch_1d(const VexCapContext *ctx, u64 devHandle, u64 pipeHa
     return (*(*ctx).gpuOps).dispatch1D(devHandle, pipeHandle, buf0, buf1, buf2, threads);
 }
 
-bool vex_cap_io_file_exists(const VexCapContext *ctx, string path)
+bool vex_cap_io_file_exists(const VexCapContext *ctx, const char * path)
 {
     if (!vex_cap_allows(ctx, VEX_CAP_IO) || !path || path[0] == '\0') {
         return false;
@@ -703,7 +703,7 @@ bool vex_cap_io_file_exists(const VexCapContext *ctx, string path)
 #endif
 }
 
-VexSlice_u8 vex_cap_io_file_read_all(const VexCapContext *ctx, VexArena *arena, string path)
+VexSlice_u8 vex_cap_io_file_read_all(const VexCapContext *ctx, VexArena *arena, const char * path)
 {
     VexSlice_u8 empty;
     empty.ptr = nullptr;
@@ -744,7 +744,7 @@ VexSlice_u8 vex_cap_io_file_read_all(const VexCapContext *ctx, VexArena *arena, 
     return out;
 }
 
-bool vex_cap_io_file_write_all(const VexCapContext *ctx, string path, VexSlice_u8 data)
+bool vex_cap_io_file_write_all(const VexCapContext *ctx, const char * path, VexSlice_u8 data)
 {
     if (!vex_cap_allows(ctx, VEX_CAP_IO) || !path || path[0] == '\0') {
         return false;
