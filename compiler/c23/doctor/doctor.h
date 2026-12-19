@@ -172,6 +172,8 @@ typedef struct VexDocState {
     VexCloseState *closeSt;
     u32           *closeLine;
     u64           *aliasBits;
+    u64           *mustAliasBits;
+    u8            *ownsHandle;
     u8            *borrowsLocal;
     bytes          aliasWords;
     u32           *deconLine;
@@ -180,6 +182,8 @@ typedef struct VexDocState {
     u8            *paramModified;
     VexInterval   *ival;
     VexInterval   *sliceLen;
+    VexInterval   *rangeStart;
+    VexInterval   *rangeEnd;
     u8            *nonZero;
     u8            *burned;
     VexRelFact     rels[VEX_DOC_MAX_RELS];
@@ -250,6 +254,9 @@ bool VexDoctor_aliasIsSubset(readonly u64 *bits, bytes words, bytes row, readonl
 fn VexDoctor_aliasOrRow(u64 *dstBits, readonly u64 *srcBits, bytes words, bytes row);
 fn VexDoctor_aliasSetBit(u64 *bits, bytes words, bytes row, bytes bit);
 bool VexDoctor_aliasTestBit(readonly u64 *bits, bytes words, bytes row, bytes bit);
+fn VexDoctor_mustAliasDetach(u64 *bits, bytes words, bytes slotCount, bytes idx);
+fn VexDoctor_mustAliasJoinEq(u64 *bits, bytes words, bytes slotCount, bytes dst, bytes src);
+bool VexDoctor_hasOtherLiveMustAlias(readonly VexDocMethodCtx *mc, readonly VexDocState *st, bytes idx);
 VexCfg VexDoctor_buildCfg(VexCompilerArena *arena, VexStmt *readonly *stmts, bytes count);
 fn VexDoctor_checkExprUse(VexDocMethodCtx *mc, readonly VexDocState *st,
                                  readonly VexExpr *e, bool emitDiag);
