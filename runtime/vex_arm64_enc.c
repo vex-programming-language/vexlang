@@ -729,3 +729,151 @@ fn vex_a64_fcvt_d_s(VexArm64Buf *b, u32 dd, u32 sn)
 {
     vex_a64_emit(b, 0x1E22C000u | ((sn & 31u) << 5u) | (dd & 31u));
 }
+
+fn vex_a64_ldr_q(VexArm64Buf *b, u32 qt, u32 rn, u32 byteOff)
+{
+    vex_a64_emit(b, 0x3DC00000u | (((byteOff >> 4u) & 0xFFFu) << 10u) |
+                        ((rn & 31u) << 5u) | (qt & 31u));
+}
+
+fn vex_a64_ldr_q_post(VexArm64Buf *b, u32 qt, u32 rn, i32 simm9)
+{
+    vex_a64_emit(b, 0x3CC00400u | (((u32) simm9 & 0x1FFu) << 12u) |
+                        ((rn & 31u) << 5u) | (qt & 31u));
+}
+
+fn vex_a64_str_q(VexArm64Buf *b, u32 qt, u32 rn, u32 byteOff)
+{
+    vex_a64_emit(b, 0x3D800000u | (((byteOff >> 4u) & 0xFFFu) << 10u) |
+                        ((rn & 31u) << 5u) | (qt & 31u));
+}
+
+fn vex_a64_str_q_post(VexArm64Buf *b, u32 qt, u32 rn, i32 simm9)
+{
+    vex_a64_emit(b, 0x3C800400u | (((u32) simm9 & 0x1FFu) << 12u) |
+                        ((rn & 31u) << 5u) | (qt & 31u));
+}
+
+fn vex_a64_add_2d(VexArm64Buf *b, u32 vd, u32 vn, u32 vm)
+{
+    vex_a64_emit(b, 0x4EE08400u | ((vm & 31u) << 16u) | ((vn & 31u) << 5u) | (vd & 31u));
+}
+
+fn vex_a64_sub_2d(VexArm64Buf *b, u32 vd, u32 vn, u32 vm)
+{
+    vex_a64_emit(b, 0x6EE08400u | ((vm & 31u) << 16u) | ((vn & 31u) << 5u) | (vd & 31u));
+}
+
+fn vex_a64_add_4s(VexArm64Buf *b, u32 vd, u32 vn, u32 vm)
+{
+    vex_a64_emit(b, 0x4EA08400u | ((vm & 31u) << 16u) | ((vn & 31u) << 5u) | (vd & 31u));
+}
+
+fn vex_a64_sub_4s(VexArm64Buf *b, u32 vd, u32 vn, u32 vm)
+{
+    vex_a64_emit(b, 0x6EA08400u | ((vm & 31u) << 16u) | ((vn & 31u) << 5u) | (vd & 31u));
+}
+
+fn vex_a64_mul_4s(VexArm64Buf *b, u32 vd, u32 vn, u32 vm)
+{
+    vex_a64_emit(b, 0x4EA09C00u | ((vm & 31u) << 16u) | ((vn & 31u) << 5u) | (vd & 31u));
+}
+
+fn vex_a64_fadd_2d(VexArm64Buf *b, u32 vd, u32 vn, u32 vm)
+{
+    vex_a64_emit(b, 0x4E60D400u | ((vm & 31u) << 16u) | ((vn & 31u) << 5u) | (vd & 31u));
+}
+
+fn vex_a64_fsub_2d(VexArm64Buf *b, u32 vd, u32 vn, u32 vm)
+{
+    vex_a64_emit(b, 0x4EE0D400u | ((vm & 31u) << 16u) | ((vn & 31u) << 5u) | (vd & 31u));
+}
+
+fn vex_a64_fmul_2d(VexArm64Buf *b, u32 vd, u32 vn, u32 vm)
+{
+    vex_a64_emit(b, 0x6E60DC00u | ((vm & 31u) << 16u) | ((vn & 31u) << 5u) | (vd & 31u));
+}
+
+fn vex_a64_fdiv_2d(VexArm64Buf *b, u32 vd, u32 vn, u32 vm)
+{
+    vex_a64_emit(b, 0x6E60FC00u | ((vm & 31u) << 16u) | ((vn & 31u) << 5u) | (vd & 31u));
+}
+
+fn vex_a64_fmla_2d(VexArm64Buf *b, u32 vd, u32 vn, u32 vm)
+{
+    vex_a64_emit(b, 0x4E60CC00u | ((vm & 31u) << 16u) | ((vn & 31u) << 5u) | (vd & 31u));
+}
+
+fn vex_a64_dup_2d_x(VexArm64Buf *b, u32 vd, u32 rn)
+{
+    vex_a64_emit(b, 0x4E080C00u | ((rn & 31u) << 5u) | (vd & 31u));
+}
+
+fn vex_a64_dup_4s_w(VexArm64Buf *b, u32 vd, u32 rn)
+{
+    vex_a64_emit(b, 0x4E040C00u | ((rn & 31u) << 5u) | (vd & 31u));
+}
+
+fn vex_a64_dup_2d_d0(VexArm64Buf *b, u32 vd, u32 vn)
+{
+    vex_a64_emit(b, 0x4E080400u | ((vn & 31u) << 5u) | (vd & 31u));
+}
+
+fn vex_a64_eor_16b(VexArm64Buf *b, u32 vd, u32 vn, u32 vm)
+{
+    vex_a64_emit(b, 0x6E201C00u | ((vm & 31u) << 16u) | ((vn & 31u) << 5u) | (vd & 31u));
+}
+
+fn vex_a64_addp_2d(VexArm64Buf *b, u32 dd, u32 vn)
+{
+    vex_a64_emit(b, 0x5EF1B800u | ((vn & 31u) << 5u) | (dd & 31u));
+}
+
+fn vex_a64_faddp_2d(VexArm64Buf *b, u32 dd, u32 vn)
+{
+    vex_a64_emit(b, 0x7E70D800u | ((vn & 31u) << 5u) | (dd & 31u));
+}
+
+fn vex_a64_addv_4s(VexArm64Buf *b, u32 sd, u32 vn)
+{
+    vex_a64_emit(b, 0x4EB1B800u | ((vn & 31u) << 5u) | (sd & 31u));
+}
+
+fn vex_a64_fmov_w_s(VexArm64Buf *b, u32 rd, u32 sn)
+{
+    vex_a64_emit(b, 0x1E260000u | ((sn & 31u) << 5u) | (rd & 31u));
+}
+
+fn vex_a64_smulh(VexArm64Buf *b, u32 rd, u32 rn, u32 rm)
+{
+    vex_a64_emit(b, 0x9B407C00u | ((rm & 31u) << 16u) | ((rn & 31u) << 5u) | (rd & 31u));
+}
+
+fn vex_a64_extr(VexArm64Buf *b, u32 rd, u32 rn, u32 rm, u32 lsb)
+{
+    vex_a64_emit(b, 0x93C00000u | ((rm & 31u) << 16u) | ((lsb & 63u) << 10u) | ((rn & 31u) << 5u) | (rd & 31u));
+}
+
+fn vex_a64_asr_imm(VexArm64Buf *b, u32 rd, u32 rn, u32 shift)
+{
+    vex_a64_emit(b, 0x9340FC00u | ((shift & 63u) << 16u) | ((rn & 31u) << 5u) | (rd & 31u));
+}
+
+fn vex_a64_lsl_imm64(VexArm64Buf *b, u32 rd, u32 rn, u32 shift)
+{
+    u32 immr = (64u - (shift & 63u)) & 63u;
+    u32 imms = (63u - (shift & 63u)) & 63u;
+    vex_a64_emit(b, 0xD3400000u | (immr << 16u) | (imms << 10u) | ((rn & 31u) << 5u) | (rd & 31u));
+}
+
+fn vex_a64_scvtf_d_x_fbits(VexArm64Buf *b, u32 dd, u32 rn, u32 fbits)
+{
+    u32 scale = (64u - fbits) & 63u;
+    vex_a64_emit(b, 0x9E420000u | (scale << 10u) | ((rn & 31u) << 5u) | (dd & 31u));
+}
+
+fn vex_a64_fcvtzs_x_d_fbits(VexArm64Buf *b, u32 rd, u32 dn, u32 fbits)
+{
+    u32 scale = (64u - fbits) & 63u;
+    vex_a64_emit(b, 0x9E580000u | (scale << 10u) | ((dn & 31u) << 5u) | (rd & 31u));
+}
