@@ -1,4 +1,5 @@
 #include "compactor/compactor.h"
+#include "diag/diag.h"
 
 static bool VexCompEmit_endsWithC(VexStr s, string suf)
 {
@@ -141,9 +142,9 @@ static fn VexCompEmit_methodBody(FILE *cf, readonly VexCompUnit *unit, readonly 
             }
             case VEX_OP_CONST_STR: {
                 VexStr sv = (*unit).names[(*ins).a].text;
-                fprintf(cf, "    r%u = ", (*ins).dst);
+                fprintf(cf, "    r%u = VEX_STR_LIT(", (*ins).dst);
                 VexCompEmit_escapedStr(cf, sv);
-                fputs(";\n", cf);
+                fputs(");\n", cf);
                 break;
             }
             case VEX_OP_CONST_BOOL:
@@ -326,6 +327,25 @@ static fn VexCompEmit_methodBody(FILE *cf, readonly VexCompUnit *unit, readonly 
                 }
                 break;
             }
+            case VEX_OP_RANGE_MAKE:
+                fprintf(cf, "    r%u = vex_range_make((i64) r%u, (i64) r%u);\n",
+                        (*ins).dst, (*ins).a, (*ins).b);
+                break;
+            case VEX_OP_RANGE_START:
+                fprintf(cf, "    r%u = (i64) r%u.start;\n", (*ins).dst, (*ins).a);
+                break;
+            case VEX_OP_RANGE_END:
+                fprintf(cf, "    r%u = (i64) r%u.end;\n", (*ins).dst, (*ins).a);
+                break;
+            case VEX_OP_BIT_WINDOW:
+                if (((*ins).flags & VEX_CIFLAG_PROVED_BOUNDS) != 0u) {
+                    fprintf(cf, "    r%u = vex_bit_window_unchecked((u64) r%u, (i64) r%u, (i64) r%u);\n",
+                            (*ins).dst, (*ins).a, (*ins).b, (*ins).c);
+                } else {
+                    fprintf(cf, "    r%u = vex_bit_window((u64) r%u, (i64) r%u, (i64) r%u, %uu, __FILE__, __LINE__);\n",
+                            (*ins).dst, (*ins).a, (*ins).b, (*ins).c, (u32) (*ins).d);
+                }
+                break;
             case VEX_OP_GET_MODVAR:
                 if ((*ins).a < (*unit).modVarCount) {
                     VexStr mvName = (*unit).names[(*unit).modVars[(*ins).a].nameIdx].text;
@@ -435,23 +455,23 @@ static fn VexCompEmit_methodBody(FILE *cf, readonly VexCompUnit *unit, readonly 
                                 (*ins).dst, pendingArgs[0], pendingArgs[1]);
                     } else if (VexStr_equalsC(mName, "equalsIgnoreCase") && (*ins).d == 2u) {
                         fprintf(cf,
-                                "    { str _sa = r%u; str _sb = r%u; bool _eq = (_sa == _sb); if (!_eq && _sa != nullptr && _sb != nullptr) { bytes _i = 0u; _eq = true; while (true) { u8 _ca = (u8) _sa[_i]; u8 _cb = (u8) _sb[_i]; if (_ca >= 'A' && _ca <= 'Z') { _ca = (u8)(_ca + 32u); } if (_cb >= 'A' && _cb <= 'Z') { _cb = (u8)(_cb + 32u); } if (_ca != _cb) { _eq = false; break; } if (_ca == 0u) { break; } _i = _i + 1u; } } r%u = _eq; }\n",
+                                "    { str _sa = r%u; str _sb = r%u; bool _eq = (_sa.len == _sb.len); if (_eq && _sa.ptr != nullptr && _sb.ptr != nullptr) { for (bytes _i = 0u; _i < _sa.len; _i = _i + 1u) { u8 _ca = (u8) _sa.ptr[_i]; u8 _cb = (u8) _sb.ptr[_i]; if (_ca >= 'A' && _ca <= 'Z') { _ca = (u8)(_ca + 32u); } if (_cb >= 'A' && _cb <= 'Z') { _cb = (u8)(_cb + 32u); } if (_ca != _cb) { _eq = false; break; } } } else if (_sa.ptr != _sb.ptr) { _eq = false; } r%u = _eq; }\n",
                                 pendingArgs[0], pendingArgs[1], (*ins).dst);
                     } else if (VexStr_equalsC(mName, "hasText") && (*ins).d == 1u) {
-                        fprintf(cf, "    r%u = (r%u != nullptr && r%u[0] != '\\0');\n",
+                        fprintf(cf, "    r%u = (r%u.ptr != nullptr && r%u.len > 0u);\n",
                                 (*ins).dst, pendingArgs[0], pendingArgs[0]);
                     } else if (VexStr_equalsC(mName, "startsWith") && (*ins).d == 2u) {
                         fprintf(cf,
-                                "    { str _s = r%u; str _p = r%u; r%u = (_s != nullptr && _p != nullptr && vex_str_len(_p) <= vex_str_len(_s) && memcmp(_s, _p, vex_str_len(_p)) == 0); }\n",
+                                "    { str _s = r%u; str _p = r%u; r%u = (_s.ptr != nullptr && _p.ptr != nullptr && _p.len <= _s.len && memcmp(_s.ptr, _p.ptr, _p.len) == 0); }\n",
                                 pendingArgs[0], pendingArgs[1], (*ins).dst);
                     } else if (VexStr_equalsC(mName, "endsWith") && (*ins).d == 2u) {
                         fprintf(cf,
-                                "    { str _s = r%u; str _p = r%u; bytes _sl = _s ? vex_str_len(_s) : 0u; bytes _pl = _p ? vex_str_len(_p) : 0u; r%u = (_s != nullptr && _p != nullptr && _pl <= _sl && memcmp(_s + (_sl - _pl), _p, _pl) == 0); }\n",
+                                "    { str _s = r%u; str _p = r%u; r%u = (_s.ptr != nullptr && _p.ptr != nullptr && _p.len <= _s.len && memcmp(_s.ptr + (_s.len - _p.len), _p.ptr, _p.len) == 0); }\n",
                                 pendingArgs[0], pendingArgs[1], (*ins).dst);
                     } else if (VexStr_equalsC(mName, "contains") && (*ins).d == 2u) {
                         fprintf(cf,
-                                "    r%u = (r%u != nullptr && r%u != nullptr && strstr(r%u, r%u) != nullptr);\n",
-                                (*ins).dst, pendingArgs[0], pendingArgs[1], pendingArgs[0], pendingArgs[1]);
+                                "    r%u = vex_str_contains(r%u, r%u);\n",
+                                (*ins).dst, pendingArgs[0], pendingArgs[1]);
                     }
                 } else if (VexStr_equalsC(clsName, "UTF8") && (*ins).d >= 1u) {
                     if (VexStr_equalsC(mName, "toString")) {
@@ -483,7 +503,7 @@ static fn VexCompEmit_methodBody(FILE *cf, readonly VexCompUnit *unit, readonly 
                     if ((*cm).regTypes[ar].isSlice) {
                         fprintf(cf, "    r%u = (r%u.ptr == nullptr);\n", (*ins).dst, ar);
                     } else if (VexStr_equalsC(aty, "string")) {
-                        fprintf(cf, "    r%u = (r%u == nullptr);\n", (*ins).dst, ar);
+                        fprintf(cf, "    r%u = (r%u.ptr == nullptr);\n", (*ins).dst, ar);
                     } else {
                         fprintf(cf, "    r%u = (r%u == 0);\n", (*ins).dst, ar);
                     }
@@ -532,13 +552,13 @@ bool vex_compactor_emit_c_header(readonly VexCompUnit *unit, string outDir)
     char hPath[512];
     int hl = snprintf(hPath, sizeof(hPath), "%s/vex_gen_%.*s.h", outDir, (i32) prefix.len, prefix.data);
     if (hl < 0 || (bytes) hl >= sizeof(hPath)) {
-        fprintf(stderr, "error: [COMPACTOR]: output path too long\n");
+        vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "error: [COMPACTOR]: output path too long\n");
         return false;
     }
 
     FILE *hf = fopen(hPath, "w");
     if (!hf) {
-        fprintf(stderr, "error: [COMPACTOR]: cannot open '%s' for writing\n", hPath);
+        vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "error: [COMPACTOR]: cannot open '%s' for writing\n", hPath);
         return false;
     }
     fprintf(hf, "#ifndef VEX_GEN_%.*s_H\n#define VEX_GEN_%.*s_H\n\n",
@@ -604,13 +624,13 @@ bool vex_compactor_emit_c(readonly VexCompUnit *unit, string outDir, bool emitMa
     char cPath[512];
     int cl = snprintf(cPath, sizeof(cPath), "%s/vex_gen_%.*s.c", outDir, (i32) prefix.len, prefix.data);
     if (cl < 0 || (bytes) cl >= sizeof(cPath)) {
-        fprintf(stderr, "error: [COMPACTOR]: output path too long\n");
+        vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "error: [COMPACTOR]: output path too long\n");
         return false;
     }
 
     FILE *cf = fopen(cPath, "w");
     if (!cf) {
-        fprintf(stderr, "error: [COMPACTOR]: cannot open '%s' for writing\n", cPath);
+        vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "error: [COMPACTOR]: cannot open '%s' for writing\n", cPath);
         return false;
     }
     fprintf(cf, "#include \"vex_gen_%.*s.h\"\n\n", (i32) prefix.len, prefix.data);
