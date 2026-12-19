@@ -8,9 +8,14 @@
 #define VEX_STDERR_FD 2
 #else
 #include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <signal.h>
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #if defined(__APPLE__) || defined(__linux__)
 #include <execinfo.h>
 #endif
@@ -18,6 +23,18 @@
 #endif
 
 #define VEX_DEFAULT_CHUNK_BYTES (1024u * 1024u)
+#define VEX_FREE_BINS 24u
+#define VEX_FREE_SCAN_LIMIT 16u
+
+/**
+ * Intrusive node stored inside a freed block payload for arena recycling.
+ * @field next       next freed block in the same segregated size bin
+ * @field capPayload reusable 32-byte-aligned payload capacity in bytes
+ */
+typedef struct VexFreeNode {
+    struct VexFreeNode *next;
+    bytes               capPayload;
+} VexFreeNode;
 
 /**
  * Single OS-page-backed chunk inside a VexArena.
@@ -37,6 +54,7 @@ struct VexArenaChunk {
  * Growable OS-page-backed arena owning VexMemoryHeader blocks.
  * @field head            first chunk
  * @field tail            current active chunk
+ * @field freeBins        segregated power-of-two free lists (32 B to 256 MiB)
  * @field byteBudget      optional byte ceiling (0 = unbounded)
  * @field maxPages        optional OS page ceiling (0 = unbounded)
  * @field totalAllocated  cumulative mapped bytes across chunks
@@ -47,6 +65,7 @@ struct VexArenaChunk {
 struct VexArena {
     VexArenaChunk  *head;
     VexArenaChunk  *tail;
+    VexFreeNode    *freeBins[VEX_FREE_BINS];
     bytes           byteBudget;
     bytes           maxPages;
     atomic bytes    totalAllocated;
@@ -196,7 +215,7 @@ static VexArena *vex_find_owner_arena(const void *ptr)
 static _Thread_local VexArena s_default_temp = {0};
 static _Thread_local VexContext s_vex_ctx = {nullptr, nullptr, 0u};
 
-static fn vex_write_raw(string s)
+static fn vex_write_raw(const char *s)
 {
     if (!s) {
         return;
@@ -426,6 +445,9 @@ VexArena *vex_arena_create(bytes byteBudget, bytes maxPages)
     }
     (*arena).head = nullptr;
     (*arena).tail = nullptr;
+    for (bytes b = 0u; b < VEX_FREE_BINS; b++) {
+        (*arena).freeBins[b] = nullptr;
+    }
     (*arena).byteBudget = byteBudget;
     (*arena).maxPages = maxPages;
     atomic_store_explicit(&(*arena).totalAllocated, 0u, memory_order_relaxed);
@@ -434,6 +456,106 @@ VexArena *vex_arena_create(bytes byteBudget, bytes maxPages)
     atomic_flag_clear_explicit(&(*arena).lock, memory_order_relaxed);
     (*arena).owned = true;
     return arena;
+}
+
+/**
+ * Maps an aligned payload size to its floor segregated free-list bin.
+ * @param alignedPayload 32-byte-aligned payload size in bytes
+ * @return bin index in 0..VEX_FREE_BINS-1
+ */
+static bytes vex_free_bin_floor(bytes alignedPayload)
+{
+    bytes bin = 0u;
+    bytes thresh = 64u;
+    while (bin + 1u < VEX_FREE_BINS && alignedPayload >= thresh) {
+        bin = bin + 1u;
+        thresh = thresh << 1u;
+    }
+    return bin;
+}
+
+/**
+ * Clears all segregated free-list heads inside an already-locked arena.
+ * @param arena locked arena pointer
+ */
+static fn vex_arena_clear_free_bins_locked(VexArena *arena)
+{
+    for (bytes b = 0u; b < VEX_FREE_BINS; b++) {
+        (*arena).freeBins[b] = nullptr;
+    }
+}
+
+/**
+ * Pops a reusable freed block from the arena's segregated free lists.
+ * @param arena          locked arena pointer
+ * @param alignedPayload required 32-byte-aligned payload size
+ * @return reusable payload pointer, or nullptr when no suitable block exists
+ */
+static u8 *vex_arena_pop_free_locked(VexArena *arena, bytes alignedPayload)
+{
+    bytes bin = vex_free_bin_floor(alignedPayload);
+    VexFreeNode **prev = &(*arena).freeBins[bin];
+    VexFreeNode *cur = *prev;
+    bytes scanned = 0u;
+    while (cur && scanned < VEX_FREE_SCAN_LIMIT) {
+        if ((*cur).capPayload >= alignedPayload) {
+            *prev = (*cur).next;
+            return (u8*) cur;
+        }
+        prev = &(*cur).next;
+        cur = (*cur).next;
+        scanned = scanned + 1u;
+    }
+    if (bin + 1u < VEX_FREE_BINS) {
+        VexFreeNode *nextBin = (*arena).freeBins[bin + 1u];
+        if (nextBin && (*nextBin).capPayload >= alignedPayload) {
+            (*arena).freeBins[bin + 1u] = (*nextBin).next;
+            return (u8*) nextBin;
+        }
+    }
+    return nullptr;
+}
+
+/**
+ * Reclaims a freed block via LIFO tail rewind or segregated free-list push.
+ * @param owner owning arena
+ * @param hdr   32-byte block header immediately preceding the payload
+ * @param len   original requested payload byte length
+ */
+static fn vex_arena_reclaim_block(VexArena *owner, VexMemoryHeader *hdr, bytes len)
+{
+    bytes alignedPayload = 0u;
+    if (!vex_align_up_checked(len > 0u ? len : 1u, VEX_MEMORY_PAYLOAD_ALIGN, &alignedPayload) ||
+        alignedPayload > SIZE_MAX - VEX_MEMORY_HEADER_SIZE) {
+        return;
+    }
+    bytes totalNeed = VEX_MEMORY_HEADER_SIZE + alignedPayload;
+    vex_arena_lock_acquire(owner);
+    VexArenaChunk *tail = (*owner).tail;
+    if (tail) {
+        if ((u8*) hdr >= (*tail).base &&
+            (u8*) hdr + totalNeed == (*tail).base + (*tail).offset) {
+            (*tail).offset = (bytes) ((u8*) hdr - (*tail).base);
+            vex_arena_lock_release(owner);
+            return;
+        }
+        if (atomic_load_explicit(&(*owner).activeBytes, memory_order_relaxed) == 0u &&
+            (*owner).head == tail) {
+            (*tail).offset = vex_align_up(sizeof(VexArenaChunk), VEX_MEMORY_PAYLOAD_ALIGN);
+            vex_arena_clear_free_bins_locked(owner);
+            vex_arena_lock_release(owner);
+            return;
+        }
+    }
+    if (alignedPayload >= sizeof(VexFreeNode)) {
+        u8 *payload = (u8*) hdr + VEX_MEMORY_HEADER_SIZE;
+        VexFreeNode *node = (VexFreeNode*) payload;
+        bytes bin = vex_free_bin_floor(alignedPayload);
+        (*node).capPayload = alignedPayload;
+        (*node).next = (*owner).freeBins[bin];
+        (*owner).freeBins[bin] = node;
+    }
+    vex_arena_lock_release(owner);
 }
 
 fn vex_arena_destroy(VexArena *arena)
@@ -445,6 +567,7 @@ fn vex_arena_destroy(VexArena *arena)
     VexArenaChunk *c = (*arena).head;
     (*arena).head = nullptr;
     (*arena).tail = nullptr;
+    vex_arena_clear_free_bins_locked(arena);
     atomic_store_explicit(&(*arena).totalAllocated, 0u, memory_order_relaxed);
     atomic_store_explicit(&(*arena).activeBytes, 0u, memory_order_relaxed);
     bool owned = (*arena).owned;
@@ -468,6 +591,7 @@ fn vex_arena_reset(VexArena *arena)
     vex_arena_lock_acquire(arena);
     VexArenaChunk *first = (*arena).head;
     if (!first) {
+        vex_arena_clear_free_bins_locked(arena);
         vex_arena_lock_release(arena);
         return;
     }
@@ -484,6 +608,7 @@ fn vex_arena_reset(VexArena *arena)
     (*first).next = nullptr;
     (*first).offset = vex_align_up(sizeof(VexArenaChunk), VEX_MEMORY_PAYLOAD_ALIGN);
     (*arena).tail = first;
+    vex_arena_clear_free_bins_locked(arena);
     atomic_store_explicit(&(*arena).activeBytes, 0u, memory_order_relaxed);
     vex_arena_lock_release(arena);
     while (extra) {
@@ -532,6 +657,27 @@ void *vex_arena_try_alloc(VexArena *arena, u64 typeTag, bytes sz, u64 *outHandle
     bytes totalNeed = VEX_MEMORY_HEADER_SIZE + alignedPayload;
 
     vex_arena_lock_acquire(arena);
+    u8 *reused = vex_arena_pop_free_locked(arena, alignedPayload);
+    if (reused) {
+        u8 *hdrPtr = reused - VEX_MEMORY_HEADER_SIZE;
+        memset(reused, 0, sz);
+        u32 gen = atomic_fetch_add_explicit(&s_vex_gen_counter, 1u, memory_order_relaxed);
+        if (gen == 0u) {
+            gen = atomic_fetch_add_explicit(&s_vex_gen_counter, 1u, memory_order_relaxed);
+        }
+        u64 fullId = VEX_MEMORY_SUGAR_VALUE | (((u64) gen) << 16u) | (typeTag & 0xFFFFULL);
+        VexMemoryHeader *hdr = (VexMemoryHeader*) hdrPtr;
+        (*hdr).typeId = fullId;
+        (*hdr).length = (u64) sz;
+        (*hdr).pointer = (u64) (uintptr_t) reused;
+        (*hdr).hash = vex_hash_header(fullId, (u64) sz, (*hdr).pointer);
+        atomic_fetch_add_explicit(&(*arena).activeBytes, sz, memory_order_relaxed);
+        vex_arena_lock_release(arena);
+        if (outHandleId) {
+            *outHandleId = fullId;
+        }
+        return reused;
+    }
     VexArenaChunk *c = (*arena).tail;
     bytes curOff = 0u;
     bool fitsCur = c &&
@@ -616,8 +762,8 @@ void *vex_arena_alloc(VexArena *arena, u64 typeTag, bytes sz, u64 *outHandleId)
     return ptr;
 }
 
-static bool vex_handle_memory_fault(string kind, string file, u32 line, string msg,
-                                    const void *ptr, const VexArena *arena, string tip)
+static bool vex_handle_memory_fault(const char *kind, const char *file, u32 line, const char *msg,
+                                    const void *ptr, const VexArena *arena, const char *tip)
 {
     atomic_fetch_add(&s_vex_fault_count, 1u);
     if (atomic_load(&s_vex_fault_policy) == VEX_FAULT_RETURN_FALSE) {
@@ -651,7 +797,7 @@ static bool vex_validate_header(const void *ptr, VexMemoryHeader **outHdr, VexAr
     return true;
 }
 
-bool vex_arena_free_raw(VexArena *arena, void *ptr, string file, u32 line)
+bool vex_arena_free_raw(VexArena *arena, void *ptr, const char *file, u32 line)
 {
     if (!ptr) {
         return true;
@@ -692,28 +838,12 @@ bool vex_arena_free_raw(VexArena *arena, void *ptr, string file, u32 line)
     (*hdr).length = 0u;
     (*hdr).pointer = (u64) (uintptr_t) VEX_FREED_SENTINEL;
     vex_arena_sub_active_bytes(owner, len);
-    bytes alignedPayload = 0u;
-    if (vex_align_up_checked(len > 0u ? len : 1u, VEX_MEMORY_PAYLOAD_ALIGN, &alignedPayload) &&
-        alignedPayload <= SIZE_MAX - VEX_MEMORY_HEADER_SIZE) {
-        bytes totalNeed = VEX_MEMORY_HEADER_SIZE + alignedPayload;
-        vex_arena_lock_acquire(owner);
-        VexArenaChunk *tail = (*owner).tail;
-        if (tail) {
-            if ((u8 *) hdr >= (*tail).base &&
-                (u8 *) hdr + totalNeed == (*tail).base + (*tail).offset) {
-                (*tail).offset = (bytes) ((u8 *) hdr - (*tail).base);
-            } else if (atomic_load_explicit(&(*owner).activeBytes, memory_order_relaxed) == 0u &&
-                       (*owner).head == tail) {
-                (*tail).offset = vex_align_up(sizeof(VexArenaChunk), VEX_MEMORY_PAYLOAD_ALIGN);
-            }
-        }
-        vex_arena_lock_release(owner);
-    }
+    vex_arena_reclaim_block(owner, hdr, len);
     atomic_flag_clear_explicit(&s_free_lock, memory_order_release);
     return true;
 }
 
-bool vex_arena_free_handle(u64 *handleId, void **handlePtr, string file, u32 line)
+bool vex_arena_free_handle(u64 *handleId, void **handlePtr, const char *file, u32 line)
 {
     if (!handlePtr || !*handlePtr) {
         return true;
@@ -749,6 +879,7 @@ bool vex_arena_free_handle(u64 *handleId, void **handlePtr, string file, u32 lin
     (*hdr).length = 0u;
     (*hdr).pointer = (u64) (uintptr_t) VEX_FREED_SENTINEL;
     vex_arena_sub_active_bytes(owner, len);
+    vex_arena_reclaim_block(owner, hdr, len);
     atomic_flag_clear_explicit(&s_free_lock, memory_order_release);
     if (handleId) {
         *handleId = 0u;
@@ -831,6 +962,30 @@ fn vex_arena_leave(VexArenaMark mark)
     (*mark.chunk).next = nullptr;
     (*mark.chunk).offset = mark.offset;
     (*mark.arena).tail = mark.chunk;
+    for (bytes b = 0u; b < VEX_FREE_BINS; b++) {
+        VexFreeNode **prev = &(*mark.arena).freeBins[b];
+        VexFreeNode *cur = *prev;
+        while (cur) {
+            u8 *p = (u8*) cur;
+            bool keep = false;
+            VexArenaChunk *kc = (*mark.arena).head;
+            while (kc) {
+                bytes limit = (kc == mark.chunk) ? mark.offset : (*kc).offset;
+                if (p >= (*kc).base && p < (*kc).base + limit) {
+                    keep = true;
+                    break;
+                }
+                kc = (*kc).next;
+            }
+            if (!keep) {
+                *prev = (*cur).next;
+                cur = *prev;
+            } else {
+                prev = &(*cur).next;
+                cur = (*cur).next;
+            }
+        }
+    }
     vex_arena_lock_release(mark.arena);
     while (extra) {
         VexArenaChunk *next = (*extra).next;
@@ -866,19 +1021,19 @@ bool vex_trap_frame_active(void)
     return s_vex_trap_frame != nullptr;
 }
 
-fn vex_throw_prefix(string file, u32 line)
+fn vex_throw_prefix(const char *file, u32 line)
 {
     fprintf(stderr, "\x1b[1;31m[VEX THROW %s:%u]\x1b[0m ", file ? file : "?", line);
 }
 
-_Noreturn fn vex_crash_dump(string kind, string file, u32 line, string msg,
-                            const void *ptr, const VexArena *arena, string tip)
+_Noreturn fn vex_crash_dump(const char *kind, const char *file, u32 line, const char *msg,
+                            const void *ptr, const VexArena *arena, const char *tip)
 {
     if (s_vex_trap_frame != nullptr) {
         VexTrapFrame *f = s_vex_trap_frame;
         (*f).file = file ? file : "?";
         (*f).line = line;
-        string src = msg ? msg : (kind ? kind : "trap");
+        const char *src = msg ? msg : (kind ? kind : "trap");
         bytes len = strlen(src);
         if (len > 255u) {
             len = 255u;
@@ -917,49 +1072,33 @@ _Noreturn fn vex_crash_dump(string kind, string file, u32 line, string msg,
     abort();
 }
 
-_Noreturn fn vex_crash_msg(string file, u32 line, string msg)
+_Noreturn fn vex_crash_msg(const char *file, u32 line, string msg)
 {
-    vex_trap_emit_msg(VEX_TRAP_SYSTEM_CRASH_EXPLICIT_SYSTEM_CRASH_INVARIANT_FAILURE, file, (u32)(line), msg, nullptr, nullptr);
+    const char *cmsg = (msg.ptr && msg.len > 0u) ? vex_str_cstr(vex_ctx_temp(), msg) : nullptr;
+    vex_trap_emit_msg(VEX_TRAP_SYSTEM_CRASH_EXPLICIT_SYSTEM_CRASH_INVARIANT_FAILURE, file, (u32)(line), cmsg, nullptr, nullptr);
 }
 
-_Noreturn fn vex_crash_now(string file, u32 line)
+_Noreturn fn vex_crash_now(const char *file, u32 line)
 {
     vex_trap_emit(VEX_TRAP_SYSTEM_CRASH_EXPLICIT_SYSTEM_CRASH, file, (u32)(line), nullptr, nullptr);
 }
 
-bytes vex_str_len(string s)
+string vex_str_slice(VexArena *arena, string s, i64 start, i64 end, const char *file, u32 line)
 {
-    return s ? strlen(s) : 0u;
-}
-
-bool vex_str_eq(str a, str b)
-{
-    if (a == b) {
-        return true;
-    }
-    if (!a || !b) {
-        return false;
-    }
-    return strcmp(a, b) == 0;
-}
-
-string vex_str_slice(VexArena *arena, string s, i64 start, i64 end, string file, u32 line)
-{
-    bytes total = vex_str_len(s);
+    (void) arena;
+    bytes total = s.ptr ? s.len : 0u;
     if (start < 0 || end < start || (bytes) end > total) {
-        vex_trap_emit(VEX_TRAP_SLICE_BOUNDS_STRING_SUB_SLICE_RANGE_OUT, file, (u32)(line), s, nullptr);
+        vex_trap_emit(VEX_TRAP_SLICE_BOUNDS_STRING_SUB_SLICE_RANGE_OUT, file, (u32)(line), s.ptr, nullptr);
     }
-    if ((start < (i64) total && (((u8) s[start]) & 0xC0u) == 0x80u) ||
-        (end < (i64) total && (((u8) s[end]) & 0xC0u) == 0x80u)) {
-        vex_trap_emit(VEX_TRAP_UTF8_BOUND_CODEPOINT_SPLIT, file, (u32)(line), s, nullptr);
+    if ((start < (i64) total && (((u8) s.ptr[start]) & 0xC0u) == 0x80u) ||
+        (end < (i64) total && (((u8) s.ptr[end]) & 0xC0u) == 0x80u)) {
+        vex_trap_emit(VEX_TRAP_UTF8_BOUND_CODEPOINT_SPLIT, file, (u32)(line), s.ptr, nullptr);
     }
     bytes len = (bytes) (end - start);
-    utf8 *buf = (utf8*) vex_arena_alloc(arena, 0x0002u, len + 1u, nullptr);
-    if (len > 0u) {
-        memcpy(buf, s + start, len);
+    if (len == 0u) {
+        return VEX_STR_EMPTY;
     }
-    buf[len] = '\0';
-    return buf;
+    return vex_str_from_parts(s.ptr + start, len);
 }
 
 VexSlice_string vex_args_from_argv(VexArena *arena, i32 argc, char **argv)
@@ -972,7 +1111,7 @@ VexSlice_string vex_args_from_argv(VexArena *arena, i32 argc, char **argv)
     }
     string *arr = (string*) vex_arena_alloc(arena, 0x0003u, (bytes) argc * sizeof(string), nullptr);
     for (i32 i = 0; i < argc; i++) {
-        arr[i] = argv[i] ? argv[i] : "";
+        arr[i] = argv[i] ? vex_str_from_cstr(argv[i]) : VEX_STR_EMPTY;
     }
     out.ptr = arr;
     out.len = (bytes) argc;
@@ -1005,7 +1144,7 @@ void *vex_block_copy_raw(VexArena *arena, const void *srcPtr, bytes elemSize, by
     return dst;
 }
 
-void vex_checked_handle_live(u64 id, const void *ptr, string file, u32 line)
+void vex_checked_handle_live(u64 id, const void *ptr, const char *file, u32 line)
 {
     if (!ptr || ptr == VEX_FREED_SENTINEL || id == 0u) {
         vex_trap_emit(VEX_TRAP_HANDLE_FAULT_DEREFERENCE_NULL_FREED_CLASS_HANDLE, file, (u32)(line), ptr, nullptr);
@@ -1016,7 +1155,7 @@ void vex_checked_handle_live(u64 id, const void *ptr, string file, u32 line)
     }
 }
 
-void vex_checked_handle_field(u64 id, const void *ptr, u64 offset, u64 size, string file, u32 line)
+void vex_checked_handle_field(u64 id, const void *ptr, u64 offset, u64 size, const char *file, u32 line)
 {
     if (!ptr || ptr == VEX_FREED_SENTINEL || id == 0u) {
         vex_trap_emit(VEX_TRAP_HANDLE_FAULT_DEREFERENCE_NULL_FREED_CLASS_HANDLE, file, (u32)(line), ptr, nullptr);
@@ -1030,7 +1169,7 @@ void vex_checked_handle_field(u64 id, const void *ptr, u64 offset, u64 size, str
     }
 }
 
-bool vex_handle_truthy(u64 id, const void *ptr, string file, u32 line)
+bool vex_handle_truthy(u64 id, const void *ptr, const char *file, u32 line)
 {
     if (!ptr && id == 0u) {
         return false;
@@ -1045,13 +1184,13 @@ bool vex_handle_truthy(u64 id, const void *ptr, string file, u32 line)
     return true;
 }
 
-u64 vex_unbox_handle(VexAny val, const VexClass *expected, string file, u32 line)
+u64 vex_unbox_handle(VexAny val, const VexClass *expected, const char *file, u32 line)
 {
     if (!val.ptr) {
         return 0u;
     }
-    if (!val.cls || !expected || !(*val.cls).name || !(*expected).name ||
-        (val.cls != expected && strcmp((*val.cls).name, (*expected).name) != 0)) {
+    if (!val.cls || !expected || !(*val.cls).name.ptr || !(*expected).name.ptr ||
+        (val.cls != expected && !vex_str_eq((*val.cls).name, (*expected).name))) {
         vex_trap_emit(VEX_TRAP_TYPE_FAULT_CANNOT_UNBOX_ANY_INCOMPATIBLE_CLASS, file, (u32)(line), val.ptr, nullptr);
     }
     vex_checked_handle_live(val.id, val.ptr, file, line);
@@ -1081,9 +1220,9 @@ VexSlice_utf8 vex_os_path_separator(void)
 string vex_os_line_separator(void)
 {
 #if defined(_WIN32)
-    return "\r\n";
+    return VEX_STR_LIT("\r\n");
 #else
-    return "\n";
+    return VEX_STR_LIT("\n");
 #endif
 }
 
@@ -1099,7 +1238,13 @@ fn vex_console_print_strings(VexSlice_string args)
         if (i > 0u) {
             putchar(' ');
         }
-        fputs(args.ptr[i] ? args.ptr[i] : "null", stdout);
+        if (args.ptr[i].ptr) {
+            if (args.ptr[i].len > 0u) {
+                fwrite(args.ptr[i].ptr, 1u, args.ptr[i].len, stdout);
+            }
+        } else {
+            fputs("null", stdout);
+        }
     }
     putchar('\n');
 }
@@ -1108,7 +1253,7 @@ string vex_console_read_line(VexArena *arena)
 {
     char buf[4096];
     if (!fgets(buf, (int) sizeof(buf), stdin)) {
-        return "";
+        return VEX_STR_EMPTY;
     }
     bytes len = strlen(buf);
     while (len > 0u && (buf[len - 1u] == '\n' || buf[len - 1u] == '\r')) {
@@ -1119,7 +1264,7 @@ string vex_console_read_line(VexArena *arena)
         memcpy(out, buf, len);
     }
     out[len] = '\0';
-    return (string) out;
+    return vex_str_from_parts((const char*) out, len);
 }
 
 i32 vex_console_read_char(void)
@@ -1143,7 +1288,7 @@ fn vex_console_clear(void)
     fflush(stdout);
 }
 
-fn vex_console_warn_prefix(string file, u32 line)
+fn vex_console_warn_prefix(const char *file, u32 line)
 {
     fprintf(stderr, "\x1b[1;33m[VEX WARN %s:%u]\x1b[0m ", file ? file : "?", line);
 }
@@ -1233,28 +1378,28 @@ string vex_string_parse_color(VexArena *arena, VexColor c)
 string vex_sys_os_name(void)
 {
 #if defined(__APPLE__)
-    return "macos";
+    return VEX_STR_LIT("macos");
 #elif defined(_WIN32)
-    return "windows";
+    return VEX_STR_LIT("windows");
 #elif defined(__linux__)
-    return "linux";
+    return VEX_STR_LIT("linux");
 #elif defined(__FreeBSD__)
-    return "freebsd";
+    return VEX_STR_LIT("freebsd");
 #else
-    return "unknown";
+    return VEX_STR_LIT("unknown");
 #endif
 }
 
 string vex_sys_arch(void)
 {
 #if defined(__aarch64__) || defined(_M_ARM64)
-    return "arm64";
+    return VEX_STR_LIT("arm64");
 #elif defined(__x86_64__) || defined(_M_X64)
-    return "x86_64";
+    return VEX_STR_LIT("x86_64");
 #elif defined(__riscv)
-    return "riscv64";
+    return VEX_STR_LIT("riscv64");
 #else
-    return "unknown";
+    return VEX_STR_LIT("unknown");
 #endif
 }
 
@@ -1293,11 +1438,11 @@ i64 vex_sys_pid(void)
 
 string vex_sys_env(string name)
 {
-    if (!name) {
-        return "";
+    if (!name.ptr || name.len == 0u) {
+        return VEX_STR_EMPTY;
     }
-    const char *v = getenv(name);
-    return v ? v : "";
+    const char *v = getenv(vex_str_cstr(vex_ctx_temp(), name));
+    return v ? vex_str_from_cstr(v) : VEX_STR_EMPTY;
 }
 
 i64 vex_sys_time_millis(void)
@@ -1313,6 +1458,155 @@ i64 vex_sys_time_nanos(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (i64) ts.tv_sec * 1000000000LL + (i64) ts.tv_nsec;
 }
+
+#define VEX_SYNC_SPIN_LIMIT 40u
+
+static inline void vex_cpu_pause(void)
+{
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+    __asm__ __volatile__("pause" ::: "memory");
+#else
+    atomic_signal_fence(memory_order_seq_cst);
+#endif
+}
+
+#if defined(__APPLE__)
+
+void vex_sync_lock(VexSyncLock *lock)
+{
+    if (!lock) {
+        return;
+    }
+    if (os_unfair_lock_trylock(&(*lock).raw)) {
+        return;
+    }
+    for (u32 i = 0u; i < VEX_SYNC_SPIN_LIMIT; i = i + 1u) {
+        vex_cpu_pause();
+        if (os_unfair_lock_trylock(&(*lock).raw)) {
+            return;
+        }
+    }
+    os_unfair_lock_lock(&(*lock).raw);
+}
+
+void vex_sync_unlock(VexSyncLock *lock)
+{
+    if (!lock) {
+        return;
+    }
+    os_unfair_lock_unlock(&(*lock).raw);
+}
+
+#elif defined(_WIN32)
+
+void vex_sync_lock(VexSyncLock *lock)
+{
+    if (!lock) {
+        return;
+    }
+    SRWLOCK *srw = (SRWLOCK*) &(*lock).ptr;
+    if (TryAcquireSRWLockExclusive(srw)) {
+        return;
+    }
+    for (u32 i = 0u; i < VEX_SYNC_SPIN_LIMIT; i = i + 1u) {
+        vex_cpu_pause();
+        if (TryAcquireSRWLockExclusive(srw)) {
+            return;
+        }
+    }
+    AcquireSRWLockExclusive(srw);
+}
+
+void vex_sync_unlock(VexSyncLock *lock)
+{
+    if (!lock) {
+        return;
+    }
+    ReleaseSRWLockExclusive((SRWLOCK*) &(*lock).ptr);
+}
+
+#elif defined(__linux__)
+
+void vex_sync_lock(VexSyncLock *lock)
+{
+    if (!lock) {
+        return;
+    }
+    u32 expected = 0u;
+    if (atomic_compare_exchange_weak_explicit(&(*lock).state, &expected, 1u,
+                                              memory_order_acquire, memory_order_relaxed)) {
+        return;
+    }
+    for (u32 i = 0u; i < VEX_SYNC_SPIN_LIMIT; i = i + 1u) {
+        vex_cpu_pause();
+        u32 cur = atomic_load_explicit(&(*lock).state, memory_order_relaxed);
+        if (cur == 2u) {
+            break;
+        }
+        if (cur == 0u) {
+            expected = 0u;
+            if (atomic_compare_exchange_weak_explicit(&(*lock).state, &expected, 1u,
+                                                      memory_order_acquire, memory_order_relaxed)) {
+                return;
+            }
+        }
+    }
+    while (atomic_exchange_explicit(&(*lock).state, 2u, memory_order_acquire) != 0u) {
+        (void) syscall(SYS_futex, &(*lock).state, FUTEX_WAIT_PRIVATE, 2u, nullptr, nullptr, 0u);
+    }
+}
+
+void vex_sync_unlock(VexSyncLock *lock)
+{
+    if (!lock) {
+        return;
+    }
+    if (atomic_exchange_explicit(&(*lock).state, 0u, memory_order_release) == 2u) {
+        (void) syscall(SYS_futex, &(*lock).state, FUTEX_WAKE_PRIVATE, 1u, nullptr, nullptr, 0u);
+    }
+}
+
+#else
+
+void vex_sync_lock(VexSyncLock *lock)
+{
+    if (!lock) {
+        return;
+    }
+    u32 expected = 0u;
+    if (atomic_compare_exchange_weak_explicit(&(*lock).state, &expected, 1u,
+                                              memory_order_acquire, memory_order_relaxed)) {
+        return;
+    }
+    for (u32 i = 0u; i < VEX_SYNC_SPIN_LIMIT; i = i + 1u) {
+        vex_cpu_pause();
+        expected = 0u;
+        if (atomic_compare_exchange_weak_explicit(&(*lock).state, &expected, 1u,
+                                                  memory_order_acquire, memory_order_relaxed)) {
+            return;
+        }
+    }
+    for (;;) {
+        expected = 0u;
+        if (atomic_compare_exchange_weak_explicit(&(*lock).state, &expected, 1u,
+                                                  memory_order_acquire, memory_order_relaxed)) {
+            return;
+        }
+        sched_yield();
+    }
+}
+
+void vex_sync_unlock(VexSyncLock *lock)
+{
+    if (!lock) {
+        return;
+    }
+    atomic_store_explicit(&(*lock).state, 0u, memory_order_release);
+}
+
+#endif
 
 #define VEX_PAR_MAX_LANES 64u
 #define VEX_PAR_DEFAULT_LANES 4u
