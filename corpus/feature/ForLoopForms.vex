@@ -22,13 +22,18 @@ class ForLoopForms {
         u32 rem = 3;
         for (rem > 0) rem--;
 
-        u32[] arr = u32[3];
+        array<u32> arrBuf = Array(3);
+        u32[] arr = Array.view(arrBuf);
+        if (arr.len < 3) {
+            deconstruct(arrBuf);
+            return 1;
+        }
         arr[0] = 10;
         arr[1] = 20;
         arr[2] = 30;
         u32 total = 0;
         for (u32 v : arr) total += v;
-        deconstruct(arr);
+        deconstruct(arrBuf);
 
         for (u32 z = 0; z < 0; z++) sum += 99;
         for (u32 z = 0; z == 1; ) sum += 99;
@@ -53,8 +58,8 @@ class ForLoopForms {
         u32 sw = 0;
         switch (tag) {
             case 1: sw = 10;
-            case 2: ;
-            default: sw = 30;
+            case 2: sw = 20;
+            else: sw = 30;
         }
 
         Console.print("PASS ForLoopForms sum=", sum, " grid=", grid, " rem=", rem, " total=", total, " steps=", steps, " branch=", branch, " spin=", spin, " sw=", sw);
