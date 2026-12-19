@@ -53,18 +53,18 @@ typedef struct VexObjCClearColor {
 
 static inline u64 vex_objc_get_class(string name)
 {
-    if (!name) {
+    if (!name.ptr) {
         return 0u;
     }
-    return (u64) (uintptr_t) objc_getClass(name);
+    return (u64) (uintptr_t) objc_getClass(vex_str_cstr(vex_ctx_temp(), name));
 }
 
 static inline u64 vex_objc_sel(string name)
 {
-    if (!name) {
+    if (!name.ptr) {
         return 0u;
     }
-    return (u64) (uintptr_t) sel_registerName(name);
+    return (u64) (uintptr_t) sel_registerName(vex_str_cstr(vex_ctx_temp(), name));
 }
 
 static inline u64 vex_objc_pool_push(void)
@@ -105,7 +105,8 @@ static inline u64 vex_objc_ns_string(string utf8Str)
     SEL sel = sel_registerName("stringWithUTF8String:");
     typedef id (*VexObjCStrFn)(id, SEL, const char *);
     VexObjCStrFn call = (VexObjCStrFn) objc_msgSend;
-    return (u64) (uintptr_t) call((id) cls, sel, utf8Str ? utf8Str : "");
+    const char *cstr = utf8Str.ptr ? vex_str_cstr(vex_ctx_temp(), utf8Str) : "";
+    return (u64) (uintptr_t) call((id) cls, sel, cstr);
 }
 
 static inline u64 vex_objc_send0(u64 target, u64 sel)
