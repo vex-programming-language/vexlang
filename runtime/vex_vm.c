@@ -16,7 +16,7 @@ void vex_vm_set_source_compiler(VexVmCompileSourceFn srcFn,
     s_freeBytesFn = freeFn;
 }
 
-static fn vex_vm_set_last_error(VexVmThread *t, string msg)
+static fn vex_vm_set_last_error(VexVmThread *t, const char * msg)
 {
     if (!t) {
         return;
@@ -28,7 +28,7 @@ static fn vex_vm_set_last_error(VexVmThread *t, string msg)
     snprintf((*t).lastError, sizeof((*t).lastError), "%s", msg);
 }
 
-static string vex_vm_dup_cstr(VexArena *arena, string s)
+static const char * vex_vm_dup_cstr(VexArena *arena, const char * s)
 {
     if (!s || s[0] == '\0') {
         return "";
@@ -75,13 +75,13 @@ static void *vex_vm_arena_zalloc(VexArena *arena, bytes count, bytes elemSize)
     return ptr;
 }
 
-bool vex_vm_register_host_fn(VexVmThread *t, string name, VexVmHostCallback cb, void *ud)
+bool vex_vm_register_host_fn(VexVmThread *t, const char * name, VexVmHostCallback cb, void *ud)
 {
     if (!t || !name || name[0] == '\0' || !cb) {
         return false;
     }
     for (u32 i = 0u; i < (*t).hostFnCount; i++) {
-        if (vex_str_eq((*t).hostFns[i].name, name)) {
+        if (vex_cstr_eq((*t).hostFns[i].name, name)) {
             (*t).hostFns[i].cb = cb;
             (*t).hostFns[i].ud = ud;
             return true;
@@ -159,7 +159,7 @@ static u64 vex_vm_rd_u64(VexVmReader *rd)
     return v;
 }
 
-static string vex_vm_rd_str(VexVmReader *rd, bytes *outLen)
+static const char * vex_vm_rd_str(VexVmReader *rd, bytes *outLen)
 {
     if (outLen) {
         *outLen = 0u;
@@ -182,10 +182,10 @@ static string vex_vm_rd_str(VexVmReader *rd, bytes *outLen)
     if (outLen) {
         *outLen = (bytes) n;
     }
-    return (string) buf;
+    return (const char *) buf;
 }
 
-static string vex_vm_name_str(const VexVmUnit *unit, u16 idx)
+static const char * vex_vm_name_str(const VexVmUnit *unit, u16 idx)
 {
     if (!unit || (u32) idx >= (*unit).nameCount || !(*unit).names[idx].text) {
         return "";
@@ -193,51 +193,51 @@ static string vex_vm_name_str(const VexVmUnit *unit, u16 idx)
     return (*unit).names[idx].text;
 }
 
-static bool vex_vm_is_float_type(string t)
+static bool vex_vm_is_float_type(const char * t)
 {
     if (!t || t[0] == '\0') {
         return false;
     }
-    return vex_str_eq(t, "f64") || vex_str_eq(t, "f32") ||
-           vex_str_eq(t, "f16") || vex_str_eq(t, "b16");
+    return vex_cstr_eq(t, "f64") || vex_cstr_eq(t, "f32") ||
+           vex_cstr_eq(t, "f16") || vex_cstr_eq(t, "b16");
 }
 
-static bool vex_vm_is_unsigned_type(string t)
+static bool vex_vm_is_unsigned_type(const char * t)
 {
     if (!t || t[0] == '\0') {
         return false;
     }
-    return vex_str_eq(t, "u8") || vex_str_eq(t, "u16") ||
-           vex_str_eq(t, "u32") || vex_str_eq(t, "u64") ||
-           vex_str_eq(t, "u128") || vex_str_eq(t, "bytes") ||
-           vex_str_eq(t, "bit1") || vex_str_eq(t, "bit2") ||
-           vex_str_eq(t, "bit4") || vex_str_eq(t, "bit8") ||
-           vex_str_eq(t, "bit16") || vex_str_eq(t, "bit32") ||
-           vex_str_eq(t, "bit64") || vex_str_eq(t, "rgba8");
+    return vex_cstr_eq(t, "u8") || vex_cstr_eq(t, "u16") ||
+           vex_cstr_eq(t, "u32") || vex_cstr_eq(t, "u64") ||
+           vex_cstr_eq(t, "u128") || vex_cstr_eq(t, "bytes") ||
+           vex_cstr_eq(t, "bit1") || vex_cstr_eq(t, "bit2") ||
+           vex_cstr_eq(t, "bit4") || vex_cstr_eq(t, "bit8") ||
+           vex_cstr_eq(t, "bit16") || vex_cstr_eq(t, "bit32") ||
+           vex_cstr_eq(t, "bit64") || vex_cstr_eq(t, "rgba8");
 }
 
-static bool vex_vm_is_fix64_type(string t)
+static bool vex_vm_is_fix64_type(const char * t)
 {
-    return t && vex_str_eq(t, "fix64");
+    return t && vex_cstr_eq(t, "fix64");
 }
 
-static bool vex_vm_is_bool_type(string t)
-{
-    if (!t || t[0] == '\0') {
-        return false;
-    }
-    return vex_str_eq(t, "bool");
-}
-
-static bool vex_vm_is_string_type(string t)
+static bool vex_vm_is_bool_type(const char * t)
 {
     if (!t || t[0] == '\0') {
         return false;
     }
-    return vex_str_eq(t, "string") || vex_str_eq(t, "str");
+    return vex_cstr_eq(t, "bool");
 }
 
-static string vex_vm_reg_type_name(const VexVmUnit *unit, const VexVmMethod *cm, u16 reg)
+static bool vex_vm_is_string_type(const char * t)
+{
+    if (!t || t[0] == '\0') {
+        return false;
+    }
+    return vex_cstr_eq(t, "string") || vex_cstr_eq(t, "str");
+}
+
+static const char * vex_vm_reg_type_name(const VexVmUnit *unit, const VexVmMethod *cm, u16 reg)
 {
     if (!unit || !cm || reg >= (*cm).regCount || !(*cm).regTypes) {
         return "";
@@ -287,8 +287,8 @@ static u64 vex_vm_f64_to_bits(f64 v)
 
 static f64 vex_vm_val_as_f64(const VexVmUnit *unit, const VexVmMethod *cm, u16 reg, VexVmVal v)
 {
-    string tn = vex_vm_reg_type_name(unit, cm, reg);
-    if (vex_str_eq(tn, "f32")) {
+    const char * tn = vex_vm_reg_type_name(unit, cm, reg);
+    if (vex_cstr_eq(tn, "f32")) {
         return (f64) v.f;
     }
     if (vex_vm_is_float_type(tn)) {
@@ -315,17 +315,20 @@ static i64 vex_vm_i64_wrap_mul(i64 a, i64 b)
     return (i64) ((u64) a * (u64) b);
 }
 
-static bool vex_vm_str_eq_ci(string a, string b)
+static bool vex_vm_str_eq_ci(VexString a, VexString b)
 {
-    if (!a) {
-        a = "";
+    if (a.len != b.len) {
+        return false;
     }
-    if (!b) {
-        b = "";
+    if (a.len == 0u || a.ptr == b.ptr) {
+        return true;
     }
-    while (*a != '\0' && *b != '\0') {
-        u8 ca = (u8) *a;
-        u8 cb = (u8) *b;
+    if (!a.ptr || !b.ptr) {
+        return false;
+    }
+    for (bytes i = 0u; i < a.len; i = i + 1u) {
+        u8 ca = (u8) a.ptr[i];
+        u8 cb = (u8) b.ptr[i];
         if (ca >= 'A' && ca <= 'Z') {
             ca = (u8) (ca + ('a' - 'A'));
         }
@@ -335,13 +338,11 @@ static bool vex_vm_str_eq_ci(string a, string b)
         if (ca != cb) {
             return false;
         }
-        a = a + 1;
-        b = b + 1;
     }
-    return *a == *b;
+    return true;
 }
 
-bool vex_vm_check_cap_gate(VexVmThread *t, u64 requiredCaps, string scope)
+bool vex_vm_check_cap_gate(VexVmThread *t, u64 requiredCaps, const char * scope)
 {
     if (vex_cap_allows((*t).caps, requiredCaps)) {
         return true;
@@ -357,43 +358,46 @@ bool vex_vm_check_cap_gate(VexVmThread *t, u64 requiredCaps, string scope)
     return false;
 }
 
-const VexVmMethod *vex_vm_find_method(const VexVmUnit *unit, string name)
+const VexVmMethod *vex_vm_find_method(const VexVmUnit *unit, const char * name)
 {
     if (!unit || !name) {
         return nullptr;
     }
     for (u32 i = 0u; i < (*unit).methodCount; i++) {
-        string mn = vex_vm_name_str(unit, (*unit).methods[i].nameIdx);
-        if (vex_str_eq(mn, name)) {
+        const char * mn = vex_vm_name_str(unit, (*unit).methods[i].nameIdx);
+        if (vex_cstr_eq(mn, name)) {
             return &(*unit).methods[i];
         }
     }
     return nullptr;
 }
 
-static bytes vex_vm_type_size_bytes(string t, bool isSlice)
+static bytes vex_vm_type_size_bytes(const char * t, bool isSlice)
 {
     if (isSlice) {
         return sizeof(VexVmSliceVal);
     }
-    if (vex_str_eq(t, "i8") || vex_str_eq(t, "u8") || vex_str_eq(t, "bool") ||
-        vex_str_eq(t, "utf8") || vex_str_eq(t, "bit1") || vex_str_eq(t, "bit2") ||
-        vex_str_eq(t, "bit4") || vex_str_eq(t, "bit8")) {
+    if (vex_cstr_eq(t, "i8") || vex_cstr_eq(t, "u8") || vex_cstr_eq(t, "bool") ||
+        vex_cstr_eq(t, "utf8") || vex_cstr_eq(t, "bit1") || vex_cstr_eq(t, "bit2") ||
+        vex_cstr_eq(t, "bit4") || vex_cstr_eq(t, "bit8")) {
         return 1u;
     }
-    if (vex_str_eq(t, "i16") || vex_str_eq(t, "u16") || vex_str_eq(t, "f16") ||
-        vex_str_eq(t, "b16") || vex_str_eq(t, "bit16")) {
+    if (vex_cstr_eq(t, "i16") || vex_cstr_eq(t, "u16") || vex_cstr_eq(t, "f16") ||
+        vex_cstr_eq(t, "b16") || vex_cstr_eq(t, "bit16")) {
         return 2u;
     }
-    if (vex_str_eq(t, "i32") || vex_str_eq(t, "u32") || vex_str_eq(t, "f32") ||
-        vex_str_eq(t, "rgba8") || vex_str_eq(t, "bit32")) {
+    if (vex_cstr_eq(t, "i32") || vex_cstr_eq(t, "u32") || vex_cstr_eq(t, "f32") ||
+        vex_cstr_eq(t, "rgba8") || vex_cstr_eq(t, "bit32")) {
         return 4u;
     }
-    if (vex_str_eq(t, "color") || vex_str_eq(t, "VexColor") ||
-        vex_str_eq(t, "i128") || vex_str_eq(t, "u128")) {
+    if (vex_cstr_eq(t, "string") || vex_cstr_eq(t, "str")) {
+        return sizeof(VexString);
+    }
+    if (vex_cstr_eq(t, "color") || vex_cstr_eq(t, "VexColor") ||
+        vex_cstr_eq(t, "i128") || vex_cstr_eq(t, "u128")) {
         return 16u;
     }
-    if (vex_str_eq(t, "any") || vex_str_eq(t, "VexAny")) {
+    if (vex_cstr_eq(t, "any") || vex_cstr_eq(t, "VexAny")) {
         return sizeof(VexAny);
     }
     return 8u;
@@ -451,8 +455,8 @@ static u8 vex_vm_verify_kind(const VexVmUnit *unit, const VexVmMethod *cm, u16 r
     if ((fl & VEX_CREG_SECURE) != 0u || (fl & VEX_CREG_TRANSIENT) != 0u) {
         return 6u;
     }
-    string tn = vex_vm_name_str(unit, (*cm).regTypes[reg].typeIdx);
-    if (!tn || tn[0] == '\0' || vex_str_eq(tn, "void") || vex_str_eq(tn, "fn")) {
+    const char * tn = vex_vm_name_str(unit, (*cm).regTypes[reg].typeIdx);
+    if (!tn || tn[0] == '\0' || vex_cstr_eq(tn, "void") || vex_cstr_eq(tn, "fn")) {
         return 0u;
     }
     if (vex_vm_is_float_type(tn)) {
@@ -461,22 +465,25 @@ static u8 vex_vm_verify_kind(const VexVmUnit *unit, const VexVmMethod *cm, u16 r
     if (vex_vm_is_string_type(tn)) {
         return 2u;
     }
-    if (vex_vm_is_unsigned_type(tn) || vex_vm_is_bool_type(tn) || vex_str_eq(tn, "utf8")) {
+    if (vex_vm_is_unsigned_type(tn) || vex_vm_is_bool_type(tn) || vex_cstr_eq(tn, "utf8")) {
         return 1u;
     }
-    if (vex_str_eq(tn, "i8") || vex_str_eq(tn, "i16") || vex_str_eq(tn, "i32") ||
-        vex_str_eq(tn, "i64") || vex_str_eq(tn, "i128") || vex_str_eq(tn, "char") ||
-        vex_str_eq(tn, "enum") || vex_str_eq(tn, "fix64") || vex_str_eq(tn, "fix128")) {
+    if (vex_cstr_eq(tn, "i8") || vex_cstr_eq(tn, "i16") || vex_cstr_eq(tn, "i32") ||
+        vex_cstr_eq(tn, "i64") || vex_cstr_eq(tn, "i128") || vex_cstr_eq(tn, "char") ||
+        vex_cstr_eq(tn, "enum") || vex_cstr_eq(tn, "fix64") || vex_cstr_eq(tn, "fix128")) {
         return 0u;
     }
-    if (vex_str_eq(tn, "color") || vex_str_eq(tn, "any") ||
-        vex_str_eq(tn, "vec2f") || vex_str_eq(tn, "vec3f") || vex_str_eq(tn, "vec4f") ||
-        vex_str_eq(tn, "vec2d") || vex_str_eq(tn, "vec3d") || vex_str_eq(tn, "vec4d") ||
-        vex_str_eq(tn, "vec2i") || vex_str_eq(tn, "vec3i") || vex_str_eq(tn, "vec4i") ||
-        vex_str_eq(tn, "vec2u") || vex_str_eq(tn, "vec3u") || vex_str_eq(tn, "vec4u") ||
-        vex_str_eq(tn, "vec2q") || vex_str_eq(tn, "vec3q") || vex_str_eq(tn, "vec4q") ||
-        vex_str_eq(tn, "mat2f") || vex_str_eq(tn, "mat3f") || vex_str_eq(tn, "mat4f") ||
-        vex_str_eq(tn, "mat2d") || vex_str_eq(tn, "mat3d") || vex_str_eq(tn, "mat4d")) {
+    if (vex_cstr_eq(tn, "range")) {
+        return 4u;
+    }
+    if (vex_cstr_eq(tn, "color") || vex_cstr_eq(tn, "any") ||
+        vex_cstr_eq(tn, "vec2f") || vex_cstr_eq(tn, "vec3f") || vex_cstr_eq(tn, "vec4f") ||
+        vex_cstr_eq(tn, "vec2d") || vex_cstr_eq(tn, "vec3d") || vex_cstr_eq(tn, "vec4d") ||
+        vex_cstr_eq(tn, "vec2i") || vex_cstr_eq(tn, "vec3i") || vex_cstr_eq(tn, "vec4i") ||
+        vex_cstr_eq(tn, "vec2u") || vex_cstr_eq(tn, "vec3u") || vex_cstr_eq(tn, "vec4u") ||
+        vex_cstr_eq(tn, "vec2q") || vex_cstr_eq(tn, "vec3q") || vex_cstr_eq(tn, "vec4q") ||
+        vex_cstr_eq(tn, "mat2f") || vex_cstr_eq(tn, "mat3f") || vex_cstr_eq(tn, "mat4f") ||
+        vex_cstr_eq(tn, "mat2d") || vex_cstr_eq(tn, "mat3d") || vex_cstr_eq(tn, "mat4d")) {
         return 7u;
     }
     return 5u;
@@ -487,7 +494,7 @@ static bool vex_vm_reg_ok(const VexVmMethod *cm, u16 reg)
     return reg < (*cm).regCount;
 }
 
-static bool vex_vm_validate_method(VexVmUnit *unit, VexVmMethod *cm, string source)
+static bool vex_vm_validate_method(VexVmUnit *unit, VexVmMethod *cm, const char * source)
 {
     if ((u32) (*cm).nameIdx >= (*unit).nameCount || (u32) (*cm).retTypeIdx >= (*unit).nameCount) {
         fprintf(stderr, "error: [VEX-VM]: invalid method name/type index in '%s'\n", source);
@@ -694,6 +701,30 @@ static bool vex_vm_validate_method(VexVmUnit *unit, VexVmMethod *cm, string sour
                 }
                 break;
 
+            case VEX_OP_RANGE_MAKE_VAL:
+                if (!vex_vm_reg_ok(cm, (*ins).dst) || !vex_vm_reg_ok(cm, (*ins).a) ||
+                    !vex_vm_reg_ok(cm, (*ins).b)) {
+                    fprintf(stderr, "error: [VEX-VM]: invalid RANGE_MAKE operand at pc=%u in '%s'\n", k, source);
+                    return false;
+                }
+                break;
+
+            case VEX_OP_RANGE_START_VAL:
+            case VEX_OP_RANGE_END_VAL:
+                if (!vex_vm_reg_ok(cm, (*ins).dst) || !vex_vm_reg_ok(cm, (*ins).a)) {
+                    fprintf(stderr, "error: [VEX-VM]: invalid RANGE_START/END operand at pc=%u in '%s'\n", k, source);
+                    return false;
+                }
+                break;
+
+            case VEX_OP_BIT_WINDOW_VAL:
+                if (!vex_vm_reg_ok(cm, (*ins).dst) || !vex_vm_reg_ok(cm, (*ins).a) ||
+                    !vex_vm_reg_ok(cm, (*ins).b) || !vex_vm_reg_ok(cm, (*ins).c)) {
+                    fprintf(stderr, "error: [VEX-VM]: invalid BIT_WINDOW operand at pc=%u in '%s'\n", k, source);
+                    return false;
+                }
+                break;
+
             case VEX_OP_GET_MODVAR_VAL:
                 if (!vex_vm_reg_ok(cm, (*ins).dst) || (u32) (*ins).a >= (*unit).modVarCount) {
                     fprintf(stderr, "error: [VEX-VM]: invalid GET_MODVAR at pc=%u in '%s'\n", k, source);
@@ -844,7 +875,7 @@ fn vex_vm_strip_proof_flags(VexVmUnit *unit)
     (*unit).trustedProofs = false;
 }
 
-bool vex_vm_apply_trust_policy(VexVmUnit *unit, string source, bool isDynamic,
+bool vex_vm_apply_trust_policy(VexVmUnit *unit, const char * source, bool isDynamic,
                                bool forceUntrusted, bool requireSigned,
                                const u8 trustKeys[][32], u32 trustKeyCount)
 {
@@ -939,7 +970,7 @@ static bool vex_vm_skip_docs(VexVmReader *rd, const VexVmUnit *unit)
     return !(*rd).hadError;
 }
 
-bool vex_vm_load_bytes(VexArena *arena, const u8 *data, bytes len, string source, VexVmUnit *out)
+bool vex_vm_load_bytes(VexArena *arena, const u8 *data, bytes len, const char * source, VexVmUnit *out)
 {
     if (!arena || !data || !out) {
         return false;
@@ -1364,7 +1395,7 @@ bool vex_vm_load_bytes(VexArena *arena, const u8 *data, bytes len, string source
  * @param out   receives populated VexVmUnit
  * @return true when valid and loaded cleanly
  */
-bool vex_vm_load_file(VexArena *arena, string path, VexVmUnit *out)
+bool vex_vm_load_file(VexArena *arena, const char * path, VexVmUnit *out)
 {
     if (!arena || !path || !out) {
         return false;
@@ -1406,7 +1437,7 @@ bool vex_vm_load_file(VexArena *arena, string path, VexVmUnit *out)
  * @param unit   loaded VexVmUnit
  * @param source diagnostic source tag
  */
-fn vex_vm_thread_init(VexVmThread *t, VexArena *arena, VexCapContext *caps, VexVmUnit *unit, string source)
+fn vex_vm_thread_init(VexVmThread *t, VexArena *arena, VexCapContext *caps, VexVmUnit *unit, const char * source)
 {
     memset(t, 0, sizeof(VexVmThread));
     (*t).arena = arena;
@@ -1418,11 +1449,21 @@ fn vex_vm_thread_init(VexVmThread *t, VexArena *arena, VexCapContext *caps, VexV
     (*t).maxDepth = VEX_VM_MAX_DEPTH;
 }
 
+static const char * vex_vm_cstr(VexArena *arena, VexString s)
+{
+    if (!s.ptr || s.len == 0u) {
+        return "";
+    }
+    return vex_str_cstr(arena, s);
+}
+
 fn vex_vm_exec_print_val(const VexVmUnit *unit, const VexVmMethod *cm, u16 reg, VexVmVal v)
 {
-    string tn = vex_vm_reg_type_name(unit, cm, reg);
+    const char * tn = vex_vm_reg_type_name(unit, cm, reg);
     if (vex_vm_is_string_type(tn)) {
-        fputs(v.s ? v.s : "", stdout);
+        if (v.str.ptr && v.str.len > 0u) {
+            fwrite(v.str.ptr, 1u, v.str.len, stdout);
+        }
     } else if (vex_vm_is_bool_type(tn)) {
         fputs(v.b ? "true" : "false", stdout);
     } else if (vex_vm_is_fix64_type(tn)) {
@@ -1440,51 +1481,51 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
                          const VexVmVal *regs, const u16 *argRegHints,
                          const VexVmVal *args, u16 argc, VexVmVal *outDst)
 {
-    string objName = vex_vm_name_str((*t).unit, (*ins).a);
-    string methName = vex_vm_name_str((*t).unit, (*ins).b);
+    const char * objName = vex_vm_name_str((*t).unit, (*ins).a);
+    const char * methName = vex_vm_name_str((*t).unit, (*ins).b);
     memset(outDst, 0, sizeof(VexVmVal));
 
-    if (vex_str_eq(objName, "Relational")) {
-        if (vex_str_eq(methName, "define") && argc >= 2u) {
-            string key = args[0].s ? args[0].s : "";
+    if (vex_cstr_eq(objName, "Relational")) {
+        if (vex_cstr_eq(methName, "define") && argc >= 2u) {
+            const char * key = vex_vm_cstr((*t).arena, args[0].str);
             (*outDst).b = vex_rel_define(key, args[1].u, "");
             return true;
         }
-        if (vex_str_eq(methName, "get") && argc >= 1u) {
-            string key = args[0].s ? args[0].s : "";
+        if (vex_cstr_eq(methName, "get") && argc >= 1u) {
+            const char * key = vex_vm_cstr((*t).arena, args[0].str);
             (*outDst).u = vex_rel_get(key);
             return true;
         }
-        if (vex_str_eq(methName, "set") && argc >= 2u) {
-            string key = args[0].s ? args[0].s : "";
+        if (vex_cstr_eq(methName, "set") && argc >= 2u) {
+            const char * key = vex_vm_cstr((*t).arena, args[0].str);
             (*outDst).b = vex_rel_set(key, args[1].u);
             return true;
         }
-        if (vex_str_eq(methName, "has") && argc >= 1u) {
-            string key = args[0].s ? args[0].s : "";
+        if (vex_cstr_eq(methName, "has") && argc >= 1u) {
+            const char * key = vex_vm_cstr((*t).arena, args[0].str);
             (*outDst).b = vex_rel_has(key);
             return true;
         }
-        if (vex_str_eq(methName, "fields") && argc >= 1u) {
-            string tn = args[0].s ? args[0].s : "";
-            (*outDst).s = vex_rel_fields(tn);
+        if (vex_cstr_eq(methName, "fields") && argc >= 1u) {
+            const char * tn = vex_vm_cstr((*t).arena, args[0].str);
+            (*outDst).str = vex_str_from_cstr(vex_rel_fields(tn));
             return true;
         }
         return true;
     }
 
-    if (vex_str_eq(objName, "Console")) {
+    if (vex_cstr_eq(objName, "Console")) {
         if (!vex_vm_check_cap_gate(t, VEX_CAP_IO, "Console")) {
             return false;
         }
-        bool isPrintln = vex_str_eq(methName, "println") || vex_str_eq(methName, "print");
-        if (vex_str_eq(methName, "write") || isPrintln) {
+        bool isPrintln = vex_cstr_eq(methName, "println") || vex_cstr_eq(methName, "print");
+        if (vex_cstr_eq(methName, "write") || isPrintln) {
             for (u16 i = 0u; i < argc; i++) {
-                u16 areg = 0u;
                 (void) regs;
                 (void) cm;
-                (void) areg;
-                fputs(args[i].s ? args[i].s : "", stdout);
+                if (args[i].str.ptr && args[i].str.len > 0u) {
+                    fwrite(args[i].str.ptr, 1u, args[i].str.len, stdout);
+                }
             }
             if (isPrintln) {
                 fputc('\n', stdout);
@@ -1492,78 +1533,80 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             fflush(stdout);
             return true;
         }
-        if (vex_str_eq(methName, "flush")) {
+        if (vex_cstr_eq(methName, "flush")) {
             vex_console_flush();
             return true;
         }
-        if (vex_str_eq(methName, "readLine")) {
-            (*outDst).s = vex_console_read_line((*t).arena);
+        if (vex_cstr_eq(methName, "readLine")) {
+            (*outDst).str = vex_console_read_line((*t).arena);
             return true;
         }
-        if (vex_str_eq(methName, "isTty")) {
+        if (vex_cstr_eq(methName, "isTty")) {
             (*outDst).b = vex_console_is_tty();
             return true;
         }
         return true;
     }
 
-    if (vex_str_eq(objName, "System")) {
+    if (vex_cstr_eq(objName, "System")) {
         if (!vex_vm_check_cap_gate(t, VEX_CAP_SYS, "System")) {
             return false;
         }
-        if (vex_str_eq(methName, "osName")) {
-            (*outDst).s = vex_cap_sys_os_name((*t).caps);
+        if (vex_cstr_eq(methName, "osName")) {
+            (*outDst).str = vex_str_from_cstr(vex_cap_sys_os_name((*t).caps));
             return true;
         }
-        if (vex_str_eq(methName, "arch")) {
-            (*outDst).s = vex_cap_sys_arch((*t).caps);
+        if (vex_cstr_eq(methName, "arch")) {
+            (*outDst).str = vex_str_from_cstr(vex_cap_sys_arch((*t).caps));
             return true;
         }
-        if (vex_str_eq(methName, "cpuCount")) {
+        if (vex_cstr_eq(methName, "cpuCount")) {
             (*outDst).u = (u64) vex_cap_sys_cpu_count((*t).caps);
             return true;
         }
-        if (vex_str_eq(methName, "pageSize")) {
+        if (vex_cstr_eq(methName, "pageSize")) {
             (*outDst).u = (u64) vex_cap_sys_page_size((*t).caps);
             return true;
         }
-        if (vex_str_eq(methName, "nanoTime") || vex_str_eq(methName, "timeNanos")) {
+        if (vex_cstr_eq(methName, "nanoTime") || vex_cstr_eq(methName, "timeNanos")) {
             (*outDst).i = vex_cap_sys_nano_time((*t).caps);
             return true;
         }
-        if (vex_str_eq(methName, "currentTimeMillis") || vex_str_eq(methName, "timeMillis") ||
-            vex_str_eq(methName, "millis")) {
+        if (vex_cstr_eq(methName, "currentTimeMillis") || vex_cstr_eq(methName, "timeMillis") ||
+            vex_cstr_eq(methName, "millis")) {
             (*outDst).i = vex_cap_sys_millis((*t).caps);
             return true;
         }
-        if (vex_str_eq(methName, "env") || vex_str_eq(methName, "getEnv")) {
-            string key = argc > 0u ? args[0].s : "";
-            (*outDst).s = vex_cap_sys_env((*t).caps, key);
+        if (vex_cstr_eq(methName, "env") || vex_cstr_eq(methName, "getEnv")) {
+            const char * key = argc > 0u ? vex_vm_cstr((*t).arena, args[0].str) : "";
+            (*outDst).str = vex_str_from_cstr(vex_cap_sys_env((*t).caps, key));
             return true;
         }
-        if (vex_str_eq(methName, "hasGpu") || vex_str_eq(methName, "hasRaytracing")) {
+        if (vex_cstr_eq(methName, "hasGpu") || vex_cstr_eq(methName, "hasRaytracing")) {
             VexCapGpuProbe probe;
             memset(&probe, 0, sizeof(probe));
             bool ok = vex_cap_sys_probe_gpu((*t).caps, &probe);
             if (!ok) {
                 (*outDst).b = false;
-            } else if (vex_str_eq(methName, "hasRaytracing")) {
+            } else if (vex_cstr_eq(methName, "hasRaytracing")) {
                 (*outDst).b = probe.hasRayTracing;
             } else {
                 (*outDst).b = probe.hasGpu;
             }
             return true;
         }
-        if (vex_str_eq(methName, "crash")) {
-            string msg = argc > 0u && args[0].s ? args[0].s : "explicit System.crash";
-            string locFile = (*t).sourceTag;
+        if (vex_cstr_eq(methName, "crash")) {
+            const char * msg = (argc > 0u && args[0].str.ptr)
+                                   ? vex_vm_cstr((*t).arena, args[0].str)
+                                   : "explicit System.crash";
+            const char * locFile = (*t).sourceTag;
             u32 locLine = 1u;
             vex_vm_method_loc((*t).unit, cm, (*t).curPc, (*t).sourceTag, &locFile, &locLine, nullptr);
             vex_trap_emit_msg(VEX_TRAP_SYSTEM_CRASH_EXPLICIT_SYSTEM_CRASH_INVARIANT_FAILURE,
                               locFile, locLine, msg, nullptr, (*t).arena);
             return false;
         }
-        if (vex_str_eq(methName, "exit")) {
+        if (vex_cstr_eq(methName, "exit")) {
             (*t).trapped = true;
             (*t).exitCode = argc > 0u ? (i32) args[0].i : 0;
             return false;
@@ -1571,68 +1614,61 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
         return true;
     }
 
-    if (vex_str_eq(objName, "String")) {
-        if (vex_str_eq(methName, "equals")) {
-            string a = argc > 0u ? args[0].s : "";
-            string b = argc > 1u ? args[1].s : "";
+    if (vex_cstr_eq(objName, "String")) {
+        if (vex_cstr_eq(methName, "equals")) {
+            VexString a = argc > 0u ? args[0].str : VEX_STR_EMPTY;
+            VexString b = argc > 1u ? args[1].str : VEX_STR_EMPTY;
             (*outDst).b = vex_str_eq(a, b);
             return true;
         }
-        if (vex_str_eq(methName, "equalsIgnoreCase")) {
-            string a = argc > 0u ? args[0].s : "";
-            string b = argc > 1u ? args[1].s : "";
+        if (vex_cstr_eq(methName, "equalsIgnoreCase")) {
+            VexString a = argc > 0u ? args[0].str : VEX_STR_EMPTY;
+            VexString b = argc > 1u ? args[1].str : VEX_STR_EMPTY;
             (*outDst).b = vex_vm_str_eq_ci(a, b);
             return true;
         }
-        if (vex_str_eq(methName, "len") || vex_str_eq(methName, "length")) {
-            string a = argc > 0u ? args[0].s : "";
-            (*outDst).u = (u64) vex_str_len(a);
+        if (vex_cstr_eq(methName, "len") || vex_cstr_eq(methName, "length")) {
+            (*outDst).u = argc > 0u ? (u64) args[0].str.len : 0u;
             return true;
         }
-        if (vex_str_eq(methName, "hasText")) {
-            string a = argc > 0u ? args[0].s : nullptr;
-            (*outDst).b = (a != nullptr && a[0] != '\0');
-            return true;
-        }
-        if (vex_str_eq(methName, "startsWith")) {
-            string s = argc > 0u ? args[0].s : nullptr;
-            string p = argc > 1u ? args[1].s : nullptr;
-            if (!s || !p) {
-                (*outDst).b = false;
-                return true;
+        if (vex_cstr_eq(methName, "hasText")) {
+            VexString a = argc > 0u ? args[0].str : VEX_STR_EMPTY;
+            bool found = false;
+            if (a.ptr) {
+                for (bytes i = 0u; i < a.len; i = i + 1u) {
+                    u8 ch = (u8) a.ptr[i];
+                    if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r') {
+                        found = true;
+                        break;
+                    }
+                }
             }
-            bytes pl = vex_str_len(p);
-            bytes sl = vex_str_len(s);
-            (*outDst).b = (pl <= sl && memcmp(s, p, pl) == 0);
+            (*outDst).b = found;
             return true;
         }
-        if (vex_str_eq(methName, "endsWith")) {
-            string s = argc > 0u ? args[0].s : nullptr;
-            string p = argc > 1u ? args[1].s : nullptr;
-            if (!s || !p) {
-                (*outDst).b = false;
-                return true;
-            }
-            bytes pl = vex_str_len(p);
-            bytes sl = vex_str_len(s);
-            (*outDst).b = (pl <= sl && memcmp(s + (sl - pl), p, pl) == 0);
+        if (vex_cstr_eq(methName, "startsWith")) {
+            VexString s = argc > 0u ? args[0].str : VEX_STR_EMPTY;
+            VexString p = argc > 1u ? args[1].str : VEX_STR_EMPTY;
+            (*outDst).b = p.len == 0u || (s.len >= p.len && s.ptr && p.ptr && memcmp(s.ptr, p.ptr, p.len) == 0);
             return true;
         }
-        if (vex_str_eq(methName, "contains")) {
-            string s = argc > 0u ? args[0].s : nullptr;
-            string p = argc > 1u ? args[1].s : nullptr;
-            if (!s || !p) {
-                (*outDst).b = false;
-                return true;
-            }
-            (*outDst).b = (strstr(s, p) != nullptr);
+        if (vex_cstr_eq(methName, "endsWith")) {
+            VexString s = argc > 0u ? args[0].str : VEX_STR_EMPTY;
+            VexString p = argc > 1u ? args[1].str : VEX_STR_EMPTY;
+            (*outDst).b = p.len == 0u || (s.len >= p.len && s.ptr && p.ptr && memcmp(s.ptr + (s.len - p.len), p.ptr, p.len) == 0);
+            return true;
+        }
+        if (vex_cstr_eq(methName, "contains")) {
+            VexString s = argc > 0u ? args[0].str : VEX_STR_EMPTY;
+            VexString p = argc > 1u ? args[1].str : VEX_STR_EMPTY;
+            (*outDst).b = vex_str_contains(s, p);
             return true;
         }
         return true;
     }
 
-    if (vex_str_eq(objName, "Object")) {
-        if (vex_str_eq(methName, "isNull")) {
+    if (vex_cstr_eq(objName, "Object")) {
+        if (vex_cstr_eq(methName, "isNull")) {
             if (argc == 0u) {
                 (*outDst).b = true;
                 return true;
@@ -1640,17 +1676,17 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             u16 hreg = argRegHints ? argRegHints[0] : 0u;
             bool isSl = (cm && hreg < (*cm).regCount && (*cm).regTypes &&
                          ((*cm).regTypes[hreg].flags & VEX_CREG_SLICE) != 0u);
-            string rt = vex_vm_reg_type_name((*t).unit, cm, hreg);
+            const char * rt = vex_vm_reg_type_name((*t).unit, cm, hreg);
             if (isSl) {
                 (*outDst).b = (args[0].slice.ptr == nullptr);
-            } else if (vex_str_eq(rt, "string")) {
-                (*outDst).b = (args[0].s == nullptr);
-            } else if (vex_str_eq(rt, "any")) {
+            } else if (vex_cstr_eq(rt, "string")) {
+                (*outDst).b = (args[0].str.ptr == nullptr);
+            } else if (vex_cstr_eq(rt, "any")) {
                 (*outDst).b = (args[0].anyVal.ptr == nullptr);
             } else if (rt[0] != '\0' && !vex_vm_is_float_type(rt) && !vex_vm_is_unsigned_type(rt) &&
-                       !vex_vm_is_bool_type(rt) && !vex_str_eq(rt, "i8") && !vex_str_eq(rt, "i16") &&
-                       !vex_str_eq(rt, "i32") && !vex_str_eq(rt, "i64") &&
-                       !vex_str_eq(rt, "void") && !vex_str_eq(rt, "fn")) {
+                       !vex_vm_is_bool_type(rt) && !vex_cstr_eq(rt, "i8") && !vex_cstr_eq(rt, "i16") &&
+                       !vex_cstr_eq(rt, "i32") && !vex_cstr_eq(rt, "i64") &&
+                       !vex_cstr_eq(rt, "void") && !vex_cstr_eq(rt, "fn")) {
                 (*outDst).b = (args[0].handle.ptr == nullptr || args[0].handle.id == 0u);
             } else {
                 (*outDst).b = (args[0].u == 0u);
@@ -1660,16 +1696,16 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
         return true;
     }
 
-    if (vex_str_eq(objName, "UTF8")) {
-        if (vex_str_eq(methName, "toString") && argc > 0u) {
+    if (vex_cstr_eq(objName, "UTF8")) {
+        if (vex_cstr_eq(methName, "toString") && argc > 0u) {
             VexSlice_utf8 sl;
             sl.ptr = (utf8 *) args[0].slice.ptr;
             sl.len = args[0].slice.len;
-            (*outDst).s = vex_utf8_to_string((*t).arena, sl);
+            (*outDst).str = vex_utf8_to_string((*t).arena, sl);
             return true;
         }
-        if (vex_str_eq(methName, "fromString") && argc > 0u) {
-            VexSlice_utf8 sl = vex_utf8_from_string((*t).arena, args[0].s);
+        if (vex_cstr_eq(methName, "fromString") && argc > 0u) {
+            VexSlice_utf8 sl = vex_utf8_from_string((*t).arena, args[0].str);
             (*outDst).slice.ptr = sl.ptr;
             (*outDst).slice.len = sl.len;
             return true;
@@ -1677,37 +1713,37 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
         u8 ch = argc > 0u ? (u8) args[0].u : 0u;
         bool isAlpha = ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'));
         bool isDigit = (ch >= '0' && ch <= '9');
-        if (vex_str_eq(methName, "isAlpha")) {
+        if (vex_cstr_eq(methName, "isAlpha")) {
             (*outDst).b = isAlpha;
             return true;
         }
-        if (vex_str_eq(methName, "isDigit")) {
+        if (vex_cstr_eq(methName, "isDigit")) {
             (*outDst).b = isDigit;
             return true;
         }
-        if (vex_str_eq(methName, "isHex")) {
+        if (vex_cstr_eq(methName, "isHex")) {
             (*outDst).b = isDigit || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
             return true;
         }
-        if (vex_str_eq(methName, "isSpace")) {
+        if (vex_cstr_eq(methName, "isSpace")) {
             (*outDst).b = (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r');
             return true;
         }
-        if (vex_str_eq(methName, "isIdentStart")) {
+        if (vex_cstr_eq(methName, "isIdentStart")) {
             (*outDst).b = isAlpha || ch == '_';
             return true;
         }
-        if (vex_str_eq(methName, "isIdentPart")) {
+        if (vex_cstr_eq(methName, "isIdentPart")) {
             (*outDst).b = isAlpha || isDigit || ch == '_';
             return true;
         }
         return true;
     }
 
-    if (vex_str_eq(objName, "Array")) {
-        if (vex_str_eq(methName, "has") && argc >= 2u) {
+    if (vex_cstr_eq(objName, "Array")) {
+        if (vex_cstr_eq(methName, "has") && argc >= 2u) {
             u16 hreg = argRegHints ? argRegHints[0] : 0u;
-            string et = "";
+            const char * et = "";
             if (cm && hreg < (*cm).regCount && (*cm).regTypes) {
                 et = vex_vm_name_str((*t).unit, (*cm).regTypes[hreg].elemTypeIdx);
             }
@@ -1716,15 +1752,15 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
                 (*outDst).b = false;
                 return true;
             }
-            if (vex_str_eq(et, "string")) {
-                const string *sp = (const string *) args[0].slice.ptr;
+            if (vex_cstr_eq(et, "string")) {
+                const VexString *sp = (const VexString *) args[0].slice.ptr;
                 for (bytes i = 0u; i < n; i++) {
-                    if (vex_str_eq(sp[i], args[1].s)) {
+                    if (vex_str_eq(sp[i], args[1].str)) {
                         (*outDst).b = true;
                         return true;
                     }
                 }
-            } else if (vex_str_eq(et, "i32") || vex_str_eq(et, "u32")) {
+            } else if (vex_cstr_eq(et, "i32") || vex_cstr_eq(et, "u32")) {
                 const u32 *up = (const u32 *) args[0].slice.ptr;
                 u32 target = (u32) args[1].u;
                 for (bytes i = 0u; i < n; i++) {
@@ -1748,12 +1784,12 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
         return true;
     }
 
-    if (vex_str_eq(objName, "Struct")) {
-        if (vex_str_eq(methName, "pairCount") && argc >= 1u) {
+    if (vex_cstr_eq(objName, "Struct")) {
+        if (vex_cstr_eq(methName, "pairCount") && argc >= 1u) {
             (*outDst).u = (u64) (args[0].slice.len / 2u);
             return true;
         }
-        if (vex_str_eq(methName, "leftAt") && argc >= 2u) {
+        if (vex_cstr_eq(methName, "leftAt") && argc >= 2u) {
             bytes idx = (bytes) args[1].u * 2u;
             if (!args[0].slice.ptr || idx >= args[0].slice.len) {
                 (*outDst).i = -1;
@@ -1762,7 +1798,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             }
             return true;
         }
-        if (vex_str_eq(methName, "rightAt") && argc >= 2u) {
+        if (vex_cstr_eq(methName, "rightAt") && argc >= 2u) {
             bytes idx = (bytes) args[1].u * 2u + 1u;
             if (!args[0].slice.ptr || idx >= args[0].slice.len) {
                 (*outDst).i = -1;
@@ -1771,19 +1807,19 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             }
             return true;
         }
-        if (vex_str_eq(methName, "hasLeft") && argc >= 2u) {
+        if (vex_cstr_eq(methName, "hasLeft") && argc >= 2u) {
             bytes idx = (bytes) args[1].u * 2u;
             (*outDst).b = (args[0].slice.ptr != nullptr && idx < args[0].slice.len &&
                            ((const i64 *) args[0].slice.ptr)[idx] >= 0);
             return true;
         }
-        if (vex_str_eq(methName, "hasRight") && argc >= 2u) {
+        if (vex_cstr_eq(methName, "hasRight") && argc >= 2u) {
             bytes idx = (bytes) args[1].u * 2u + 1u;
             (*outDst).b = (args[0].slice.ptr != nullptr && idx < args[0].slice.len &&
                            ((const i64 *) args[0].slice.ptr)[idx] >= 0);
             return true;
         }
-        if (vex_str_eq(methName, "groupCount") && argc >= 2u) {
+        if (vex_cstr_eq(methName, "groupCount") && argc >= 2u) {
             bytes cnt = 0u;
             if (args[0].slice.ptr) {
                 const i64 *kp = (const i64 *) args[0].slice.ptr;
@@ -1796,7 +1832,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             (*outDst).u = (u64) cnt;
             return true;
         }
-        if (vex_str_eq(methName, "distinctCount") && argc >= 1u) {
+        if (vex_cstr_eq(methName, "distinctCount") && argc >= 1u) {
             bytes cnt = 0u;
             if (args[0].slice.ptr) {
                 const i64 *kp = (const i64 *) args[0].slice.ptr;
@@ -1818,35 +1854,35 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             return true;
         }
         if (argc >= 2u &&
-            (vex_str_eq(methName, "join") || vex_str_eq(methName, "innerJoin") ||
-             vex_str_eq(methName, "leftJoin") || vex_str_eq(methName, "rightJoin") ||
-             vex_str_eq(methName, "fullJoin") || vex_str_eq(methName, "semiJoin") ||
-             vex_str_eq(methName, "antiJoin"))) {
+            (vex_cstr_eq(methName, "join") || vex_cstr_eq(methName, "innerJoin") ||
+             vex_cstr_eq(methName, "leftJoin") || vex_cstr_eq(methName, "rightJoin") ||
+             vex_cstr_eq(methName, "fullJoin") || vex_cstr_eq(methName, "semiJoin") ||
+             vex_cstr_eq(methName, "antiJoin"))) {
             u16 hreg = argRegHints ? argRegHints[0] : 0u;
-            string et = "";
+            const char * et = "";
             if (cm && hreg < (*cm).regCount && (*cm).regTypes) {
                 et = vex_vm_name_str((*t).unit, (*cm).regTypes[hreg].elemTypeIdx);
             }
-            bool isStr = vex_str_eq(et, "string");
+            bool isStr = vex_cstr_eq(et, "string");
             bytes ln = args[0].slice.ptr ? args[0].slice.len : 0u;
             bytes rn = args[1].slice.ptr ? args[1].slice.len : 0u;
             const i64 *li = (const i64 *) args[0].slice.ptr;
             const i64 *ri = (const i64 *) args[1].slice.ptr;
-            const string *ls = (const string *) args[0].slice.ptr;
-            const string *rs = (const string *) args[1].slice.ptr;
+            const char *const *ls = (const char *const *) args[0].slice.ptr;
+            const char *const *rs = (const char *const *) args[1].slice.ptr;
 
-            bool isSemi = vex_str_eq(methName, "semiJoin");
-            bool isAnti = vex_str_eq(methName, "antiJoin");
-            bool isLeft = vex_str_eq(methName, "leftJoin");
-            bool isRight = vex_str_eq(methName, "rightJoin");
-            bool isFull = vex_str_eq(methName, "fullJoin");
+            bool isSemi = vex_cstr_eq(methName, "semiJoin");
+            bool isAnti = vex_cstr_eq(methName, "antiJoin");
+            bool isLeft = vex_cstr_eq(methName, "leftJoin");
+            bool isRight = vex_cstr_eq(methName, "rightJoin");
+            bool isFull = vex_cstr_eq(methName, "fullJoin");
 
             bytes outLen = 0u;
             if (isSemi || isAnti) {
                 for (bytes i = 0u; i < ln; i++) {
                     bool hit = false;
                     for (bytes j = 0u; j < rn; j++) {
-                        bool eq = isStr ? vex_str_eq(ls[i], rs[j]) : (li[i] == ri[j]);
+                        bool eq = isStr ? vex_cstr_eq(ls[i], rs[j]) : (li[i] == ri[j]);
                         if (eq) {
                             hit = true;
                             break;
@@ -1861,7 +1897,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
                 for (bytes i = 0u; i < ln && out && pos < outLen; i++) {
                     bool hit = false;
                     for (bytes j = 0u; j < rn; j++) {
-                        bool eq = isStr ? vex_str_eq(ls[i], rs[j]) : (li[i] == ri[j]);
+                        bool eq = isStr ? vex_cstr_eq(ls[i], rs[j]) : (li[i] == ri[j]);
                         if (eq) {
                             hit = true;
                             break;
@@ -1882,7 +1918,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
                 for (bytes j = 0u; j < rn; j++) {
                     bool matched = false;
                     for (bytes i = 0u; i < ln; i++) {
-                        bool eq = isStr ? vex_str_eq(ls[i], rs[j]) : (li[i] == ri[j]);
+                        bool eq = isStr ? vex_cstr_eq(ls[i], rs[j]) : (li[i] == ri[j]);
                         if (eq) {
                             pairs = pairs + 1u;
                             matched = true;
@@ -1896,7 +1932,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
                 for (bytes i = 0u; i < ln; i++) {
                     bool matched = false;
                     for (bytes j = 0u; j < rn; j++) {
-                        bool eq = isStr ? vex_str_eq(ls[i], rs[j]) : (li[i] == ri[j]);
+                        bool eq = isStr ? vex_cstr_eq(ls[i], rs[j]) : (li[i] == ri[j]);
                         if (eq) {
                             pairs = pairs + 1u;
                             matched = true;
@@ -1910,7 +1946,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
                     for (bytes j = 0u; j < rn; j++) {
                         bool matched = false;
                         for (bytes i = 0u; i < ln; i++) {
-                            bool eq = isStr ? vex_str_eq(ls[i], rs[j]) : (li[i] == ri[j]);
+                            bool eq = isStr ? vex_cstr_eq(ls[i], rs[j]) : (li[i] == ri[j]);
                             if (eq) {
                                 matched = true;
                                 break;
@@ -1929,7 +1965,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
                 for (bytes j = 0u; j < rn && out; j++) {
                     bool matched = false;
                     for (bytes i = 0u; i < ln; i++) {
-                        bool eq = isStr ? vex_str_eq(ls[i], rs[j]) : (li[i] == ri[j]);
+                        bool eq = isStr ? vex_cstr_eq(ls[i], rs[j]) : (li[i] == ri[j]);
                         if (eq && pos + 1u < outLen) {
                             out[pos] = (i64) i;
                             out[pos + 1u] = (i64) j;
@@ -1947,7 +1983,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
                 for (bytes i = 0u; i < ln && out; i++) {
                     bool matched = false;
                     for (bytes j = 0u; j < rn; j++) {
-                        bool eq = isStr ? vex_str_eq(ls[i], rs[j]) : (li[i] == ri[j]);
+                        bool eq = isStr ? vex_cstr_eq(ls[i], rs[j]) : (li[i] == ri[j]);
                         if (eq && pos + 1u < outLen) {
                             out[pos] = (i64) i;
                             out[pos + 1u] = (i64) j;
@@ -1965,7 +2001,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
                     for (bytes j = 0u; j < rn; j++) {
                         bool matched = false;
                         for (bytes i = 0u; i < ln; i++) {
-                            bool eq = isStr ? vex_str_eq(ls[i], rs[j]) : (li[i] == ri[j]);
+                            bool eq = isStr ? vex_cstr_eq(ls[i], rs[j]) : (li[i] == ri[j]);
                             if (eq) {
                                 matched = true;
                                 break;
@@ -1986,12 +2022,12 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
         return true;
     }
 
-    if (vex_str_eq(objName, "Compiler") && vex_str_eq(methName, "lastError")) {
-        (*outDst).s = vex_vm_dup_cstr((*t).arena, (*t).lastError);
+    if (vex_cstr_eq(objName, "Compiler") && vex_cstr_eq(methName, "lastError")) {
+        (*outDst).str = vex_str_from_cstr(vex_vm_dup_cstr((*t).arena, (*t).lastError));
         return true;
     }
 
-    if (vex_str_eq(objName, "Compiler") && vex_str_eq(methName, "unload")) {
+    if (vex_cstr_eq(objName, "Compiler") && vex_cstr_eq(methName, "unload")) {
         (*outDst).b = false;
         if (argc < 1u || args[0].handle.id == 0u || !(*t).dynMods) {
             return true;
@@ -2020,10 +2056,10 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
         return true;
     }
 
-    if (vex_str_eq(objName, "Compiler") &&
-        (vex_str_eq(methName, "loadSource") || vex_str_eq(methName, "loadFile"))) {
-        bool isSource = vex_str_eq(methName, "loadSource");
-        if (argc < 1u || !args[0].s) {
+    if (vex_cstr_eq(objName, "Compiler") &&
+        (vex_cstr_eq(methName, "loadSource") || vex_cstr_eq(methName, "loadFile"))) {
+        bool isSource = vex_cstr_eq(methName, "loadSource");
+        if (argc < 1u || !args[0].str.ptr) {
             vex_vm_set_last_error(t, isSource ? "Compiler.loadSource requires non-null source"
                                               : "Compiler.loadFile requires non-null path");
             return true;
@@ -2039,16 +2075,17 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
                 return true;
             }
         }
+        const char * arg0Cstr = vex_vm_cstr((*t).arena, args[0].str);
         uint8_t *rawBytes = nullptr;
         size_t rawLen = 0u;
         char errBuf[512];
         errBuf[0] = '\0';
         bool compiled = false;
         if (isSource) {
-            compiled = s_compileSourceFn(args[0].s, strlen(args[0].s), "Script.vex", false,
+            compiled = s_compileSourceFn(args[0].str.ptr, args[0].str.len, "Script.vex", false,
                                          &rawBytes, &rawLen, errBuf, sizeof(errBuf));
         } else {
-            compiled = s_compileFileFn(args[0].s, false,
+            compiled = s_compileFileFn(arg0Cstr, false,
                                        &rawBytes, &rawLen, errBuf, sizeof(errBuf));
         }
         if (!compiled || !rawBytes || rawLen == 0u) {
@@ -2067,7 +2104,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             return true;
         }
         VexVmUnit *du = (VexVmUnit *) vex_vm_arena_zalloc(modArena, 1u, sizeof(VexVmUnit));
-        string srcLabel = isSource ? "Script.vex" : args[0].s;
+        const char * srcLabel = isSource ? "Script.vex" : arg0Cstr;
         bool loaded = (du != nullptr) && vex_vm_load_bytes(modArena, rawBytes, (bytes) rawLen, srcLabel, du);
         if (s_freeBytesFn) {
             s_freeBytesFn(rawBytes);
@@ -2144,17 +2181,18 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
         return true;
     }
 
-    if (vex_str_eq(objName, "Compiler") &&
-        (vex_str_eq(methName, "load") || vex_str_eq(methName, "loadUntrusted") ||
-         vex_str_eq(methName, "loadTrusted"))) {
-        bool isForceUntrusted = vex_str_eq(methName, "loadUntrusted");
-        bool isLoadTrusted = vex_str_eq(methName, "loadTrusted");
-        if (argc < 1u || !args[0].s || args[0].s[0] == '\0') {
+    if (vex_cstr_eq(objName, "Compiler") &&
+        (vex_cstr_eq(methName, "load") || vex_cstr_eq(methName, "loadUntrusted") ||
+         vex_cstr_eq(methName, "loadTrusted"))) {
+        bool isForceUntrusted = vex_cstr_eq(methName, "loadUntrusted");
+        bool isLoadTrusted = vex_cstr_eq(methName, "loadTrusted");
+        if (argc < 1u || !args[0].str.ptr || args[0].str.len == 0u) {
             return true;
         }
+        const char * modPath = vex_vm_cstr((*t).arena, args[0].str);
         u8 pinnedKey[32];
         if (isLoadTrusted) {
-            if (argc < 2u || !args[1].s || !vex_crypto_load_key32(args[1].s, pinnedKey)) {
+            if (argc < 2u || !args[1].str.ptr || !vex_crypto_load_key32(vex_vm_cstr((*t).arena, args[1].str), pinnedKey)) {
                 return true;
             }
         }
@@ -2163,7 +2201,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             return true;
         }
         VexVmUnit *du = (VexVmUnit *) vex_vm_arena_zalloc(modArena, 1u, sizeof(VexVmUnit));
-        if (!du || !vex_vm_load_file(modArena, args[0].s, du)) {
+        if (!du || !vex_vm_load_file(modArena, modPath, du)) {
             vex_arena_destroy(modArena);
             return true;
         }
@@ -2171,7 +2209,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             if (!(*du).hasSignature || !(*du).sigValid ||
                 memcmp((*du).signerPubKey, pinnedKey, 32u) != 0) {
                 fprintf(stderr, "error: [VEX-SIG]: '%s' failed pinned Ed25519 verification in Compiler.loadTrusted\n",
-                        args[0].s);
+                        modPath);
                 vex_arena_destroy(modArena);
                 return true;
             }
@@ -2180,7 +2218,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
                 vex_vm_strip_proof_flags(du);
             }
         } else {
-            bool allowed = vex_vm_apply_trust_policy(du, args[0].s, true,
+            bool allowed = vex_vm_apply_trust_policy(du, modPath, true,
                                                      (*t).forceUntrusted || isForceUntrusted,
                                                      (*t).requireSigned,
                                                      (*t).trustKeys, (*t).trustKeyCount);
@@ -2250,7 +2288,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
         return true;
     }
 
-    if (vex_str_eq(objName, "Class")) {
+    if (vex_cstr_eq(objName, "Class")) {
         if (argc < 1u || !args[0].handle.ptr) {
             return true;
         }
@@ -2265,16 +2303,16 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
         if (!validUnit) {
             return true;
         }
-        if (vex_str_eq(methName, "name")) {
-            (*outDst).s = (*du).className ? (*du).className : "";
+        if (vex_cstr_eq(methName, "name")) {
+            (*outDst).str = vex_str_from_cstr((*du).className ? (*du).className : "");
             return true;
         }
-        if (vex_str_eq(methName, "hasAnnotation")) {
-            if (argc >= 2u && args[1].s) {
+        if (vex_cstr_eq(methName, "hasAnnotation")) {
+            if (argc >= 2u && args[1].str.ptr) {
                 for (u32 i = 0u; i < (*du).annotCount; i++) {
                     const VexVmAnnot *ae = &(*du).annots[i];
                     if ((*ae).targetKind == 0u && (*ae).retention == 2u &&
-                        vex_str_eq(vex_vm_name_str(du, (*ae).nameIdx), args[1].s)) {
+                        vex_str_eq(vex_str_from_cstr(vex_vm_name_str(du, (*ae).nameIdx)), args[1].str)) {
                         (*outDst).b = true;
                         break;
                     }
@@ -2282,7 +2320,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             }
             return true;
         }
-        if (vex_str_eq(methName, "annotationCount")) {
+        if (vex_cstr_eq(methName, "annotationCount")) {
             u64 cnt = 0u;
             for (u32 i = 0u; i < (*du).annotCount; i++) {
                 if ((*du).annots[i].targetKind == 0u && (*du).annots[i].retention == 2u) {
@@ -2292,8 +2330,8 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             (*outDst).u = cnt;
             return true;
         }
-        if (vex_str_eq(methName, "annotationName")) {
-            (*outDst).s = "";
+        if (vex_cstr_eq(methName, "annotationName")) {
+            (*outDst).str = VEX_STR_EMPTY;
             if (argc >= 2u) {
                 u64 want = (u64) args[1].i;
                 u64 cur = 0u;
@@ -2301,7 +2339,7 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
                     const VexVmAnnot *ae = &(*du).annots[i];
                     if ((*ae).targetKind == 0u && (*ae).retention == 2u) {
                         if (cur == want) {
-                            (*outDst).s = vex_vm_name_str(du, (*ae).nameIdx);
+                            (*outDst).str = vex_str_from_cstr(vex_vm_name_str(du, (*ae).nameIdx));
                             break;
                         }
                         cur = cur + 1u;
@@ -2310,16 +2348,16 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             }
             return true;
         }
-        if (vex_str_eq(methName, "annotationArg")) {
-            (*outDst).s = "";
-            if (argc >= 3u && args[1].s && args[2].i >= 0) {
+        if (vex_cstr_eq(methName, "annotationArg")) {
+            (*outDst).str = VEX_STR_EMPTY;
+            if (argc >= 3u && args[1].str.ptr && args[2].i >= 0) {
                 u64 argIdx = (u64) args[2].i;
                 for (u32 i = 0u; i < (*du).annotCount; i++) {
                     const VexVmAnnot *ae = &(*du).annots[i];
                     if ((*ae).targetKind == 0u && (*ae).retention == 2u &&
-                        vex_str_eq(vex_vm_name_str(du, (*ae).nameIdx), args[1].s)) {
+                        vex_str_eq(vex_str_from_cstr(vex_vm_name_str(du, (*ae).nameIdx)), args[1].str)) {
                         if (argIdx < (u64) (*ae).argCount && (*ae).argStrIdx) {
-                            (*outDst).s = vex_vm_name_str(du, (*ae).argStrIdx[argIdx]);
+                            (*outDst).str = vex_str_from_cstr(vex_vm_name_str(du, (*ae).argStrIdx[argIdx]));
                         }
                         break;
                     }
@@ -2327,15 +2365,15 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             }
             return true;
         }
-        if (vex_str_eq(methName, "fieldHasAnnotation")) {
-            if (argc >= 3u && args[1].s && args[2].s) {
+        if (vex_cstr_eq(methName, "fieldHasAnnotation")) {
+            if (argc >= 3u && args[1].str.ptr && args[2].str.ptr) {
                 for (u32 fi = 0u; fi < (*du).fieldCount; fi++) {
-                    if (vex_str_eq(vex_vm_name_str(du, (*du).fields[fi].nameIdx), args[1].s)) {
+                    if (vex_str_eq(vex_str_from_cstr(vex_vm_name_str(du, (*du).fields[fi].nameIdx)), args[1].str)) {
                         for (u32 i = 0u; i < (*du).annotCount; i++) {
                             const VexVmAnnot *ae = &(*du).annots[i];
                             if ((*ae).targetKind == 1u && (*ae).targetIdx == (u16) fi &&
                                 (*ae).retention == 2u &&
-                                vex_str_eq(vex_vm_name_str(du, (*ae).nameIdx), args[2].s)) {
+                                vex_str_eq(vex_str_from_cstr(vex_vm_name_str(du, (*ae).nameIdx)), args[2].str)) {
                                 (*outDst).b = true;
                                 break;
                             }
@@ -2346,19 +2384,19 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             }
             return true;
         }
-        if (vex_str_eq(methName, "fieldAnnotationArg")) {
-            (*outDst).s = "";
-            if (argc >= 4u && args[1].s && args[2].s && args[3].i >= 0) {
+        if (vex_cstr_eq(methName, "fieldAnnotationArg")) {
+            (*outDst).str = VEX_STR_EMPTY;
+            if (argc >= 4u && args[1].str.ptr && args[2].str.ptr && args[3].i >= 0) {
                 u64 argIdx = (u64) args[3].i;
                 for (u32 fi = 0u; fi < (*du).fieldCount; fi++) {
-                    if (vex_str_eq(vex_vm_name_str(du, (*du).fields[fi].nameIdx), args[1].s)) {
+                    if (vex_str_eq(vex_str_from_cstr(vex_vm_name_str(du, (*du).fields[fi].nameIdx)), args[1].str)) {
                         for (u32 i = 0u; i < (*du).annotCount; i++) {
                             const VexVmAnnot *ae = &(*du).annots[i];
                             if ((*ae).targetKind == 1u && (*ae).targetIdx == (u16) fi &&
                                 (*ae).retention == 2u &&
-                                vex_str_eq(vex_vm_name_str(du, (*ae).nameIdx), args[2].s)) {
+                                vex_str_eq(vex_str_from_cstr(vex_vm_name_str(du, (*ae).nameIdx)), args[2].str)) {
                                 if (argIdx < (u64) (*ae).argCount && (*ae).argStrIdx) {
-                                    (*outDst).s = vex_vm_name_str(du, (*ae).argStrIdx[argIdx]);
+                                    (*outDst).str = vex_str_from_cstr(vex_vm_name_str(du, (*ae).argStrIdx[argIdx]));
                                 }
                                 break;
                             }
@@ -2369,15 +2407,15 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             }
             return true;
         }
-        if (vex_str_eq(methName, "methodHasAnnotation")) {
-            if (argc >= 3u && args[1].s && args[2].s) {
+        if (vex_cstr_eq(methName, "methodHasAnnotation")) {
+            if (argc >= 3u && args[1].str.ptr && args[2].str.ptr) {
                 for (u32 mi = 0u; mi < (*du).methodCount; mi++) {
-                    if (vex_str_eq(vex_vm_name_str(du, (*du).methods[mi].nameIdx), args[1].s)) {
+                    if (vex_str_eq(vex_str_from_cstr(vex_vm_name_str(du, (*du).methods[mi].nameIdx)), args[1].str)) {
                         for (u32 i = 0u; i < (*du).annotCount; i++) {
                             const VexVmAnnot *ae = &(*du).annots[i];
                             if ((*ae).targetKind == 2u && (*ae).targetIdx == (u16) mi &&
                                 (*ae).retention == 2u &&
-                                vex_str_eq(vex_vm_name_str(du, (*ae).nameIdx), args[2].s)) {
+                                vex_str_eq(vex_str_from_cstr(vex_vm_name_str(du, (*ae).nameIdx)), args[2].str)) {
                                 (*outDst).b = true;
                                 break;
                             }
@@ -2388,19 +2426,19 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             }
             return true;
         }
-        if (vex_str_eq(methName, "methodAnnotationArg")) {
-            (*outDst).s = "";
-            if (argc >= 4u && args[1].s && args[2].s && args[3].i >= 0) {
+        if (vex_cstr_eq(methName, "methodAnnotationArg")) {
+            (*outDst).str = VEX_STR_EMPTY;
+            if (argc >= 4u && args[1].str.ptr && args[2].str.ptr && args[3].i >= 0) {
                 u64 argIdx = (u64) args[3].i;
                 for (u32 mi = 0u; mi < (*du).methodCount; mi++) {
-                    if (vex_str_eq(vex_vm_name_str(du, (*du).methods[mi].nameIdx), args[1].s)) {
+                    if (vex_str_eq(vex_str_from_cstr(vex_vm_name_str(du, (*du).methods[mi].nameIdx)), args[1].str)) {
                         for (u32 i = 0u; i < (*du).annotCount; i++) {
                             const VexVmAnnot *ae = &(*du).annots[i];
                             if ((*ae).targetKind == 2u && (*ae).targetIdx == (u16) mi &&
                                 (*ae).retention == 2u &&
-                                vex_str_eq(vex_vm_name_str(du, (*ae).nameIdx), args[2].s)) {
+                                vex_str_eq(vex_str_from_cstr(vex_vm_name_str(du, (*ae).nameIdx)), args[2].str)) {
                                 if (argIdx < (u64) (*ae).argCount && (*ae).argStrIdx) {
-                                    (*outDst).s = vex_vm_name_str(du, (*ae).argStrIdx[argIdx]);
+                                    (*outDst).str = vex_str_from_cstr(vex_vm_name_str(du, (*ae).argStrIdx[argIdx]));
                                 }
                                 break;
                             }
@@ -2414,8 +2452,8 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
         return true;
     }
 
-    if (vex_str_eq(objName, "Function") && vex_str_eq(methName, "get")) {
-        if (argc < 2u || args[0].handle.id == 0u || !args[1].s) {
+    if (vex_cstr_eq(objName, "Function") && vex_cstr_eq(methName, "get")) {
+        if (argc < 2u || args[0].handle.id == 0u || !args[1].str.ptr) {
             return true;
         }
         u32 slot = (u32) (args[0].handle.id - 1u);
@@ -2428,8 +2466,8 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             if (((*m).flags & VEX_CFN_EXPORT) == 0u) {
                 continue;
             }
-            string mname = vex_vm_name_str(du, (*m).nameIdx);
-            if (vex_str_eq(mname, args[1].s)) {
+            const char * mname = vex_vm_name_str(du, (*m).nameIdx);
+            if (vex_str_eq(vex_str_from_cstr(mname), args[1].str)) {
                 (*outDst).u = (((u64) (slot + 1u)) << 32u) | (u64) (mi + 1u);
                 return true;
             }
@@ -2576,10 +2614,10 @@ bool vex_vm_exec_cap(VexVmThread *t, const VexVmInstr *ins,
 
     switch (capOp) {
         case VEX_CAP_OP_SYS_OS_NAME:
-            (*outDst).s = vex_cap_sys_os_name((*t).caps);
+            (*outDst).str = vex_str_from_cstr(vex_cap_sys_os_name((*t).caps));
             return true;
         case VEX_CAP_OP_SYS_ARCH:
-            (*outDst).s = vex_cap_sys_arch((*t).caps);
+            (*outDst).str = vex_str_from_cstr(vex_cap_sys_arch((*t).caps));
             return true;
         case VEX_CAP_OP_SYS_CPU_COUNT:
             (*outDst).u = (u64) vex_cap_sys_cpu_count((*t).caps);
@@ -2594,8 +2632,8 @@ bool vex_vm_exec_cap(VexVmThread *t, const VexVmInstr *ins,
             (*outDst).i = vex_cap_sys_millis((*t).caps);
             return true;
         case VEX_CAP_OP_SYS_ENV: {
-            string name = argc > 0u ? args[0].s : "";
-            (*outDst).s = vex_cap_sys_env((*t).caps, name);
+            const char * name = argc > 0u ? vex_vm_cstr((*t).arena, args[0].str) : "";
+            (*outDst).str = vex_str_from_cstr(vex_cap_sys_env((*t).caps, name));
             return true;
         }
         case VEX_CAP_OP_SYS_HAS_GPU: {
@@ -2611,19 +2649,19 @@ bool vex_vm_exec_cap(VexVmThread *t, const VexVmInstr *ins,
             return true;
         }
         case VEX_CAP_OP_IO_FILE_EXISTS: {
-            string path = argc > 0u ? args[0].s : "";
+            const char * path = argc > 0u ? vex_vm_cstr((*t).arena, args[0].str) : "";
             (*outDst).b = vex_cap_io_file_exists((*t).caps, path);
             return true;
         }
         case VEX_CAP_OP_IO_FILE_READ_ALL: {
-            string path = argc > 0u ? args[0].s : "";
+            const char * path = argc > 0u ? vex_vm_cstr((*t).arena, args[0].str) : "";
             VexSlice_u8 sl = vex_cap_io_file_read_all((*t).caps, (*t).arena, path);
             (*outDst).slice.ptr = sl.ptr;
             (*outDst).slice.len = sl.len;
             return true;
         }
         case VEX_CAP_OP_IO_FILE_WRITE_ALL: {
-            string path = argc > 0u ? args[0].s : "";
+            const char * path = argc > 0u ? vex_vm_cstr((*t).arena, args[0].str) : "";
             VexSlice_u8 src;
             src.ptr = argc > 1u ? (u8 *) args[1].slice.ptr : nullptr;
             src.len = argc > 1u ? args[1].slice.len : 0u;
@@ -2637,13 +2675,21 @@ bool vex_vm_exec_cap(VexVmThread *t, const VexVmInstr *ins,
             vex_cap_thread_sleep_ms((*t).caps, argc > 0u ? args[0].u : 0u);
             return true;
         case VEX_CAP_OP_IO_PROC_SPAWN: {
-            string exePath = argc > 0u ? args[0].s : "";
-            VexSlice_string procArgs;
-            procArgs.ptr = argc > 1u ? (string *) args[1].slice.ptr : nullptr;
-            procArgs.len = argc > 1u ? args[1].slice.len : 0u;
+            const char * exePath = argc > 0u ? vex_vm_cstr((*t).arena, args[0].str) : "";
+            const VexString *procArgs = argc > 1u ? (const VexString *) args[1].slice.ptr : nullptr;
+            bytes procArgLen = argc > 1u ? args[1].slice.len : 0u;
+            const char **cArgs = nullptr;
+            if (procArgs && procArgLen > 0u) {
+                cArgs = (const char **) vex_vm_arena_zalloc((*t).arena, procArgLen, sizeof(const char *));
+                if (cArgs) {
+                    for (bytes pi = 0u; pi < procArgLen; pi++) {
+                        cArgs[pi] = vex_vm_cstr((*t).arena, procArgs[pi]);
+                    }
+                }
+            }
             bool captureStdout = argc > 2u ? args[2].b : false;
             bool pipeStdin = argc > 3u ? args[3].b : false;
-            (*outDst).u = vex_cap_proc_spawn((*t).caps, exePath, procArgs, captureStdout, pipeStdin);
+            (*outDst).u = vex_cap_proc_spawn((*t).caps, exePath, (const char *const *) cArgs, procArgLen, captureStdout, pipeStdin);
             return true;
         }
         case VEX_CAP_OP_IO_PROC_READ: {
@@ -2682,7 +2728,7 @@ bool vex_vm_exec_cap(VexVmThread *t, const VexVmInstr *ins,
             vex_cap_gpu_device_destroy((*t).caps, argc > 0u ? args[0].u : 0u);
             return true;
         case VEX_CAP_OP_GPU_DEVICE_NAME:
-            (*outDst).s = vex_cap_gpu_device_name((*t).caps, argc > 0u ? args[0].u : 0u);
+            (*outDst).str = vex_str_from_cstr(vex_cap_gpu_device_name((*t).caps, argc > 0u ? args[0].u : 0u));
             return true;
         case VEX_CAP_OP_GPU_WAIT_IDLE:
             (*outDst).b = vex_cap_gpu_wait_idle((*t).caps, argc > 0u ? args[0].u : 0u);
@@ -2743,22 +2789,40 @@ bool vex_vm_exec_cap(VexVmThread *t, const VexVmInstr *ins,
     }
 }
 
-static void vex_vm_read_field(const void *base, u32 offset, u32 sizeBytes, VexVmVal *dst)
+static void vex_vm_read_field(const void *base, u32 offset, u32 sizeBytes, bool isSigned, VexVmVal *dst)
 {
     const u8 *p = (const u8 *) base + offset;
     memset(dst, 0, sizeof(VexVmVal));
     if (sizeBytes == 1u) {
-        u8 v = 0u;
-        memcpy(&v, p, 1u);
-        (*dst).u = (u64) v;
+        if (isSigned) {
+            i8 v = 0;
+            memcpy(&v, p, 1u);
+            (*dst).i = (i64) v;
+        } else {
+            u8 v = 0u;
+            memcpy(&v, p, 1u);
+            (*dst).u = (u64) v;
+        }
     } else if (sizeBytes == 2u) {
-        u16 v = 0u;
-        memcpy(&v, p, 2u);
-        (*dst).u = (u64) v;
+        if (isSigned) {
+            i16 v = 0;
+            memcpy(&v, p, 2u);
+            (*dst).i = (i64) v;
+        } else {
+            u16 v = 0u;
+            memcpy(&v, p, 2u);
+            (*dst).u = (u64) v;
+        }
     } else if (sizeBytes == 4u) {
-        u32 v = 0u;
-        memcpy(&v, p, 4u);
-        (*dst).u = (u64) v;
+        if (isSigned) {
+            i32 v = 0;
+            memcpy(&v, p, 4u);
+            (*dst).i = (i64) v;
+        } else {
+            u32 v = 0u;
+            memcpy(&v, p, 4u);
+            (*dst).u = (u64) v;
+        }
     } else if (sizeBytes == 8u) {
         memcpy(&(*dst).u, p, 8u);
     } else if (sizeBytes == 16u) {
@@ -2789,22 +2853,40 @@ static void vex_vm_write_field(void *base, u32 offset, u32 sizeBytes, const VexV
     }
 }
 
-static void vex_vm_read_elem(const void *base, bytes idx, bytes elemSize, VexVmVal *dst)
+static void vex_vm_read_elem(const void *base, bytes idx, bytes elemSize, bool isSigned, VexVmVal *dst)
 {
     const u8 *p = (const u8 *) base + (idx * elemSize);
     memset(dst, 0, sizeof(VexVmVal));
     if (elemSize == 1u) {
-        u8 v = 0u;
-        memcpy(&v, p, 1u);
-        (*dst).u = (u64) v;
+        if (isSigned) {
+            i8 v = 0;
+            memcpy(&v, p, 1u);
+            (*dst).i = (i64) v;
+        } else {
+            u8 v = 0u;
+            memcpy(&v, p, 1u);
+            (*dst).u = (u64) v;
+        }
     } else if (elemSize == 2u) {
-        u16 v = 0u;
-        memcpy(&v, p, 2u);
-        (*dst).u = (u64) v;
+        if (isSigned) {
+            i16 v = 0;
+            memcpy(&v, p, 2u);
+            (*dst).i = (i64) v;
+        } else {
+            u16 v = 0u;
+            memcpy(&v, p, 2u);
+            (*dst).u = (u64) v;
+        }
     } else if (elemSize == 4u) {
-        u32 v = 0u;
-        memcpy(&v, p, 4u);
-        (*dst).u = (u64) v;
+        if (isSigned) {
+            i32 v = 0;
+            memcpy(&v, p, 4u);
+            (*dst).i = (i64) v;
+        } else {
+            u32 v = 0u;
+            memcpy(&v, p, 4u);
+            (*dst).u = (u64) v;
+        }
     } else if (elemSize == 8u) {
         memcpy(&(*dst).u, p, 8u);
     } else if (elemSize == 16u) {
@@ -2846,7 +2928,7 @@ bytes vex_vm_elem_size_for_reg(const VexVmUnit *unit, const VexVmMethod *cm, u16
     }
     if (cm && reg < (*cm).regCount && (*cm).regTypes) {
         u16 eti = (*cm).regTypes[reg].elemTypeIdx;
-        string et = vex_vm_name_str(unit, eti);
+        const char * et = vex_vm_name_str(unit, eti);
         if (et[0] != '\0') {
             return vex_vm_type_size_bytes(et, false);
         }
@@ -2857,8 +2939,8 @@ bytes vex_vm_elem_size_for_reg(const VexVmUnit *unit, const VexVmMethod *cm, u16
 fn vex_vm_do_cast(const VexVmUnit *unit, const VexVmMethod *cm,
                   u16 dstReg, u16 srcReg, VexVmVal srcVal, VexVmVal *outDst)
 {
-    string dt = vex_vm_reg_type_name(unit, cm, dstReg);
-    string st = vex_vm_reg_type_name(unit, cm, srcReg);
+    const char * dt = vex_vm_reg_type_name(unit, cm, dstReg);
+    const char * st = vex_vm_reg_type_name(unit, cm, srcReg);
     memset(outDst, 0, sizeof(VexVmVal));
 
     bool dstF = vex_vm_is_float_type(dt);
@@ -2881,7 +2963,7 @@ fn vex_vm_do_cast(const VexVmUnit *unit, const VexVmMethod *cm,
     if (srcQ && !dstQ) {
         if (dstF) {
             f64 fv = vex_fix64_to_f64(srcVal.i);
-            (*outDst).f = vex_str_eq(dt, "f32") ? (f64) ((f32) fv) : fv;
+            (*outDst).f = vex_cstr_eq(dt, "f32") ? (f64) ((f32) fv) : fv;
             return;
         }
         if (vex_vm_is_bool_type(dt)) {
@@ -2898,22 +2980,22 @@ fn vex_vm_do_cast(const VexVmUnit *unit, const VexVmMethod *cm,
     }
     if (dstF) {
         f64 fv = srcF ? srcVal.f : (srcU ? (f64) srcVal.u : (f64) srcVal.i);
-        (*outDst).f = vex_str_eq(dt, "f32") ? (f64) ((f32) fv) : fv;
+        (*outDst).f = vex_cstr_eq(dt, "f32") ? (f64) ((f32) fv) : fv;
         return;
     }
     if (dstU) {
         u64 uv = srcF ? (u64) srcVal.f : srcVal.u;
-        if (vex_str_eq(dt, "bit1")) {
+        if (vex_cstr_eq(dt, "bit1")) {
             uv = uv & 1u;
-        } else if (vex_str_eq(dt, "bit2")) {
+        } else if (vex_cstr_eq(dt, "bit2")) {
             uv = uv & 3u;
-        } else if (vex_str_eq(dt, "bit4")) {
+        } else if (vex_cstr_eq(dt, "bit4")) {
             uv = uv & 15u;
-        } else if (vex_str_eq(dt, "u8") || vex_str_eq(dt, "bit8")) {
+        } else if (vex_cstr_eq(dt, "u8") || vex_cstr_eq(dt, "bit8")) {
             uv = (u64) ((u8) uv);
-        } else if (vex_str_eq(dt, "u16") || vex_str_eq(dt, "bit16")) {
+        } else if (vex_cstr_eq(dt, "u16") || vex_cstr_eq(dt, "bit16")) {
             uv = (u64) ((u16) uv);
-        } else if (vex_str_eq(dt, "u32") || vex_str_eq(dt, "bit32") || vex_str_eq(dt, "rgba8")) {
+        } else if (vex_cstr_eq(dt, "u32") || vex_cstr_eq(dt, "bit32") || vex_cstr_eq(dt, "rgba8")) {
             uv = (u64) ((u32) uv);
         }
         (*outDst).u = uv;
@@ -2924,11 +3006,11 @@ fn vex_vm_do_cast(const VexVmUnit *unit, const VexVmMethod *cm,
         return;
     }
     i64 iv = srcF ? (i64) srcVal.f : (srcU ? (i64) srcVal.u : srcVal.i);
-    if (vex_str_eq(dt, "i8")) {
+    if (vex_cstr_eq(dt, "i8")) {
         iv = (i64) ((i8) iv);
-    } else if (vex_str_eq(dt, "i16")) {
+    } else if (vex_cstr_eq(dt, "i16")) {
         iv = (i64) ((i16) iv);
-    } else if (vex_str_eq(dt, "i32")) {
+    } else if (vex_cstr_eq(dt, "i32")) {
         iv = (i64) ((i32) iv);
     }
     (*outDst).i = iv;
@@ -2939,10 +3021,10 @@ bool vex_vm_find_field_meta(const VexVmUnit *unit, u16 nameIdx, u32 *outOffset, 
     if (!unit || !(*unit).fields || (*unit).fieldCount == 0u) {
         return false;
     }
-    string want = vex_vm_name_str(unit, nameIdx);
+    const char * want = vex_vm_name_str(unit, nameIdx);
     for (u32 i = 0u; i < (*unit).fieldCount; i++) {
         if ((*unit).fields[i].nameIdx == nameIdx ||
-            vex_str_eq(vex_vm_name_str(unit, (*unit).fields[i].nameIdx), want)) {
+            vex_cstr_eq(vex_vm_name_str(unit, (*unit).fields[i].nameIdx), want)) {
             *outOffset = (*unit).fields[i].offsetBytes;
             *outSize = (*unit).fields[i].sizeBytes > 0u ? (*unit).fields[i].sizeBytes : 8u;
             return true;
@@ -2962,9 +3044,9 @@ bool vex_vm_find_field_meta(const VexVmUnit *unit, u16 nameIdx, u32 *outOffset, 
  * @return true on clean return, false on denial or trap
  */
 fn vex_vm_method_loc(const VexVmUnit *unit, const VexVmMethod *m, u32 pc,
-                     string fallbackFile, string *outFile, u32 *outLine, u16 *outCol)
+                     const char * fallbackFile, const char * *outFile, u32 *outLine, u16 *outCol)
 {
-    string file = (unit && (*unit).sourceFilename && (*unit).sourceFilename[0] != '\0')
+    const char * file = (unit && (*unit).sourceFilename && (*unit).sourceFilename[0] != '\0')
                       ? (*unit).sourceFilename
                       : (fallbackFile ? fallbackFile : "?");
     u32 line = pc + 1u;
@@ -3052,7 +3134,7 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
     if (outRet) {
         memset(outRet, 0, sizeof(VexVmVal));
     }
-    string mname = vex_vm_name_str((*t).unit, (*method).nameIdx);
+    const char * mname = vex_vm_name_str((*t).unit, (*method).nameIdx);
     if (!vex_vm_check_cap_gate(t, (*method).requiredCaps, mname)) {
         return false;
     }
@@ -3131,7 +3213,11 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
 
             case VEX_OP_CONST_STR_VAL:
                 if (dst < regCount) {
-                    regs[dst].s = vex_vm_name_str(unit, a);
+                    const char * txt = vex_vm_name_str(unit, a);
+                    bytes tlen = (unit && (u32) a < (*unit).nameCount && (*unit).names[a].text)
+                                     ? (bytes) (*unit).names[a].len
+                                     : 0u;
+                    regs[dst].str = vex_str_from_parts(txt, tlen);
                 }
                 break;
 
@@ -3205,7 +3291,7 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                 if (dst < regCount && a < regCount && b < regCount) {
                     bool needCheck = ((fl & VEX_CIFLAG_PROVED_DIV) == 0u) ||
                                      ((fl & VEX_CIFLAG_ASSERT_TRAPPED) != 0u);
-                    string locFile = (*t).sourceTag;
+                    const char * locFile = (*t).sourceTag;
                     u32 locLine = pc + 1u;
                     if (needCheck) {
                         vex_vm_method_loc(unit, method, pc, (*t).sourceTag, &locFile, &locLine, nullptr);
@@ -3235,7 +3321,7 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                 if (dst < regCount && a < regCount && b < regCount) {
                     bool needCheck = ((fl & VEX_CIFLAG_PROVED_DIV) == 0u) ||
                                      ((fl & VEX_CIFLAG_ASSERT_TRAPPED) != 0u);
-                    string locFile = (*t).sourceTag;
+                    const char * locFile = (*t).sourceTag;
                     u32 locLine = pc + 1u;
                     if (needCheck) {
                         vex_vm_method_loc(unit, method, pc, (*t).sourceTag, &locFile, &locLine, nullptr);
@@ -3316,7 +3402,7 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                         regs[dst].b = vex_vm_val_as_f64(unit, method, a, regs[a]) ==
                                       vex_vm_val_as_f64(unit, method, b, regs[b]);
                     } else if (vex_vm_is_string_type(vex_vm_reg_type_name(unit, method, a))) {
-                        regs[dst].b = vex_str_eq(regs[a].s, regs[b].s);
+                        regs[dst].b = vex_str_eq(regs[a].str, regs[b].str);
                     } else {
                         regs[dst].b = (regs[a].u == regs[b].u);
                     }
@@ -3329,7 +3415,7 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                         regs[dst].b = vex_vm_val_as_f64(unit, method, a, regs[a]) !=
                                       vex_vm_val_as_f64(unit, method, b, regs[b]);
                     } else if (vex_vm_is_string_type(vex_vm_reg_type_name(unit, method, a))) {
-                        regs[dst].b = !vex_str_eq(regs[a].s, regs[b].s);
+                        regs[dst].b = !vex_str_eq(regs[a].str, regs[b].str);
                     } else {
                         regs[dst].b = (regs[a].u != regs[b].u);
                     }
@@ -3414,12 +3500,12 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                         regs[dst].u = vex_vm_f64_to_bits(regs[a].f);
                     } else {
                         regs[dst] = regs[a];
-                        string dt = vex_vm_reg_type_name(unit, method, dst);
-                        if (vex_str_eq(dt, "bit1")) {
+                        const char * dt = vex_vm_reg_type_name(unit, method, dst);
+                        if (vex_cstr_eq(dt, "bit1")) {
                             regs[dst].u = regs[dst].u & 1u;
-                        } else if (vex_str_eq(dt, "bit2")) {
+                        } else if (vex_cstr_eq(dt, "bit2")) {
                             regs[dst].u = regs[dst].u & 3u;
-                        } else if (vex_str_eq(dt, "bit4")) {
+                        } else if (vex_cstr_eq(dt, "bit4")) {
                             regs[dst].u = regs[dst].u & 15u;
                         }
                     }
@@ -3452,14 +3538,22 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                         fsz = metaSz;
                     }
                     if (d == 1u && (fl & VEX_CIFLAG_PROVED_LIVE) == 0u) {
-                        string locFile = (*t).sourceTag;
+                        const char * locFile = (*t).sourceTag;
                         u32 locLine = pc + 1u;
                         vex_vm_method_loc(unit, method, pc, (*t).sourceTag, &locFile, &locLine, nullptr);
                         vex_checked_handle_field(regs[a].handle.id, regs[a].handle.ptr,
                                                  (u64) offset, (u64) fsz,
                                                  locFile, locLine);
                     }
-                    vex_vm_read_field(regs[a].handle.ptr, offset, fsz, &regs[dst]);
+                    const char * dstTn = vex_vm_reg_type_name(unit, method, dst);
+                    bool isUnsigned = vex_cstr_eq(dstTn, "u8") || vex_cstr_eq(dstTn, "u16") ||
+                                      vex_cstr_eq(dstTn, "u32") || vex_cstr_eq(dstTn, "u64") ||
+                                      vex_cstr_eq(dstTn, "utf8") || vex_cstr_eq(dstTn, "bool") ||
+                                      vex_cstr_eq(dstTn, "bit1") || vex_cstr_eq(dstTn, "bit2") ||
+                                      vex_cstr_eq(dstTn, "bit4") || vex_cstr_eq(dstTn, "bit8") ||
+                                      vex_cstr_eq(dstTn, "bit16") || vex_cstr_eq(dstTn, "bit32") ||
+                                      vex_cstr_eq(dstTn, "rgba8");
+                    vex_vm_read_field(regs[a].handle.ptr, offset, fsz, !isUnsigned, &regs[dst]);
                 }
                 break;
 
@@ -3474,7 +3568,7 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                         fsz = metaSz;
                     }
                     if (d == 1u && (fl & VEX_CIFLAG_PROVED_LIVE) == 0u) {
-                        string locFile = (*t).sourceTag;
+                        const char * locFile = (*t).sourceTag;
                         u32 locLine = pc + 1u;
                         vex_vm_method_loc(unit, method, pc, (*t).sourceTag, &locFile, &locLine, nullptr);
                         vex_checked_handle_field(regs[dst].handle.id, regs[dst].handle.ptr,
@@ -3488,7 +3582,7 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
             case VEX_OP_DECONSTRUCT_VAL:
                 if (a < regCount) {
                     u16 kind = b;
-                    string locFile = (*t).sourceTag;
+                    const char * locFile = (*t).sourceTag;
                     u32 locLine = pc + 1u;
                     if (kind == VEX_DECON_OBJ || kind == VEX_DECON_SLICE) {
                         vex_vm_method_loc(unit, method, pc, (*t).sourceTag, &locFile, &locLine, nullptr);
@@ -3513,7 +3607,7 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
 
             case VEX_OP_ALLOC_SLICE_VAL:
                 if (dst < regCount && b < regCount) {
-                    string locFile = (*t).sourceTag;
+                    const char * locFile = (*t).sourceTag;
                     u32 locLine = pc + 1u;
                     vex_vm_method_loc(unit, method, pc, (*t).sourceTag, &locFile, &locLine, nullptr);
                     bytes elemSize = vex_vm_elem_size_for_reg(unit, method, dst, c);
@@ -3528,14 +3622,14 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                 if (dst < regCount && a < regCount && b < regCount) {
                     bool isStr = vex_vm_is_string_type(vex_vm_reg_type_name(unit, method, a)) &&
                                  !vex_vm_reg_is_slice(method, a);
-                    string locFile = (*t).sourceTag;
+                    const char * locFile = (*t).sourceTag;
                     u32 locLine = pc + 1u;
                     if ((fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u) {
                         vex_vm_method_loc(unit, method, pc, (*t).sourceTag, &locFile, &locLine, nullptr);
                     }
                     if (isStr) {
-                        string s = regs[a].s ? regs[a].s : "";
-                        bytes slen = vex_str_len(s);
+                        const char * s = regs[a].str.ptr ? regs[a].str.ptr : "";
+                        bytes slen = regs[a].str.len;
                         bytes idx = ((fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u)
                                         ? vex_checked_idx(regs[b].i, slen, locFile, locLine)
                                         : (bytes) regs[b].i;
@@ -3546,7 +3640,15 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                         bytes idx = ((fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u)
                                         ? vex_checked_idx(regs[b].i, regs[a].slice.len, locFile, locLine)
                                         : (bytes) regs[b].i;
-                        vex_vm_read_elem(regs[a].slice.ptr, idx, elemSize, &regs[dst]);
+                        const char * dstTn = vex_vm_reg_type_name(unit, method, dst);
+                        bool isUnsigned = vex_cstr_eq(dstTn, "u8") || vex_cstr_eq(dstTn, "u16") ||
+                                          vex_cstr_eq(dstTn, "u32") || vex_cstr_eq(dstTn, "u64") ||
+                                          vex_cstr_eq(dstTn, "utf8") || vex_cstr_eq(dstTn, "bool") ||
+                                          vex_cstr_eq(dstTn, "bit1") || vex_cstr_eq(dstTn, "bit2") ||
+                                          vex_cstr_eq(dstTn, "bit4") || vex_cstr_eq(dstTn, "bit8") ||
+                                          vex_cstr_eq(dstTn, "bit16") || vex_cstr_eq(dstTn, "bit32") ||
+                                          vex_cstr_eq(dstTn, "rgba8");
+                        vex_vm_read_elem(regs[a].slice.ptr, idx, elemSize, !isUnsigned, &regs[dst]);
                     }
                 }
                 break;
@@ -3554,7 +3656,7 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
             case VEX_OP_INDEX_SET_VAL:
                 if (dst < regCount && a < regCount && b < regCount) {
                     bytes elemSize = vex_vm_elem_size_for_reg(unit, method, dst, c);
-                    string locFile = (*t).sourceTag;
+                    const char * locFile = (*t).sourceTag;
                     u32 locLine = pc + 1u;
                     if ((fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u) {
                         vex_vm_method_loc(unit, method, pc, (*t).sourceTag, &locFile, &locLine, nullptr);
@@ -3570,14 +3672,18 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                 if (dst < regCount && a < regCount && b < regCount && c < regCount) {
                     bool isStr = vex_vm_is_string_type(vex_vm_reg_type_name(unit, method, a)) &&
                                  !vex_vm_reg_is_slice(method, a);
-                    string locFile = (*t).sourceTag;
+                    const char * locFile = (*t).sourceTag;
                     u32 locLine = pc + 1u;
                     if (isStr || (fl & VEX_CIFLAG_PROVED_SLICE) == 0u) {
                         vex_vm_method_loc(unit, method, pc, (*t).sourceTag, &locFile, &locLine, nullptr);
                     }
                     if (isStr) {
-                        regs[dst].s = vex_str_slice((*t).arena, regs[a].s, regs[b].i, regs[c].i,
-                                                    locFile, locLine);
+                        bytes newLen = ((fl & VEX_CIFLAG_PROVED_SLICE) == 0u)
+                                           ? vex_checked_slice_len(regs[b].i, regs[c].i,
+                                                                   regs[a].str.len, locFile, locLine)
+                                           : (bytes) (regs[c].i - regs[b].i);
+                        const char * base = regs[a].str.ptr;
+                        regs[dst].str = vex_str_from_parts(base ? (base + (bytes) regs[b].i) : nullptr, newLen);
                     } else {
                         bytes elemSize = vex_vm_elem_size_for_reg(unit, method, a, d);
                         bytes newLen = ((fl & VEX_CIFLAG_PROVED_SLICE) == 0u)
@@ -3596,9 +3702,41 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                     bool isStr = vex_vm_is_string_type(vex_vm_reg_type_name(unit, method, a)) &&
                                  !vex_vm_reg_is_slice(method, a);
                     if (isStr) {
-                        regs[dst].u = (u64) vex_str_len(regs[a].s);
+                        regs[dst].u = (u64) regs[a].str.len;
                     } else {
                         regs[dst].u = (u64) regs[a].slice.len;
+                    }
+                }
+                break;
+
+            case VEX_OP_RANGE_MAKE_VAL:
+                if (dst < regCount && a < regCount && b < regCount) {
+                    regs[dst].range.start = regs[a].i;
+                    regs[dst].range.end = regs[b].i;
+                }
+                break;
+
+            case VEX_OP_RANGE_START_VAL:
+                if (dst < regCount && a < regCount) {
+                    regs[dst].i = regs[a].range.start;
+                }
+                break;
+
+            case VEX_OP_RANGE_END_VAL:
+                if (dst < regCount && a < regCount) {
+                    regs[dst].i = regs[a].range.end;
+                }
+                break;
+
+            case VEX_OP_BIT_WINDOW_VAL:
+                if (dst < regCount && a < regCount && b < regCount && c < regCount) {
+                    if ((fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u) {
+                        const char * locFile = (*t).sourceTag;
+                        u32 locLine = pc + 1u;
+                        vex_vm_method_loc(unit, method, pc, (*t).sourceTag, &locFile, &locLine, nullptr);
+                        regs[dst].u = vex_bit_window(regs[a].u, regs[b].i, regs[c].i, (u32) d, locFile, locLine);
+                    } else {
+                        regs[dst].u = vex_bit_window_unchecked(regs[a].u, regs[b].i, regs[c].i);
                     }
                 }
                 break;
@@ -3680,7 +3818,7 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                 break;
 
             case VEX_OP_CALL_LOCAL_VAL: {
-                string calleeName = vex_vm_name_str(unit, a);
+                const char * calleeName = vex_vm_name_str(unit, a);
                 const VexVmMethod *callee = vex_vm_find_method(unit, calleeName);
                 if (!callee) {
                     fprintf(stderr, "error: [VEX-VM]: unresolved local method '%s'\n", calleeName);
@@ -3704,8 +3842,8 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
             }
 
             case VEX_OP_CALL_CLASS_VAL: {
-                string objName = vex_vm_name_str(unit, a);
-                string methName = vex_vm_name_str(unit, b);
+                const char * objName = vex_vm_name_str(unit, a);
+                const char * methName = vex_vm_name_str(unit, b);
                 VexVmUnit *targetUnit = (*t).unit;
                 const VexVmMethod *callee = vex_vm_find_method(unit, methName);
                 if (!callee && (*t).extraUnits) {
@@ -3715,8 +3853,8 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                             continue;
                         }
                         if ((objName[0] == '\0') ||
-                            ((*cand).className && vex_str_eq((*cand).className, objName)) ||
-                            ((*cand).symbolPrefix && vex_str_eq((*cand).symbolPrefix, objName))) {
+                            ((*cand).className && vex_cstr_eq((*cand).className, objName)) ||
+                            ((*cand).symbolPrefix && vex_cstr_eq((*cand).symbolPrefix, objName))) {
                             callee = vex_vm_find_method(cand, methName);
                             if (callee) {
                                 targetUnit = cand;
@@ -3765,11 +3903,11 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
 
             case VEX_OP_CALL_BUILTIN_VAL: {
                 u16 nArgs = (d <= callArgCount) ? d : callArgCount;
-                string objName = vex_vm_name_str(unit, a);
-                string methName = vex_vm_name_str(unit, b);
-                if (vex_str_eq(objName, "Console") &&
-                    (vex_str_eq(methName, "print") || vex_str_eq(methName, "println") ||
-                     vex_str_eq(methName, "write"))) {
+                const char * objName = vex_vm_name_str(unit, a);
+                const char * methName = vex_vm_name_str(unit, b);
+                if (vex_cstr_eq(objName, "Console") &&
+                    (vex_cstr_eq(methName, "print") || vex_cstr_eq(methName, "println") ||
+                     vex_cstr_eq(methName, "write"))) {
                     if (!vex_vm_check_cap_gate(t, VEX_CAP_IO, "Console")) {
                         ok = false;
                         goto done;
@@ -3777,7 +3915,7 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                     for (u16 i = 0u; i < nArgs; i++) {
                         vex_vm_exec_print_val(unit, method, argRegHints[i], callArgs[i]);
                     }
-                    if (!vex_str_eq(methName, "write")) {
+                    if (!vex_cstr_eq(methName, "write")) {
                         fputc('\n', stdout);
                     }
                     fflush(stdout);
@@ -3827,10 +3965,10 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
             }
 
             case VEX_OP_CALL_EXTERN_VAL: {
-                string fnName = vex_vm_name_str(unit, a);
+                const char * fnName = vex_vm_name_str(unit, a);
                 u16 nArgs = (d <= callArgCount) ? d : callArgCount;
                 for (u32 hi = 0u; hi < (*t).hostFnCount; hi++) {
-                    if (vex_str_eq((*t).hostFns[hi].name, fnName)) {
+                    if (vex_cstr_eq((*t).hostFns[hi].name, fnName)) {
                         VexVmVal res;
                         memset(&res, 0, sizeof(VexVmVal));
                         if (!(*t).hostFns[hi].cb(t, callArgs, nArgs, &res, (*t).hostFns[hi].ud)) {
@@ -3929,10 +4067,10 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                 if (tid >= VEX_TRAP_COUNT) {
                     tid = VEX_TRAP_SYSTEM_CRASH_EXPLICIT_SYSTEM_CRASH;
                 }
-                string locFile = (*t).sourceTag;
+                const char * locFile = (*t).sourceTag;
                 u32 locLine = pc + 1u;
                 vex_vm_method_loc(unit, method, pc, (*t).sourceTag, &locFile, &locLine, nullptr);
-                string msg = (b > 0u) ? vex_vm_name_str(unit, b) : nullptr;
+                const char * msg = (b > 0u) ? vex_vm_name_str(unit, b) : nullptr;
                 if (msg && msg[0] != '\0') {
                     vex_trap_emit_msg(tid, locFile, locLine, msg, nullptr, (*t).arena);
                 } else {
@@ -3982,7 +4120,7 @@ i32 vex_vm_run_main(VexVmThread *t, i32 argc, char **argv)
         return 1;
     }
     const VexVmUnit *unit = (*t).unit;
-    string unitName = (*unit).className ? (*unit).className : (*t).sourceTag;
+    const char * unitName = (*unit).className ? (*unit).className : (*t).sourceTag;
     if (!vex_vm_check_cap_gate(t, (*unit).requiredCaps, unitName)) {
         return VEX_VM_CAP_EXIT;
     }
@@ -4005,8 +4143,8 @@ i32 vex_vm_run_main(VexVmThread *t, i32 argc, char **argv)
     if (!vex_vm_call_method(t, mainFn, entryArgs, entryArgc, &ret)) {
         return (*t).denied ? VEX_VM_CAP_EXIT : ((*t).exitCode != 0 ? (*t).exitCode : 1);
     }
-    string retType = vex_vm_name_str(unit, (*mainFn).retTypeIdx);
-    if (vex_str_eq(retType, "fn") || vex_str_eq(retType, "void") || retType[0] == '\0') {
+    const char * retType = vex_vm_name_str(unit, (*mainFn).retTypeIdx);
+    if (vex_cstr_eq(retType, "fn") || vex_cstr_eq(retType, "void") || retType[0] == '\0') {
         return 0;
     }
     return (i32) ret.i;
@@ -4034,7 +4172,7 @@ uint64_t vex_vm_parse_caps(const char *csv)
  * @param argv        application argument vector
  * @return process exit code (77 on capability denial, 0 for void main)
  */
-i32 vex_vm_run_file_ex(string vexcPath, u64 enabledCaps,
+i32 vex_vm_run_file_ex(const char * vexcPath, u64 enabledCaps,
                        VexVmCapSetupFn setupFn, void *userData,
                        const VexVmRunOptions *opts, i32 argc, char **argv)
 {
@@ -4077,9 +4215,9 @@ i32 vex_vm_run_file_ex(string vexcPath, u64 enabledCaps,
             trustKeyCount = trustKeyCount + 1u;
         }
     }
-    const string *extraPaths = opts ? (*opts).extraVexcPaths : nullptr;
+    const char *const *extraPaths = opts ? (*opts).extraVexcPaths : nullptr;
     u32 extraCount = opts ? (*opts).extraCount : 0u;
-    const string *searchDirs = opts ? (*opts).searchDirs : nullptr;
+    const char *const *searchDirs = opts ? (*opts).searchDirs : nullptr;
     u32 searchDirCount = opts ? (*opts).searchDirCount : 0u;
     i32 exitCode = 1;
 
@@ -4098,7 +4236,7 @@ i32 vex_vm_run_file_ex(string vexcPath, u64 enabledCaps,
             }
             for (u32 ui = 0u; loaded && ui < (*jit).unitCount; ui++) {
                 VexVmUnit *u = (*jit).units[ui];
-                string srcTag = (u == mainUnit) ? vexcPath : ((*u).className ? (*u).className : "<dep>");
+                const char * srcTag = (u == mainUnit) ? vexcPath : ((*u).className ? (*u).className : "<dep>");
                 if (!vex_vm_apply_trust_policy(u, srcTag, false, forceUntrusted, requireSigned,
                                                trustKeys, trustKeyCount)) {
                     loaded = false;
@@ -4195,7 +4333,7 @@ i32 vex_vm_run_file_ex(string vexcPath, u64 enabledCaps,
     return exitCode;
 }
 
-i32 vex_vm_run_file_with_setup(string vexcPath, u64 enabledCaps,
+i32 vex_vm_run_file_with_setup(const char * vexcPath, u64 enabledCaps,
                                VexVmCapSetupFn setupFn, void *userData,
                                i32 argc, char **argv)
 {
@@ -4219,13 +4357,13 @@ int32_t vex_vm_run_file_secure(const char *vexcPath, uint64_t enabledCaps,
     opts.jitStats = jitStats;
     opts.untrusted = untrusted;
     opts.requireSigned = requireSigned;
-    opts.trustKeySpecs = (const string *) trustKeySpecs;
+    opts.trustKeySpecs = (const char *const *) trustKeySpecs;
     opts.trustKeyCount = (u32) trustKeyCount;
-    opts.extraVexcPaths = (const string *) extraVexcPaths;
+    opts.extraVexcPaths = (const char *const *) extraVexcPaths;
     opts.extraCount = (u32) extraCount;
-    opts.searchDirs = (const string *) searchDirs;
+    opts.searchDirs = (const char *const *) searchDirs;
     opts.searchDirCount = (u32) searchDirCount;
-    return (int32_t) vex_vm_run_file_ex((string) vexcPath, (u64) enabledCaps, nullptr, nullptr, &opts, argc, argv);
+    return (int32_t) vex_vm_run_file_ex((const char *) vexcPath, (u64) enabledCaps, nullptr, nullptr, &opts, argc, argv);
 }
 
 int32_t vex_vm_run_file_opts(const char *vexcPath, uint64_t enabledCaps,
