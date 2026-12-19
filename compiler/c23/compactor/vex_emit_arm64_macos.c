@@ -44,9 +44,10 @@ static bool VexArm64_isUnsigned(VexStr ty)
            VexStr_equalsC(ty, "u16") || VexStr_equalsC(ty, "u32") ||
            VexStr_equalsC(ty, "u64") || VexStr_equalsC(ty, "bytes") ||
            VexStr_equalsC(ty, "u128") || VexStr_equalsC(ty, "bool") ||
-           VexStr_equalsC(ty, "enum") || VexStr_equalsC(ty, "bit8") ||
-           VexStr_equalsC(ty, "bit16") || VexStr_equalsC(ty, "bit32") ||
-           VexStr_equalsC(ty, "bit64");
+           VexStr_equalsC(ty, "enum") || VexStr_equalsC(ty, "bit1") ||
+           VexStr_equalsC(ty, "bit2") || VexStr_equalsC(ty, "bit4") ||
+           VexStr_equalsC(ty, "bit8") || VexStr_equalsC(ty, "bit16") ||
+           VexStr_equalsC(ty, "bit32") || VexStr_equalsC(ty, "bit64");
 }
 
 static VexStr VexArm64_regType(readonly VexCompUnit *unit, readonly VexCompMethod *cm, u16 reg)
@@ -552,6 +553,12 @@ static fn VexArm64_emitBitcast(FILE *out, readonly VexCompUnit *unit, readonly V
             fprintf(out, "    and %s, %s, #65535\n", rD, rA);
         } else if (VexStr_equalsC(dty, "bit8") || VexStr_equalsC(dty, "u8")) {
             fprintf(out, "    and %s, %s, #255\n", rD, rA);
+        } else if (VexStr_equalsC(dty, "bit4")) {
+            fprintf(out, "    and %s, %s, #15\n", rD, rA);
+        } else if (VexStr_equalsC(dty, "bit2")) {
+            fprintf(out, "    and %s, %s, #3\n", rD, rA);
+        } else if (VexStr_equalsC(dty, "bit1")) {
+            fprintf(out, "    and %s, %s, #1\n", rD, rA);
         } else if (strcmp(rD, rA) != 0) {
             fprintf(out, "    mov %s, %s\n", rD, rA);
         }
