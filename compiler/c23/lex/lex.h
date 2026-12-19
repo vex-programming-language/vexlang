@@ -18,10 +18,7 @@ typedef TokenKind VexTokenKind;
 #define VEX_TOK_KW_STRUCT      TOK_KW_STRUCT
 #define VEX_TOK_KW_INTERNAL    TOK_KW_INTERNAL
 #define VEX_TOK_KW_PRIVATE     TOK_KW_PRIVATE
-#define VEX_TOK_KW_ATOMIC      TOK_KW_ATOMIC
 #define VEX_TOK_KW_CONSTRUCT   TOK_KW_CONSTRUCT
-#define VEX_TOK_KW_DECONSTRUCT TOK_KW_DECONSTRUCT
-#define VEX_TOK_KW_EXTERN      TOK_KW_EXTERN
 #define VEX_TOK_KW_FN          TOK_KW_FN
 #define VEX_TOK_KW_SELF        TOK_KW_SELF
 #define VEX_TOK_KW_RETURN      TOK_KW_RETURN
@@ -31,12 +28,8 @@ typedef TokenKind VexTokenKind;
 #define VEX_TOK_KW_FOR         TOK_KW_FOR
 #define VEX_TOK_KW_SWITCH      TOK_KW_SWITCH
 #define VEX_TOK_KW_CASE        TOK_KW_CASE
-#define VEX_TOK_KW_DEFAULT     TOK_KW_DEFAULT
 #define VEX_TOK_KW_BREAK       TOK_KW_BREAK
 #define VEX_TOK_KW_CONTINUE    TOK_KW_CONTINUE
-#define VEX_TOK_KW_TRUE        TOK_KW_TRUE
-#define VEX_TOK_KW_FALSE       TOK_KW_FALSE
-#define VEX_TOK_KW_NULL        TOK_KW_NULL
 #define VEX_TOK_IDENT          TOK_IDENT
 #define VEX_TOK_INT            TOK_INT
 #define VEX_TOK_FLOAT          TOK_FLOAT
