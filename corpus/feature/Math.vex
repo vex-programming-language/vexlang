@@ -1,9 +1,13 @@
 #package vex.demo
 
 class Math {
-    extern "math.h" {
+    #extern "math.h" {
         f32 sinf(...);
         f32 cosf(...);
+    }
+
+    f32 sin(f32 x) {
+        return sinf(x);
     }
 
     f32 clamp(f32 v, f32 lo, f32 hi) {
