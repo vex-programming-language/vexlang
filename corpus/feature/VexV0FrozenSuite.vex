@@ -53,7 +53,7 @@ class VexV0FrozenSuite {
         }
         i32 dec = --n;
 
-        atomic u64 counter = (atomic) 10;
+        atomic<u64> counter = (u64) 10;
         u64 pre = ++counter;
         u64 post = counter++;
         u64 snap = counter;
@@ -78,13 +78,17 @@ class VexV0FrozenSuite {
             case VexV0FrozenSuite.RED: { colorScore = 10; }
             case VexV0FrozenSuite.GREEN: { colorScore = 20; }
             case VexV0FrozenSuite.BLUE: { colorScore = 30; }
-            default: { colorScore = 0; }
+            else: { colorScore = 0; }
         }
 
         SecureThread st = SecureThread(SecureThread.CAP_SECRET_READ | SecureThread.CAP_CRYPTO);
         bool capOk = SecureThread.hasCapability(st, SecureThread.CAP_CRYPTO);
         DarkVault vault = SecureThread.vault(st);
         u8[] secret = DarkVault.allocSecret(vault, 16);
+        if (secret.len < 1) {
+            deconstruct(st);
+            return 1;
+        }
         secret[0] = 0xAB;
         DarkVault.scrub(secret);
         bool scrubOk = secret[0] == 0;
