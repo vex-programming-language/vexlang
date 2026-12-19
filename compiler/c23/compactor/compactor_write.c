@@ -1,5 +1,6 @@
 #include "compactor/compactor.h"
 #include "emit/emit_gpu.h"
+#include "diag/diag.h"
 
 #include <stdlib.h>
 #include <unistd.h>
@@ -66,12 +67,80 @@ static u16 VexComp_internName(VexCompLowerer *lo, u8 kind, VexStr text, u8 flags
     return idx;
 }
 
+static bool VexComp_resolveParamField(readonly VexOverseer *ov, readonly VexFile *file,
+                                      readonly VexParam *p,
+                                      readonly VexParamDecl **outDecl,
+                                      readonly VexParamVariant **outVar)
+{
+    if (outDecl) { *outDecl = nullptr; }
+    if (outVar) { *outVar = nullptr; }
+    if (!ov || !p || (*p).isSelf || (*p).isFnParam || (*p).isSlice) {
+        return false;
+    }
+    if ((*p).paramVariantName.len > 0u) {
+        readonly VexParamDecl *pd = vex_overseer_find_param_decl(ov, file, (*p).typeName, nullptr);
+        readonly VexParamVariant *pv = pd ? vex_overseer_find_param_variant(pd, (*p).paramVariantName, nullptr) : nullptr;
+        if (!pd && file && VexStr_equals((*p).typeName, (*file).className)) {
+            pv = vex_overseer_find_param_variant_unqualified(ov, file, (*p).paramVariantName, &pd, nullptr, nullptr);
+        }
+        if (pd && pv) {
+            if (outDecl) { *outDecl = pd; }
+            if (outVar) { *outVar = pv; }
+            return true;
+        }
+        return false;
+    }
+    if ((*p).typeName.len > 0u && !vex_overseer_is_known_type(ov, file, (*p).typeName)) {
+        readonly VexParamDecl *pd = nullptr;
+        readonly VexParamVariant *pv = vex_overseer_find_param_variant_unqualified(ov, file, (*p).typeName, &pd, nullptr, nullptr);
+        if (pd && pv) {
+            if (outDecl) { *outDecl = pd; }
+            if (outVar) { *outVar = pv; }
+            return true;
+        }
+    }
+    return false;
+}
+
+static VexStr VexComp_mangleVariantMethod(VexCompilerArena *arena, VexStr methName, VexStr varName)
+{
+    bytes total = methName.len + 2u + varName.len;
+    char *buf = (char *) VexCompilerArena_alloc(arena, total + 1u);
+    memcpy(buf, methName.data, methName.len);
+    buf[methName.len] = '_';
+    buf[methName.len + 1u] = '_';
+    memcpy(buf + methName.len + 2u, varName.data, varName.len);
+    buf[total] = '\0';
+    return VexStr_fromParts(buf, total);
+}
+
 static u16 VexComp_internType(VexCompLowerer *lo, VexStr ty)
 {
     if (ty.len == 0u) {
         return VexComp_internName(lo, (u8) VEX_CNAME_TYPE, VexStr_fromC("void"), 0u, 0u, 0u);
     }
+    if (lo && (*lo).ov) {
+        readonly VexParamDecl *pd = vex_overseer_find_param_decl((*lo).ov, (*lo).file, ty, nullptr);
+        if (!pd && !vex_overseer_is_known_type((*lo).ov, (*lo).file, ty)) {
+            (discard) vex_overseer_find_param_variant_unqualified((*lo).ov, (*lo).file, ty, &pd, nullptr, nullptr);
+        }
+        if (pd && vex_overseer_param_fits_regpair((*lo).ov, pd)) {
+            return VexComp_internName(lo, (u8) VEX_CNAME_TYPE, VexStr_fromC("range"), 0u, 0u, 0u);
+        }
+    }
     return VexComp_internName(lo, (u8) VEX_CNAME_TYPE, ty, 0u, 0u, 0u);
+}
+
+static fn VexComp_unwrapArrayType(VexStr ty, readonly VexStr *gargs, bytes gcount, bool isSlice,
+                                  VexStr *outTy, bool *outIsSlice)
+{
+    if (!isSlice && VexStr_equalsC(ty, "array") && gargs && gcount > 0u) {
+        *outTy = gargs[0];
+        *outIsSlice = true;
+        return;
+    }
+    *outTy = ty;
+    *outIsSlice = isSlice;
 }
 
 static u16 VexComp_allocRegEx(VexCompLowerer *lo, u16 typeIdx, u16 elemTypeIdx, u8 regFlags, bool isSlice)
@@ -179,13 +248,12 @@ static u8 VexComp_proofFlags(readonly VexCompLowerer *lo, const void *node, VexM
 
 static bool VexComp_isSecureType(VexStr ty)
 {
-    return VexStr_equalsC(ty, "secure") || VexStr_equalsC(ty, "Secure") ||
-           VexStr_equalsC(ty, "DarkVault");
+    return VexStr_equalsC(ty, "secure") || VexStr_equalsC(ty, "DarkVault");
 }
 
 static bool VexComp_isTransientType(VexStr ty)
 {
-    return VexStr_equalsC(ty, "transient") || VexStr_equalsC(ty, "Transient");
+    return VexStr_equalsC(ty, "transient");
 }
 
 static bool VexComp_typeTouchesSecure(VexStr ty)
@@ -268,6 +336,10 @@ static u32 VexComp_typeByteSize(readonly VexOverseer *ov, VexStr ty)
         VexStr_equalsC(ty, "float") || VexStr_equalsC(ty, "bit32") ||
         VexStr_equalsC(ty, "color") || VexStr_equalsC(ty, "enum")) {
         return 4u;
+    }
+    if (VexStr_equalsC(ty, "string") || VexStr_equalsC(ty, "str") ||
+        VexStr_equalsC(ty, "range")) {
+        return 16u;
     }
     if (VexStr_equalsC(ty, "vec2q")) {
         return 16u;
@@ -711,6 +783,7 @@ static fn VexComp_collectLambdasExpr(VexCompLowerer *lo, readonly VexExpr *e, u3
             VexComp_collectLambdasExpr(lo, (*e).as.slice.object, baseMethodIdx);
             VexComp_collectLambdasExpr(lo, (*e).as.slice.start, baseMethodIdx);
             VexComp_collectLambdasExpr(lo, (*e).as.slice.end, baseMethodIdx);
+            VexComp_collectLambdasExpr(lo, (*e).as.slice.step, baseMethodIdx);
             break;
         case VEX_EXPR_CALL:
             VexComp_collectLambdasExpr(lo, (*e).as.call.callee, baseMethodIdx);
@@ -860,7 +933,17 @@ static u16 VexComp_lowerCallArgsWithVariadic(
         bytes maxArgs = hasSelf ? 15u : 16u;
         bytes argc = exprArgCount < maxArgs ? exprArgCount : maxArgs;
         for (bytes i = 0u; i < argc; i++) {
-            argRegs[i] = VexComp_lowerExpr(lo, exprArgs[i], 0xFFFFu);
+            u16 argHint = 0xFFFFu;
+            if (callee) {
+                bytes pIdx = (hasSelf && (*callee).paramCount > 0u && (*callee).params[0].isSelf)
+                                 ? (i + 1u)
+                                 : i;
+                if (pIdx < (*callee).paramCount && !(*callee).params[pIdx].isSlice &&
+                    VexStr_equalsC((*callee).params[pIdx].typeName, "range")) {
+                    argHint = VexComp_internType(lo, VexStr_fromC("range"));
+                }
+            }
+            argRegs[i] = VexComp_lowerExpr(lo, exprArgs[i], argHint);
         }
         bytes outIdx = 0u;
         if (hasSelf) {
@@ -1558,6 +1641,70 @@ static u16 VexComp_lowerExprBody(VexCompLowerer *lo, readonly VexExpr *e, u16 hi
             readonly VexExpr *obj = (*e).as.member.object;
             VexStr fieldName = (*e).as.member.field;
             if (obj && (*obj).kind == VEX_EXPR_IDENT) {
+                if ((*lo).ov) {
+                    readonly VexParamDecl *pdecl = vex_overseer_find_param_decl((*lo).ov, (*lo).file, (*obj).as.lit, nullptr);
+                    bytes pTag = 0u;
+                    if (pdecl && vex_overseer_find_param_variant(pdecl, fieldName, &pTag) != nullptr) {
+                        u16 rTy = VexComp_internType(lo, VexStr_fromC("range"));
+                        u16 tagR = VexComp_allocReg(lo, i64Ty, false);
+                        VexCompInstr tc;
+                        memset(&tc, 0, sizeof(tc));
+                        tc.op = (u8) VEX_OP_CONST_I64;
+                        tc.dst = tagR;
+                        tc.imm = (i64) pTag;
+                        VexComp_emit(lo, tc);
+                        u16 zeroR = VexComp_allocReg(lo, i64Ty, false);
+                        VexCompInstr zc;
+                        memset(&zc, 0, sizeof(zc));
+                        zc.op = (u8) VEX_OP_CONST_I64;
+                        zc.dst = zeroR;
+                        zc.imm = 0;
+                        VexComp_emit(lo, zc);
+                        u16 pr = VexComp_allocReg(lo, rTy, false);
+                        VexCompInstr rm;
+                        memset(&rm, 0, sizeof(rm));
+                        rm.op = (u8) VEX_OP_RANGE_MAKE;
+                        rm.dst = pr;
+                        rm.a = tagR;
+                        rm.b = zeroR;
+                        VexComp_emit(lo, rm);
+                        return pr;
+                    }
+                    readonly VexCompLocal *pLoc = VexComp_findLocal(lo, (*obj).as.lit);
+                    if (pLoc && (*pLoc).paramDeclName.len > 0u && (*pLoc).paramVariant.len > 0u) {
+                        readonly VexParamDecl *vpd = vex_overseer_find_param_decl((*lo).ov, (*lo).file, (*pLoc).paramDeclName, nullptr);
+                        readonly VexParamVariant *vpv = vpd ? vex_overseer_find_param_variant(vpd, (*pLoc).paramVariant, nullptr) : nullptr;
+                        if (vpv && (*vpv).hasPayload && VexStr_equals((*vpv).payloadField, fieldName)) {
+                            u16 rawR = VexComp_allocReg(lo, VexComp_internType(lo, VexStr_fromC("u64")), false);
+                            VexCompInstr re;
+                            memset(&re, 0, sizeof(re));
+                            re.op = (u8) VEX_OP_RANGE_END;
+                            re.dst = rawR;
+                            re.a = (*pLoc).reg;
+                            VexComp_emit(lo, re);
+                            u16 dstTy = VexComp_internType(lo, (*vpv).payloadType);
+                            if (VexStr_equalsC((*vpv).payloadType, "f64") || VexStr_equalsC((*vpv).payloadType, "double") ||
+                                VexStr_equalsC((*vpv).payloadType, "f32") || VexStr_equalsC((*vpv).payloadType, "float")) {
+                                u16 fr = VexComp_allocReg(lo, dstTy, false);
+                                VexCompInstr bc;
+                                memset(&bc, 0, sizeof(bc));
+                                bc.op = (u8) VEX_OP_BITCAST;
+                                bc.dst = fr;
+                                bc.a = rawR;
+                                VexComp_emit(lo, bc);
+                                return fr;
+                            }
+                            u16 cr = VexComp_allocReg(lo, dstTy, false);
+                            VexCompInstr cv;
+                            memset(&cv, 0, sizeof(cv));
+                            cv.op = (u8) VEX_OP_CAST;
+                            cv.dst = cr;
+                            cv.a = rawR;
+                            VexComp_emit(lo, cv);
+                            return cr;
+                        }
+                    }
+                }
                 i64 enumVal = 0;
                 if (VexComp_findEnumVariant((*lo).ov, (*lo).file, (*obj).as.lit, fieldName, &enumVal)) {
                     u16 r = VexComp_allocReg(lo, i64Ty, false);
@@ -1585,6 +1732,53 @@ static u16 VexComp_lowerExprBody(VexCompLowerer *lo, readonly VexExpr *e, u16 hi
             }
             u16 objReg = VexComp_lowerExpr(lo, obj, 0xFFFFu);
             VexStr objTyName = (*(*lo).unit).names[(*lo).regTypes[objReg].typeIdx].text;
+            if (!(*lo).regTypes[objReg].isSlice && VexStr_equalsC(objTyName, "range")) {
+                if (VexStr_equalsC(fieldName, "start")) {
+                    u16 r = VexComp_allocReg(lo, i64Ty, false);
+                    VexCompInstr rs;
+                    memset(&rs, 0, sizeof(rs));
+                    rs.op = (u8) VEX_OP_RANGE_START;
+                    rs.dst = r;
+                    rs.a = objReg;
+                    VexComp_emit(lo, rs);
+                    return r;
+                }
+                if (VexStr_equalsC(fieldName, "end")) {
+                    u16 r = VexComp_allocReg(lo, i64Ty, false);
+                    VexCompInstr re;
+                    memset(&re, 0, sizeof(re));
+                    re.op = (u8) VEX_OP_RANGE_END;
+                    re.dst = r;
+                    re.a = objReg;
+                    VexComp_emit(lo, re);
+                    return r;
+                }
+                if (VexStr_equalsC(fieldName, "len")) {
+                    u16 sReg = VexComp_allocReg(lo, i64Ty, false);
+                    VexCompInstr rs;
+                    memset(&rs, 0, sizeof(rs));
+                    rs.op = (u8) VEX_OP_RANGE_START;
+                    rs.dst = sReg;
+                    rs.a = objReg;
+                    VexComp_emit(lo, rs);
+                    u16 eReg = VexComp_allocReg(lo, i64Ty, false);
+                    VexCompInstr re;
+                    memset(&re, 0, sizeof(re));
+                    re.op = (u8) VEX_OP_RANGE_END;
+                    re.dst = eReg;
+                    re.a = objReg;
+                    VexComp_emit(lo, re);
+                    u16 r = VexComp_allocReg(lo, VexComp_internType(lo, VexStr_fromC("bytes")), false);
+                    VexCompInstr sb;
+                    memset(&sb, 0, sizeof(sb));
+                    sb.op = (u8) VEX_OP_SUB;
+                    sb.dst = r;
+                    sb.a = eReg;
+                    sb.b = sReg;
+                    VexComp_emit(lo, sb);
+                    return r;
+                }
+            }
             if (VexStr_equalsC(fieldName, "len") &&
                 ((*lo).regTypes[objReg].isSlice || VexStr_equalsC(objTyName, "string"))) {
                 u16 r = VexComp_allocReg(lo, i64Ty, false);
@@ -1600,9 +1794,31 @@ static u16 VexComp_lowerExprBody(VexCompLowerer *lo, readonly VexExpr *e, u16 hi
             u32 off = 0u;
             u32 fsz = 8u;
             bool isH = false;
-            (discard) VexComp_findFieldInfo(lo, VexComp_regTypeName(lo, objReg), fieldName, &off, &fsz, &isH);
+            VexStr clsName = VexComp_regTypeName(lo, objReg);
+            (discard) VexComp_findFieldInfo(lo, clsName, fieldName, &off, &fsz, &isH);
             u16 rty = (hintTypeIdx != 0xFFFFu && hintTypeIdx != voidTy) ? hintTypeIdx : i64Ty;
-            u16 r = VexComp_allocReg(lo, rty, false);
+            bool rSlice = false;
+            readonly VexFile *fcls = (clsName.len > 0u && (*lo).ov)
+                                         ? vex_overseer_find_class((*lo).ov, clsName)
+                                         : nullptr;
+            if (!fcls && (*lo).file && VexStr_equals(clsName, (*(*lo).file).className)) {
+                fcls = (*lo).file;
+            }
+            if (fcls) {
+                for (bytes fi = 0u; fi < (*fcls).fieldCount; fi = fi + 1u) {
+                    if (VexStr_equals((*fcls).fields[fi].name, fieldName)) {
+                        VexStr fty;
+                        VexComp_unwrapArrayType((*fcls).fields[fi].typeName, (*fcls).fields[fi].genericArgs,
+                                                (*fcls).fields[fi].genericArgCount, (*fcls).fields[fi].isSlice,
+                                                &fty, &rSlice);
+                        rty = VexComp_internType(lo, fty);
+                        break;
+                    }
+                }
+            }
+            u16 r = rSlice
+                        ? VexComp_allocRegEx(lo, rty, rty, (u8) VEX_CREG_SLICE, true)
+                        : VexComp_allocReg(lo, rty, false);
             VexCompInstr ins;
             memset(&ins, 0, sizeof(ins));
             ins.op = (u8) VEX_OP_GET_FIELD;
@@ -1636,10 +1852,71 @@ static u16 VexComp_lowerExprBody(VexCompLowerer *lo, readonly VexExpr *e, u16 hi
                 return r;
             }
             u16 objReg = VexComp_lowerExpr(lo, obj, 0xFFFFu);
-            u16 idxReg = VexComp_lowerExpr(lo, (*e).as.index.index, i64Ty);
+            u16 idxHint = 0xFFFFu;
+            if ((*e).as.index.index && (*(*e).as.index.index).kind == VEX_EXPR_VIEW_LIT &&
+                (*(*e).as.index.index).as.viewLit.itemCount == 2u) {
+                idxHint = VexComp_internType(lo, VexStr_fromC("range"));
+            }
+            u16 idxReg = VexComp_lowerExpr(lo, (*e).as.index.index, idxHint);
+            VexStr idxName = VexComp_regTypeName(lo, idxReg);
+            bool idxIsRange = idxReg < (*lo).regCount && !(*lo).regTypes[idxReg].isSlice &&
+                              VexStr_equalsC(idxName, "range");
             VexStr elemName = VexComp_regTypeName(lo, objReg);
-            u16 elemSz = (u16) VexComp_typeByteSize((*lo).ov, elemName);
-            u16 rty = (*lo).regTypes[objReg].typeIdx;
+            bool isStrObj = objReg < (*lo).regCount && !(*lo).regTypes[objReg].isSlice &&
+                            (VexStr_equalsC(elemName, "string") || VexStr_equalsC(elemName, "str"));
+            if (idxIsRange) {
+                u16 sReg = VexComp_allocReg(lo, i64Ty, false);
+                VexCompInstr rs;
+                memset(&rs, 0, sizeof(rs));
+                rs.op = (u8) VEX_OP_RANGE_START;
+                rs.dst = sReg;
+                rs.a = idxReg;
+                VexComp_emit(lo, rs);
+                u16 eReg = VexComp_allocReg(lo, i64Ty, false);
+                VexCompInstr re;
+                memset(&re, 0, sizeof(re));
+                re.op = (u8) VEX_OP_RANGE_END;
+                re.dst = eReg;
+                re.a = idxReg;
+                VexComp_emit(lo, re);
+                if (isStrObj || (objReg < (*lo).regCount && (*lo).regTypes[objReg].isSlice)) {
+                    u16 elemSz = isStrObj ? 1u : (u16) VexComp_typeByteSize((*lo).ov, elemName);
+                    u16 rty = (*lo).regTypes[objReg].typeIdx;
+                    u16 r = isStrObj
+                                ? VexComp_allocReg(lo, rty, false)
+                                : VexComp_allocRegEx(lo, rty, rty, (u8) VEX_CREG_SLICE, true);
+                    VexCompInstr ss;
+                    memset(&ss, 0, sizeof(ss));
+                    ss.op = (u8) VEX_OP_SLICE_SUB;
+                    ss.flags = VexComp_proofFlags(lo, e, VEX_CHECK_SLICE, (u8) VEX_CIFLAG_PROVED_SLICE);
+                    ss.dst = r;
+                    ss.a = objReg;
+                    ss.b = sReg;
+                    ss.c = eReg;
+                    ss.d = elemSz;
+                    VexComp_emit(lo, ss);
+                    return r;
+                }
+                u32 bw = vex_prim_int_bit_width(elemName);
+                if (bw == 0u) {
+                    bw = 64u;
+                }
+                u16 rty = (*lo).regTypes[objReg].typeIdx;
+                u16 r = VexComp_allocReg(lo, rty, false);
+                VexCompInstr bwIns;
+                memset(&bwIns, 0, sizeof(bwIns));
+                bwIns.op = (u8) VEX_OP_BIT_WINDOW;
+                bwIns.flags = VexComp_proofFlags(lo, e, VEX_CHECK_BOUNDS, (u8) VEX_CIFLAG_PROVED_BOUNDS);
+                bwIns.dst = r;
+                bwIns.a = objReg;
+                bwIns.b = sReg;
+                bwIns.c = eReg;
+                bwIns.d = (u16) bw;
+                VexComp_emit(lo, bwIns);
+                return r;
+            }
+            u16 elemSz = isStrObj ? 1u : (u16) VexComp_typeByteSize((*lo).ov, elemName);
+            u16 rty = isStrObj ? VexComp_internType(lo, VexStr_fromC("utf8")) : (*lo).regTypes[objReg].typeIdx;
             u16 r = VexComp_allocReg(lo, rty, false);
             VexCompInstr ig;
             memset(&ig, 0, sizeof(ig));
@@ -1657,9 +1934,31 @@ static u16 VexComp_lowerExprBody(VexCompLowerer *lo, readonly VexExpr *e, u16 hi
             u16 startReg = VexComp_lowerExpr(lo, (*e).as.slice.start, i64Ty);
             u16 endReg = VexComp_lowerExpr(lo, (*e).as.slice.end, i64Ty);
             VexStr elemName = VexComp_regTypeName(lo, objReg);
-            u16 elemSz = (u16) VexComp_typeByteSize((*lo).ov, elemName);
+            bool isStrObj = objReg < (*lo).regCount && !(*lo).regTypes[objReg].isSlice &&
+                            (VexStr_equalsC(elemName, "string") || VexStr_equalsC(elemName, "str"));
+            if (!isStrObj && !(objReg < (*lo).regCount && (*lo).regTypes[objReg].isSlice)) {
+                u32 bw = vex_prim_int_bit_width(elemName);
+                if (bw == 0u) {
+                    bw = 64u;
+                }
+                u16 r = VexComp_allocReg(lo, (*lo).regTypes[objReg].typeIdx, false);
+                VexCompInstr bwIn;
+                memset(&bwIn, 0, sizeof(bwIn));
+                bwIn.op = (u8) VEX_OP_BIT_WINDOW;
+                bwIn.flags = VexComp_proofFlags(lo, e, VEX_CHECK_BOUNDS, (u8) VEX_CIFLAG_PROVED_BOUNDS);
+                bwIn.dst = r;
+                bwIn.a = objReg;
+                bwIn.b = startReg;
+                bwIn.c = endReg;
+                bwIn.d = (u16) bw;
+                VexComp_emit(lo, bwIn);
+                return r;
+            }
+            u16 elemSz = isStrObj ? 1u : (u16) VexComp_typeByteSize((*lo).ov, elemName);
             u16 rty = (*lo).regTypes[objReg].typeIdx;
-            u16 r = VexComp_allocRegEx(lo, rty, rty, (u8) VEX_CREG_SLICE, true);
+            u16 r = isStrObj
+                        ? VexComp_allocReg(lo, rty, false)
+                        : VexComp_allocRegEx(lo, rty, rty, (u8) VEX_CREG_SLICE, true);
             VexCompInstr ss;
             memset(&ss, 0, sizeof(ss));
             ss.op = (u8) VEX_OP_SLICE_SUB;
@@ -2575,7 +2874,9 @@ static u16 VexComp_lowerExprBody(VexCompLowerer *lo, readonly VexExpr *e, u16 hi
                 bool isStaticIdent = ((*mobj).kind == VEX_EXPR_IDENT) &&
                                      (VexComp_isBuiltinClass((*mobj).as.lit) ||
                                       (VexComp_findLocal(lo, (*mobj).as.lit) == nullptr &&
-                                       (*lo).ov && vex_overseer_find_class((*lo).ov, (*mobj).as.lit) != nullptr));
+                                       (*lo).ov &&
+                                       (vex_overseer_find_class((*lo).ov, (*mobj).as.lit) != nullptr ||
+                                        vex_overseer_find_param_decl((*lo).ov, (*lo).file, (*mobj).as.lit, nullptr) != nullptr)));
                 if (!isStaticIdent) {
                     u16 selfReg = VexComp_lowerExpr(lo, mobj, 0xFFFFu);
                     VexStr clsName = VexComp_regTypeName(lo, selfReg);
@@ -2635,8 +2936,9 @@ static u16 VexComp_lowerExprBody(VexCompLowerer *lo, readonly VexExpr *e, u16 hi
                         VexStr retTyStr = (VexStr_equalsC((*tm).returnType, "Self") && tcls)
                                               ? (*tcls).className
                                               : (*tm).returnType;
+                        VexComp_unwrapArrayType(retTyStr, (*tm).returnGenericArgs, (*tm).returnGenericArgCount,
+                                                (*tm).returnIsSlice, &retTyStr, &rSlice);
                         rty = VexComp_internType(lo, retTyStr);
-                        rSlice = (*tm).returnIsSlice;
                     } else if (!tcls && hintTypeIdx != 0xFFFFu) {
                         rty = hintTypeIdx;
                     }
@@ -2695,8 +2997,10 @@ static u16 VexComp_lowerExprBody(VexCompLowerer *lo, readonly VexExpr *e, u16 hi
                 bool rSlice = false;
                 readonly VexMethod *lm = isExt ? nullptr : vex_overseer_find_method((*lo).file, fnName);
                 if (lm && (*lm).returnType.len > 0u) {
-                    rty = VexComp_internType(lo, (*lm).returnType);
-                    rSlice = (*lm).returnIsSlice;
+                    VexStr lret;
+                    VexComp_unwrapArrayType((*lm).returnType, (*lm).returnGenericArgs, (*lm).returnGenericArgCount,
+                                            (*lm).returnIsSlice, &lret, &rSlice);
+                    rty = VexComp_internType(lo, lret);
                 } else {
                     readonly VexExternFn *ef = VexComp_findExternFn((*lo).file, fnName);
                     if (ef && (*ef).returnType.len > 0u) {
@@ -2705,6 +3009,86 @@ static u16 VexComp_lowerExprBody(VexCompLowerer *lo, readonly VexExpr *e, u16 hi
                     } else if (hintTypeIdx != 0xFFFFu) {
                         rty = hintTypeIdx;
                     }
+                }
+                readonly VexParamDecl *dispPd = nullptr;
+                readonly VexParamVariant *dispPv = nullptr;
+                if (!isExt && lm && (*lm).paramCount >= 1u && (*e).as.call.argCount >= 1u &&
+                    VexComp_resolveParamField((*lo).ov, (*lo).file, &(*lm).params[0], &dispPd, &dispPv) && dispPd) {
+                    u16 argRegs[16];
+                    bytes argc = (*e).as.call.argCount < 16u ? (*e).as.call.argCount : 16u;
+                    for (bytes ai = 0u; ai < argc; ai++) {
+                        argRegs[ai] = VexComp_lowerExpr(lo, (*e).as.call.args[ai], 0xFFFFu);
+                    }
+                    u16 tagReg = VexComp_allocReg(lo, i64Ty, false);
+                    VexCompInstr rs;
+                    memset(&rs, 0, sizeof(rs));
+                    rs.op = (u8) VEX_OP_RANGE_START;
+                    rs.dst = tagReg;
+                    rs.a = argRegs[0];
+                    VexComp_emit(lo, rs);
+                    u16 resReg = VexComp_allocReg(lo, rty, rSlice);
+                    u16 endLbl = (*lo).nextLabel;
+                    (*lo).nextLabel = (u16) ((*lo).nextLabel + 1u);
+                    for (bytes vi = 0u; vi < (*dispPd).variantCount; vi++) {
+                        u16 nextLbl = (*lo).nextLabel;
+                        (*lo).nextLabel = (u16) ((*lo).nextLabel + 1u);
+                        u16 cTag = VexComp_allocReg(lo, i64Ty, false);
+                        VexCompInstr tc;
+                        memset(&tc, 0, sizeof(tc));
+                        tc.op = (u8) VEX_OP_CONST_I64;
+                        tc.dst = cTag;
+                        tc.imm = (i64) vi;
+                        VexComp_emit(lo, tc);
+                        u16 eqR = VexComp_allocReg(lo, boolTy, false);
+                        VexCompInstr ce;
+                        memset(&ce, 0, sizeof(ce));
+                        ce.op = (u8) VEX_OP_CMP_EQ;
+                        ce.dst = eqR;
+                        ce.a = tagReg;
+                        ce.b = cTag;
+                        VexComp_emit(lo, ce);
+                        VexCompInstr br;
+                        memset(&br, 0, sizeof(br));
+                        br.op = (u8) VEX_OP_BR_IF_FALSE;
+                        br.dst = nextLbl;
+                        br.a = eqR;
+                        VexComp_emit(lo, br);
+                        for (bytes ai = 0u; ai < argc; ai++) {
+                            VexCompInstr pa;
+                            memset(&pa, 0, sizeof(pa));
+                            pa.op = (u8) VEX_OP_ARG;
+                            pa.dst = (u16) ai;
+                            pa.a = argRegs[ai];
+                            VexComp_emit(lo, pa);
+                        }
+                        VexStr mang = VexComp_mangleVariantMethod((*lo).arena, fnName, (*dispPd).variants[vi].name);
+                        u16 vFnId = VexComp_internName(lo, (u8) VEX_CNAME_STR, mang, 0u, 0u, 0u);
+                        u16 callR = VexComp_allocReg(lo, rty, rSlice);
+                        VexCompInstr ci;
+                        memset(&ci, 0, sizeof(ci));
+                        ci.op = (u8) VEX_OP_CALL_LOCAL;
+                        ci.dst = callR;
+                        ci.a = vFnId;
+                        ci.b = 0u;
+                        ci.c = (u16) argc;
+                        VexComp_emit(lo, ci);
+                        if (rty != voidTy) {
+                            VexCompInstr mv;
+                            memset(&mv, 0, sizeof(mv));
+                            mv.op = (u8) VEX_OP_MOV;
+                            mv.dst = resReg;
+                            mv.a = callR;
+                            VexComp_emit(lo, mv);
+                        }
+                        VexCompInstr je;
+                        memset(&je, 0, sizeof(je));
+                        je.op = (u8) VEX_OP_JMP;
+                        je.dst = endLbl;
+                        VexComp_emit(lo, je);
+                        VexComp_emitLabel(lo, nextLbl);
+                    }
+                    VexComp_emitLabel(lo, endLbl);
+                    return resReg;
                 }
                 u16 finalArgc = VexComp_lowerCallArgsWithVariadic(lo, isExt ? nullptr : lm, false, 0u,
                                                                   (*e).as.call.args, (*e).as.call.argCount);
@@ -2725,6 +3109,55 @@ static u16 VexComp_lowerExprBody(VexCompLowerer *lo, readonly VexExpr *e, u16 hi
                 (*(*cal).as.member.object).kind == VEX_EXPR_IDENT) {
                 VexStr objName = (*(*cal).as.member.object).as.lit;
                 VexStr methName = (*cal).as.member.field;
+                if ((*lo).ov) {
+                    readonly VexParamDecl *ctorPd = vex_overseer_find_param_decl((*lo).ov, (*lo).file, objName, nullptr);
+                    bytes ctorTag = 0u;
+                    readonly VexParamVariant *ctorPv = ctorPd ? vex_overseer_find_param_variant(ctorPd, methName, &ctorTag) : nullptr;
+                    if (ctorPd && ctorPv) {
+                        u16 rTy = VexComp_internType(lo, VexStr_fromC("range"));
+                        u16 tagR = VexComp_allocReg(lo, i64Ty, false);
+                        VexCompInstr tc;
+                        memset(&tc, 0, sizeof(tc));
+                        tc.op = (u8) VEX_OP_CONST_I64;
+                        tc.dst = tagR;
+                        tc.imm = (i64) ctorTag;
+                        VexComp_emit(lo, tc);
+                        u16 payU64 = 0u;
+                        if ((*ctorPv).hasPayload && (*e).as.call.argCount >= 1u) {
+                            u16 pHint = VexComp_internType(lo, (*ctorPv).payloadType);
+                            u16 argR = VexComp_lowerExpr(lo, (*e).as.call.args[0], pHint);
+                            if (VexStr_equalsC((*ctorPv).payloadType, "f64") || VexStr_equalsC((*ctorPv).payloadType, "double") ||
+                                VexStr_equalsC((*ctorPv).payloadType, "f32") || VexStr_equalsC((*ctorPv).payloadType, "float")) {
+                                payU64 = VexComp_allocReg(lo, VexComp_internType(lo, VexStr_fromC("u64")), false);
+                                VexCompInstr bc;
+                                memset(&bc, 0, sizeof(bc));
+                                bc.op = (u8) VEX_OP_BITCAST;
+                                bc.dst = payU64;
+                                bc.a = argR;
+                                VexComp_emit(lo, bc);
+                            } else {
+                                payU64 = argR;
+                            }
+                        } else {
+                            payU64 = VexComp_allocReg(lo, i64Ty, false);
+                            VexCompInstr zc;
+                            memset(&zc, 0, sizeof(zc));
+                            zc.op = (u8) VEX_OP_CONST_I64;
+                            zc.dst = payU64;
+                            zc.imm = 0;
+                            VexComp_emit(lo, zc);
+                        }
+                        u16 pr = VexComp_allocReg(lo, rTy, false);
+                        VexCompInstr rm;
+                        memset(&rm, 0, sizeof(rm));
+                        rm.op = (u8) VEX_OP_RANGE_MAKE;
+                        rm.dst = pr;
+                        rm.a = tagR;
+                        rm.b = payU64;
+                        VexComp_emit(lo, rm);
+                        return pr;
+                    }
+                }
                 bool isBuiltin = VexComp_isBuiltinClass(objName);
                 (*lo).methodCaps = (*lo).methodCaps | VexComp_capsForClassCall(objName);
                 VexStr targetPrefix = objName;
@@ -2739,8 +3172,11 @@ static u16 VexComp_lowerExprBody(VexCompLowerer *lo, readonly VexExpr *e, u16 hi
                                            : (*tcls).className;
                         tm = vex_overseer_find_method(tcls, methName);
                         if (tm && (*tm).returnType.len > 0u) {
-                            rty = VexComp_internType(lo, (*tm).returnType);
-                            rSlice = (*tm).returnIsSlice;
+                            VexStr tret;
+                            VexComp_unwrapArrayType((*tm).returnType, (*tm).returnGenericArgs,
+                                                    (*tm).returnGenericArgCount, (*tm).returnIsSlice,
+                                                    &tret, &rSlice);
+                            rty = VexComp_internType(lo, tret);
                         }
                     }
                 } else if (VexStr_equalsC(objName, "String") &&
@@ -2823,6 +3259,31 @@ static u16 VexComp_lowerExprBody(VexCompLowerer *lo, readonly VexExpr *e, u16 hi
                 return r;
             }
             return VexComp_allocReg(lo, voidTy, false);
+        }
+        case VEX_EXPR_VIEW_LIT: {
+            if (hintTypeIdx != 0xFFFFu && hintTypeIdx < (*(*lo).unit).nameCount &&
+                VexStr_equalsC((*(*lo).unit).names[hintTypeIdx].text, "range") &&
+                (*e).as.viewLit.itemCount == 2u) {
+                u16 sReg = VexComp_lowerExpr(lo, (*e).as.viewLit.items[0], i64Ty);
+                u16 eReg = VexComp_lowerExpr(lo, (*e).as.viewLit.items[1], i64Ty);
+                u16 r = VexComp_allocReg(lo, hintTypeIdx, false);
+                VexCompInstr rm;
+                memset(&rm, 0, sizeof(rm));
+                rm.op = (u8) VEX_OP_RANGE_MAKE;
+                rm.dst = r;
+                rm.a = sReg;
+                rm.b = eReg;
+                VexComp_emit(lo, rm);
+                return r;
+            }
+            u16 r = VexComp_allocReg(lo, i32Ty, false);
+            VexCompInstr ins;
+            memset(&ins, 0, sizeof(ins));
+            ins.op = (u8) VEX_OP_CONST_I64;
+            ins.dst = r;
+            ins.imm = 0;
+            VexComp_emit(lo, ins);
+            return r;
         }
         default: {
             u16 r = VexComp_allocReg(lo, i32Ty, false);
@@ -2961,7 +3422,16 @@ static fn VexComp_lowerStmts(VexCompLowerer *lo, VexStmt *readonly *stmts, bytes
                     VexComp_pushLocalEx(lo, (*s).as.varDecl.varName, vreg, elemTy, elemTy, 0u, true);
                     break;
                 }
-                u16 vreg = VexComp_allocReg(lo, vty, (*s).as.varDecl.isSlice);
+                VexStr unwrappedVty;
+                bool vIsSlice = false;
+                VexComp_unwrapArrayType(tname, (*s).as.varDecl.genericArgs, (*s).as.varDecl.genericArgCount,
+                                        (*s).as.varDecl.isSlice, &unwrappedVty, &vIsSlice);
+                if (vIsSlice && !(*s).as.varDecl.isSlice) {
+                    vty = VexComp_internType(lo, unwrappedVty);
+                }
+                u16 vreg = vIsSlice
+                               ? VexComp_allocRegEx(lo, vty, vty, 0u, true)
+                               : VexComp_allocReg(lo, vty, false);
                 if ((*s).as.varDecl.init) {
                     u16 rhs = VexComp_lowerExpr(lo, (*s).as.varDecl.init, vty);
                     VexCompInstr mov;
@@ -2970,12 +3440,16 @@ static fn VexComp_lowerStmts(VexCompLowerer *lo, VexStmt *readonly *stmts, bytes
                     mov.dst = vreg;
                     mov.a = rhs;
                     VexComp_emit(lo, mov);
-                    if ((*s).as.varDecl.isSlice && rhs < (*lo).regCount && (*lo).regTypes[rhs].elemTypeIdx != 0u) {
+                    if (vIsSlice && rhs < (*lo).regCount && (*lo).regTypes[rhs].elemTypeIdx != 0u) {
                         (*lo).regTypes[vreg].elemTypeIdx = (*lo).regTypes[rhs].elemTypeIdx;
                     }
                 }
                 VexComp_pushLocalEx(lo, (*s).as.varDecl.varName, vreg, vty,
-                                    (*lo).regTypes[vreg].elemTypeIdx, 0u, (*s).as.varDecl.isSlice);
+                                    (*lo).regTypes[vreg].elemTypeIdx, 0u, vIsSlice);
+                if ((*lo).ov && (*lo).localCount > 0u && !(*s).as.varDecl.isSlice &&
+                    vex_overseer_find_param_decl((*lo).ov, (*lo).file, (*s).as.varDecl.typeName, nullptr) != nullptr) {
+                    (*lo).locals[(*lo).localCount - 1u].paramDeclName = (*s).as.varDecl.typeName;
+                }
                 break;
             }
             case VEX_STMT_ASSIGN: {
@@ -3274,7 +3748,216 @@ static fn VexComp_lowerStmts(VexCompLowerer *lo, VexStmt *readonly *stmts, bytes
             }
             case VEX_STMT_FOR_IN: {
                 bytes savedLocs = (*lo).localCount;
-                u16 iterReg = VexComp_lowerExpr(lo, (*s).as.forIn.iterable, 0xFFFFu);
+                readonly VexExpr *itExpr = (*s).as.forIn.iterable;
+                bool isScalarRange = itExpr && (*itExpr).kind == VEX_EXPR_SLICE &&
+                                     (*itExpr).as.slice.object &&
+                                     (*(*itExpr).as.slice.object).kind == VEX_EXPR_IDENT &&
+                                     vex_prim_is_int((*(*itExpr).as.slice.object).as.lit) &&
+                                     !VexComp_findLocal(lo, (*(*itExpr).as.slice.object).as.lit);
+                bool isBareRange = !isScalarRange && itExpr &&
+                                   (*itExpr).kind == VEX_EXPR_VIEW_LIT &&
+                                   ((*itExpr).as.viewLit.itemCount == 2u || (*itExpr).as.viewLit.itemCount == 3u) &&
+                                   !(*s).as.forIn.isSlice &&
+                                   ((*s).as.forIn.typeName.len == 0u || vex_prim_is_int((*s).as.forIn.typeName));
+                bool isRangeVar = false;
+                u16 iterPreReg = 0xFFFFu;
+                if (!isScalarRange && !isBareRange) {
+                    iterPreReg = VexComp_lowerExpr(lo, (*s).as.forIn.iterable, 0xFFFFu);
+                    if (iterPreReg < (*lo).regCount && !(*lo).regTypes[iterPreReg].isSlice &&
+                        VexStr_equalsC(VexComp_regTypeName(lo, iterPreReg), "range")) {
+                        isRangeVar = true;
+                    }
+                }
+                if (isScalarRange || isBareRange || isRangeVar) {
+                    VexStr rangeTy = isScalarRange
+                                         ? (*(*itExpr).as.slice.object).as.lit
+                                         : (isBareRange
+                                                ? ((*s).as.forIn.typeName.len > 0u ? (*s).as.forIn.typeName : VexStr_fromC("i32"))
+                                                : ((*s).as.forIn.typeName.len > 0u ? (*s).as.forIn.typeName : VexStr_fromC("i64")));
+                    VexStr varTy = (*s).as.forIn.typeName.len > 0u ? (*s).as.forIn.typeName : rangeTy;
+                    u16 curReg = VexComp_allocReg(lo, i64Ty, false);
+                    u16 endReg = VexComp_allocReg(lo, i64Ty, false);
+                    u16 stepReg = VexComp_allocReg(lo, i64Ty, false);
+                    if (isRangeVar) {
+                        VexCompInstr rs;
+                        memset(&rs, 0, sizeof(rs));
+                        rs.op = (u8) VEX_OP_RANGE_START;
+                        rs.dst = curReg;
+                        rs.a = iterPreReg;
+                        VexComp_emit(lo, rs);
+                        VexCompInstr re;
+                        memset(&re, 0, sizeof(re));
+                        re.op = (u8) VEX_OP_RANGE_END;
+                        re.dst = endReg;
+                        re.a = iterPreReg;
+                        VexComp_emit(lo, re);
+                        VexCompInstr cs;
+                        memset(&cs, 0, sizeof(cs));
+                        cs.op = (u8) VEX_OP_CONST_I64;
+                        cs.dst = stepReg;
+                        cs.imm = 1;
+                        VexComp_emit(lo, cs);
+                    } else {
+                        readonly VexExpr *rStartE = isScalarRange ? (*itExpr).as.slice.start : (*itExpr).as.viewLit.items[0];
+                        readonly VexExpr *rEndE = isScalarRange ? (*itExpr).as.slice.end : (*itExpr).as.viewLit.items[1];
+                        readonly VexExpr *rStepE = isScalarRange
+                                                       ? (*itExpr).as.slice.step
+                                                       : ((*itExpr).as.viewLit.itemCount == 3u ? (*itExpr).as.viewLit.items[2] : nullptr);
+                        u16 curSrc = VexComp_lowerExpr(lo, rStartE, i64Ty);
+                        VexCompInstr mvCur;
+                        memset(&mvCur, 0, sizeof(mvCur));
+                        mvCur.op = (u8) VEX_OP_MOV;
+                        mvCur.dst = curReg;
+                        mvCur.a = curSrc;
+                        VexComp_emit(lo, mvCur);
+                        u16 endSrc = VexComp_lowerExpr(lo, rEndE, i64Ty);
+                        VexCompInstr mvEnd;
+                        memset(&mvEnd, 0, sizeof(mvEnd));
+                        mvEnd.op = (u8) VEX_OP_MOV;
+                        mvEnd.dst = endReg;
+                        mvEnd.a = endSrc;
+                        VexComp_emit(lo, mvEnd);
+                        if (rStepE) {
+                            u16 stepSrc = VexComp_lowerExpr(lo, rStepE, i64Ty);
+                            VexCompInstr mvStep;
+                            memset(&mvStep, 0, sizeof(mvStep));
+                            mvStep.op = (u8) VEX_OP_MOV;
+                            mvStep.dst = stepReg;
+                            mvStep.a = stepSrc;
+                            VexComp_emit(lo, mvStep);
+                        } else {
+                            VexCompInstr cs;
+                            memset(&cs, 0, sizeof(cs));
+                            cs.op = (u8) VEX_OP_CONST_I64;
+                            cs.dst = stepReg;
+                            cs.imm = 1;
+                            VexComp_emit(lo, cs);
+                        }
+                    }
+                    u16 zeroReg = VexComp_allocReg(lo, i64Ty, false);
+                    VexCompInstr cz;
+                    memset(&cz, 0, sizeof(cz));
+                    cz.op = (u8) VEX_OP_CONST_I64;
+                    cz.dst = zeroReg;
+                    cz.imm = 0;
+                    VexComp_emit(lo, cz);
+                    u16 vty = VexComp_internType(lo, varTy);
+                    u16 vreg = VexComp_allocReg(lo, vty, false);
+                    VexComp_pushLocal(lo, (*s).as.forIn.varName, vreg, vty, false);
+
+                    u16 topLbl = (*lo).nextLabel;
+                    (*lo).nextLabel = (u16) ((*lo).nextLabel + 1u);
+                    u16 negLbl = (*lo).nextLabel;
+                    (*lo).nextLabel = (u16) ((*lo).nextLabel + 1u);
+                    u16 bodyLbl = (*lo).nextLabel;
+                    (*lo).nextLabel = (u16) ((*lo).nextLabel + 1u);
+                    u16 contLbl = (*lo).nextLabel;
+                    (*lo).nextLabel = (u16) ((*lo).nextLabel + 1u);
+                    u16 endLbl = (*lo).nextLabel;
+                    (*lo).nextLabel = (u16) ((*lo).nextLabel + 1u);
+                    u16 prevBrk = (*lo).breakLabel;
+                    u16 prevCont = (*lo).continueLabel;
+                    (*lo).breakLabel = endLbl;
+                    (*lo).continueLabel = contLbl;
+
+                    VexComp_emitLabel(lo, topLbl);
+                    u16 isPos = VexComp_allocReg(lo, boolTy, false);
+                    VexCompInstr cpos;
+                    memset(&cpos, 0, sizeof(cpos));
+                    cpos.op = (u8) VEX_OP_CMP_GT;
+                    cpos.dst = isPos;
+                    cpos.a = stepReg;
+                    cpos.b = zeroReg;
+                    VexComp_emit(lo, cpos);
+                    VexCompInstr brPos;
+                    memset(&brPos, 0, sizeof(brPos));
+                    brPos.op = (u8) VEX_OP_BR_IF_FALSE;
+                    brPos.dst = negLbl;
+                    brPos.a = isPos;
+                    VexComp_emit(lo, brPos);
+
+                    u16 cmpLt = VexComp_allocReg(lo, boolTy, false);
+                    VexCompInstr clt;
+                    memset(&clt, 0, sizeof(clt));
+                    clt.op = (u8) VEX_OP_CMP_LT;
+                    clt.dst = cmpLt;
+                    clt.a = curReg;
+                    clt.b = endReg;
+                    VexComp_emit(lo, clt);
+                    VexCompInstr brLt;
+                    memset(&brLt, 0, sizeof(brLt));
+                    brLt.op = (u8) VEX_OP_BR_IF_FALSE;
+                    brLt.dst = endLbl;
+                    brLt.a = cmpLt;
+                    VexComp_emit(lo, brLt);
+                    VexCompInstr jBody;
+                    memset(&jBody, 0, sizeof(jBody));
+                    jBody.op = (u8) VEX_OP_JMP;
+                    jBody.dst = bodyLbl;
+                    VexComp_emit(lo, jBody);
+
+                    VexComp_emitLabel(lo, negLbl);
+                    u16 isNeg = VexComp_allocReg(lo, boolTy, false);
+                    VexCompInstr cneg;
+                    memset(&cneg, 0, sizeof(cneg));
+                    cneg.op = (u8) VEX_OP_CMP_LT;
+                    cneg.dst = isNeg;
+                    cneg.a = stepReg;
+                    cneg.b = zeroReg;
+                    VexComp_emit(lo, cneg);
+                    VexCompInstr brNeg;
+                    memset(&brNeg, 0, sizeof(brNeg));
+                    brNeg.op = (u8) VEX_OP_BR_IF_FALSE;
+                    brNeg.dst = endLbl;
+                    brNeg.a = isNeg;
+                    VexComp_emit(lo, brNeg);
+                    u16 cmpGt = VexComp_allocReg(lo, boolTy, false);
+                    VexCompInstr cgt;
+                    memset(&cgt, 0, sizeof(cgt));
+                    cgt.op = (u8) VEX_OP_CMP_GT;
+                    cgt.dst = cmpGt;
+                    cgt.a = curReg;
+                    cgt.b = endReg;
+                    VexComp_emit(lo, cgt);
+                    VexCompInstr brGt;
+                    memset(&brGt, 0, sizeof(brGt));
+                    brGt.op = (u8) VEX_OP_BR_IF_FALSE;
+                    brGt.dst = endLbl;
+                    brGt.a = cmpGt;
+                    VexComp_emit(lo, brGt);
+
+                    VexComp_emitLabel(lo, bodyLbl);
+                    VexCompInstr mv;
+                    memset(&mv, 0, sizeof(mv));
+                    mv.op = (u8) VEX_OP_MOV;
+                    mv.dst = vreg;
+                    mv.a = curReg;
+                    VexComp_emit(lo, mv);
+                    bytes bodyLocs = (*lo).localCount;
+                    VexComp_lowerStmts(lo, (*s).as.forIn.body, (*s).as.forIn.bodyCount, retTypeIdx);
+                    (*lo).localCount = bodyLocs;
+
+                    VexComp_emitLabel(lo, contLbl);
+                    VexCompInstr inc;
+                    memset(&inc, 0, sizeof(inc));
+                    inc.op = (u8) VEX_OP_ADD;
+                    inc.dst = curReg;
+                    inc.a = curReg;
+                    inc.b = stepReg;
+                    VexComp_emit(lo, inc);
+                    VexCompInstr jmpTop;
+                    memset(&jmpTop, 0, sizeof(jmpTop));
+                    jmpTop.op = (u8) VEX_OP_JMP;
+                    jmpTop.dst = topLbl;
+                    VexComp_emit(lo, jmpTop);
+                    VexComp_emitLabel(lo, endLbl);
+
+                    (*lo).localCount = savedLocs;
+                    (*lo).breakLabel = prevBrk;
+                    (*lo).continueLabel = prevCont;
+                    break;
+                }
+                u16 iterReg = iterPreReg;
                 u16 lenReg = VexComp_allocReg(lo, i64Ty, false);
                 VexCompInstr sl;
                 memset(&sl, 0, sizeof(sl));
@@ -3367,6 +4050,29 @@ static fn VexComp_lowerStmts(VexCompLowerer *lo, VexStmt *readonly *stmts, bytes
             }
             case VEX_STMT_SWITCH: {
                 u16 swReg = VexComp_lowerExpr(lo, (*s).as.switchStmt.expr, 0xFFFFu);
+                readonly VexParamDecl *swParamDecl = nullptr;
+                VexCompLocal *swParamLoc = nullptr;
+                if ((*lo).ov && (*s).as.switchStmt.expr && (*(*s).as.switchStmt.expr).kind == VEX_EXPR_IDENT) {
+                    for (bytes li = (*lo).localCount; li > 0u; li--) {
+                        if (VexStr_equals((*lo).locals[li - 1u].name, (*(*s).as.switchStmt.expr).as.lit)) {
+                            if ((*lo).locals[li - 1u].paramDeclName.len > 0u) {
+                                swParamLoc = &(*lo).locals[li - 1u];
+                                swParamDecl = vex_overseer_find_param_decl((*lo).ov, (*lo).file, (*swParamLoc).paramDeclName, nullptr);
+                            }
+                            break;
+                        }
+                    }
+                }
+                u16 cmpReg = swReg;
+                if (swParamDecl) {
+                    cmpReg = VexComp_allocReg(lo, i64Ty, false);
+                    VexCompInstr rs;
+                    memset(&rs, 0, sizeof(rs));
+                    rs.op = (u8) VEX_OP_RANGE_START;
+                    rs.dst = cmpReg;
+                    rs.a = swReg;
+                    VexComp_emit(lo, rs);
+                }
                 u16 endLbl = (*lo).nextLabel;
                 (*lo).nextLabel = (u16) ((*lo).nextLabel + 1u);
                 u16 prevBrk = (*lo).breakLabel;
@@ -3388,13 +4094,26 @@ static fn VexComp_lowerStmts(VexCompLowerer *lo, VexStmt *readonly *stmts, bytes
                         continue;
                     }
                     for (bytes v = 0u; v < (*sc).valueCount; v++) {
-                        u16 vr = VexComp_lowerExpr(lo, (*sc).values[v], (*lo).regTypes[swReg].typeIdx);
+                        u16 vr = 0u;
+                        if (swParamDecl && (*sc).values[v] && (*(*sc).values[v]).kind == VEX_EXPR_MEMBER) {
+                            bytes tagIdx = 0u;
+                            (discard) vex_overseer_find_param_variant(swParamDecl, (*(*sc).values[v]).as.member.field, &tagIdx);
+                            vr = VexComp_allocReg(lo, i64Ty, false);
+                            VexCompInstr tc;
+                            memset(&tc, 0, sizeof(tc));
+                            tc.op = (u8) VEX_OP_CONST_I64;
+                            tc.dst = vr;
+                            tc.imm = (i64) tagIdx;
+                            VexComp_emit(lo, tc);
+                        } else {
+                            vr = VexComp_lowerExpr(lo, (*sc).values[v], (*lo).regTypes[swReg].typeIdx);
+                        }
                         u16 eq = VexComp_allocReg(lo, boolTy, false);
                         VexCompInstr ce;
                         memset(&ce, 0, sizeof(ce));
                         ce.op = (u8) VEX_OP_CMP_EQ;
                         ce.dst = eq;
-                        ce.a = swReg;
+                        ce.a = cmpReg;
                         ce.b = vr;
                         VexComp_emit(lo, ce);
                         u16 nextLbl = (*lo).nextLabel;
@@ -3422,8 +4141,22 @@ static fn VexComp_lowerStmts(VexCompLowerer *lo, VexStmt *readonly *stmts, bytes
                 for (bytes c = 0u; c < cc; c++) {
                     VexComp_emitLabel(lo, caseLbls[c]);
                     bytes savedLocs = (*lo).localCount;
+                    VexStr prevPV;
+                    memset(&prevPV, 0, sizeof(VexStr));
+                    bool narrowed = false;
+                    if (swParamLoc && !(*s).as.switchStmt.cases[c].isDefault &&
+                        (*s).as.switchStmt.cases[c].valueCount == 1u &&
+                        (*s).as.switchStmt.cases[c].values[0] &&
+                        (*(*s).as.switchStmt.cases[c].values[0]).kind == VEX_EXPR_MEMBER) {
+                        prevPV = (*swParamLoc).paramVariant;
+                        (*swParamLoc).paramVariant = (*(*s).as.switchStmt.cases[c].values[0]).as.member.field;
+                        narrowed = true;
+                    }
                     VexComp_lowerStmts(lo, (*s).as.switchStmt.cases[c].body,
                                        (*s).as.switchStmt.cases[c].bodyCount, retTypeIdx);
+                    if (narrowed && swParamLoc) {
+                        (*swParamLoc).paramVariant = prevPV;
+                    }
                     (*lo).localCount = savedLocs;
                 }
                 VexComp_emitLabel(lo, endLbl);
@@ -3833,9 +4566,21 @@ bool vex_compactor_pack_file(VexCompilerArena *arena,
             readonly VexMethod *meth = &(*f).methods[m];
             VexCompMethod *cm = &(*out).methods[m];
             memset(cm, 0, sizeof(VexCompMethod));
-            u16 retTyIdx = VexComp_internType(&lo, (*meth).returnType);
+            VexStr retTyStr;
+            bool retIsSlice = false;
+            VexComp_unwrapArrayType((*meth).returnType, (*meth).returnGenericArgs, (*meth).returnGenericArgCount,
+                                    (*meth).returnIsSlice, &retTyStr, &retIsSlice);
+            u16 retTyIdx = VexComp_internType(&lo, retTyStr);
+            VexStr packedMethName = (*meth).name;
+            if (!(*meth).isExtern && (*meth).paramCount >= 1u) {
+                readonly VexParamDecl *mpd = nullptr;
+                readonly VexParamVariant *mpv = nullptr;
+                if (VexComp_resolveParamField(ov, f, &(*meth).params[0], &mpd, &mpv) && mpv) {
+                    packedMethName = VexComp_mangleVariantMethod(arena, (*meth).name, (*mpv).name);
+                }
+            }
             u16 nmIdx = VexComp_internName(&lo, (*meth).isExtern ? (u8) VEX_CNAME_EXTERN_FN : (u8) VEX_CNAME_FN,
-                                           (*meth).name, (*meth).returnIsSlice ? 1u : 0u,
+                                           packedMethName, retIsSlice ? 1u : 0u,
                                            retTyIdx, (u16) (*meth).paramCount);
             (*cm).nameIdx = nmIdx;
             (*cm).docComment = (*meth).docComment;
@@ -3843,8 +4588,8 @@ bool vex_compactor_pack_file(VexCompilerArena *arena,
                 hasAnyDoc = true;
             }
             (*cm).retTypeIdx = retTyIdx;
-            (*cm).retIsSlice = (*meth).returnIsSlice;
-            (*cm).retFlags = (*meth).returnIsSlice ? (u8) VEX_CREG_SLICE : 0u;
+            (*cm).retIsSlice = retIsSlice;
+            (*cm).retFlags = retIsSlice ? (u8) VEX_CREG_SLICE : 0u;
             if ((*meth).isPrivate) { (*cm).flags |= VEX_CFN_PRIVATE; }
             if ((*meth).isInternal) { (*cm).flags |= VEX_CFN_INTERNAL; }
             if ((*meth).isExtern) { (*cm).flags |= VEX_CFN_EXTERN; }
@@ -3901,6 +4646,10 @@ bool vex_compactor_pack_file(VexCompilerArena *arena,
                                                    ? VexStr_fromC("string")
                                                    : (*meth).params[p].typeName));
                     bool pIsSlice = isFnP ? false : ((*meth).params[p].isSlice || isVar);
+                    if (!isFnP && !(*meth).params[p].isSelf) {
+                        VexComp_unwrapArrayType(pty, (*meth).params[p].genericArgs, (*meth).params[p].genericArgCount,
+                                                pIsSlice, &pty, &pIsSlice);
+                    }
                     u8 pflags = 0u;
                     if (pIsSlice) { pflags = (u8) (pflags | VEX_CPARAM_SLICE); }
                     if ((*meth).params[p].isSelf) { pflags = (u8) (pflags | VEX_CPARAM_SELF); }
@@ -3955,12 +4704,24 @@ bool vex_compactor_pack_file(VexCompilerArena *arena,
                     if (lo.localCount > 0u) {
                         bool isImpSelf = needImplicitSelf && p == 0u;
                         bytes astIdx = needImplicitSelf ? (p > 0u ? (bytes) (p - 1u) : (*meth).paramCount) : (bytes) p;
-                        if (!isImpSelf && astIdx < (*meth).paramCount && (*meth).params[astIdx].isFnParam) {
-                            lo.locals[lo.localCount - 1u].isFnVar = true;
-                            lo.locals[lo.localCount - 1u].fnRetTypeIdx =
-                                (*meth).params[astIdx].fnReturnType.len > 0u
-                                    ? VexComp_internType(&lo, (*meth).params[astIdx].fnReturnType)
-                                    : VexComp_internType(&lo, VexStr_fromC("void"));
+                        if (!isImpSelf && astIdx < (*meth).paramCount) {
+                            if ((*meth).params[astIdx].isFnParam) {
+                                lo.locals[lo.localCount - 1u].isFnVar = true;
+                                lo.locals[lo.localCount - 1u].fnRetTypeIdx =
+                                    (*meth).params[astIdx].fnReturnType.len > 0u
+                                        ? VexComp_internType(&lo, (*meth).params[astIdx].fnReturnType)
+                                        : VexComp_internType(&lo, VexStr_fromC("void"));
+                            } else {
+                                readonly VexParamDecl *ppd = nullptr;
+                                readonly VexParamVariant *ppv = nullptr;
+                                if (VexComp_resolveParamField(ov, f, &(*meth).params[astIdx], &ppd, &ppv) && ppd && ppv) {
+                                    lo.locals[lo.localCount - 1u].paramDeclName = (*ppd).name;
+                                    lo.locals[lo.localCount - 1u].paramVariant = (*ppv).name;
+                                } else if (!(*meth).params[astIdx].isSlice &&
+                                           vex_overseer_find_param_decl(ov, f, (*meth).params[astIdx].typeName, nullptr) != nullptr) {
+                                    lo.locals[lo.localCount - 1u].paramDeclName = (*meth).params[astIdx].typeName;
+                                }
+                            }
                         }
                     }
                 }
@@ -4046,6 +4807,10 @@ bool vex_compactor_pack_file(VexCompilerArena *arena,
                     bool isFnP = (*lp).isFnParam;
                     VexStr pty = isFnP ? VexStr_fromC("u64") : (*lp).typeName;
                     bool pIsSlice = isFnP ? false : (*lp).isSlice;
+                    if (!isFnP) {
+                        VexComp_unwrapArrayType(pty, (*lp).genericArgs, (*lp).genericArgCount,
+                                                pIsSlice, &pty, &pIsSlice);
+                    }
                     u8 pflags = pIsSlice ? (u8) VEX_CPARAM_SLICE : 0u;
                     (*cm).params[p].nameIdx = VexComp_internName(&lo, (u8) VEX_CNAME_STR, (*lp).name, 0u, 0u, 0u);
                     (*cm).params[p].typeIdx = VexComp_internType(&lo, pty);
@@ -4481,13 +5246,13 @@ bool vex_compactor_write_file(VexCompilerArena *arena,
     }
     FILE *fp = fopen(outPath, "wb");
     if (!fp) {
-        fprintf(stderr, "error: [COMPACTOR]: cannot open '%s' for writing\n", outPath);
+        vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "error: [COMPACTOR]: cannot open '%s' for writing\n", outPath);
         return false;
     }
     bytes written = fwrite(data, 1u, len, fp);
     fclose(fp);
     if (written != len) {
-        fprintf(stderr, "error: [COMPACTOR]: short write to '%s'\n", outPath);
+        vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "error: [COMPACTOR]: short write to '%s'\n", outPath);
         return false;
     }
     return true;
