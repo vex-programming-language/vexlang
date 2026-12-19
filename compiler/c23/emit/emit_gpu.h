@@ -90,6 +90,9 @@ typedef struct VexGpuEmitCtx {
     bool                  inEntry;
     VexGpuBuf            *out;
     u32                   indent;
+    VexStr                localNames[64];
+    VexStr                localTypes[64];
+    bytes                 localCount;
 } VexGpuEmitCtx;
 
 
