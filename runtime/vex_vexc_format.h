@@ -147,6 +147,7 @@
 #define VEX_OP_NEG_VAL               0x1Au
 #define VEX_OP_NOT_VAL               0x1Bu
 #define VEX_OP_BNOT_VAL              0x1Cu
+#define VEX_OP_BIT_WINDOW_VAL        0x1Du
 
 #define VEX_OP_CMP_EQ_VAL            0x20u
 #define VEX_OP_CMP_NEQ_VAL           0x21u
@@ -175,6 +176,7 @@
 #define VEX_OP_SECURE_READ_VAL       0x4Cu
 #define VEX_OP_SECURE_WRITE_VAL      0x4Du
 #define VEX_OP_SECURE_WIPE_VAL       0x4Eu
+#define VEX_OP_RANGE_MAKE_VAL        0x4Fu
 
 #define VEX_OP_CALL_LOCAL_VAL        0x50u
 #define VEX_OP_CALL_EXTERN_VAL       0x51u
@@ -185,6 +187,8 @@
 #define VEX_OP_GPU_FROM_DISCRETE_VAL 0x56u
 #define VEX_OP_CALL_INDIRECT_VAL     0x57u
 #define VEX_OP_CONST_FN_VAL          0x58u
+#define VEX_OP_RANGE_START_VAL       0x59u
+#define VEX_OP_RANGE_END_VAL         0x5Au
 
 #define VEX_OP_LABEL_VAL             0x60u
 #define VEX_OP_JMP_VAL               0x61u
