@@ -49,7 +49,8 @@ static VexStmt **VexParser_bodyStmts(VexParser *p, bytes *outCount)
         return nullptr;
     }
     if (VexParser_check(p, VEX_TOK_RBRACE) || VexParser_check(p, VEX_TOK_EOF) ||
-        VexParser_check(p, VEX_TOK_KW_CASE) || VexParser_check(p, VEX_TOK_KW_DEFAULT)) {
+        VexParser_check(p, VEX_TOK_KW_CASE) ||
+        (VexParser_check(p, VEX_TOK_KW_ELSE) && VexParser_peekAt(p, 1u).kind == VEX_TOK_COLON)) {
         VexParser_error(p, VexParser_peek(p), "expected '{', ';', or statement");
         *outCount = 0u;
         return nullptr;
@@ -81,30 +82,24 @@ bool VexParser_parsePostfixBlock(VexParser *p)
 static bool VexParser_looksLikeVarDecl(readonly VexParser *p)
 {
     bytes off = 0u;
-    while (VexParser_peekAt(p, off).kind == VEX_TOK_DIR_ANNOTATION ||
-           (VexParser_peekAt(p, off).kind == VEX_TOK_KW_ATOMIC &&
-            VexParser_peekAt(p, off + 1u).kind != VEX_TOK_LT)) {
-        if (VexParser_peekAt(p, off).kind == VEX_TOK_DIR_ANNOTATION) {
+    while (VexParser_peekAt(p, off).kind == VEX_TOK_DIR_ANNOTATION) {
+        off = off + 1u;
+        if (VexParser_peekAt(p, off).kind == VEX_TOK_DOT &&
+            VexParser_peekAt(p, off + 1u).kind == VEX_TOK_IDENT) {
+            off = off + 2u;
+        }
+        if (VexParser_peekAt(p, off).kind == VEX_TOK_LPAREN) {
             off = off + 1u;
-            if (VexParser_peekAt(p, off).kind == VEX_TOK_DOT &&
-                VexParser_peekAt(p, off + 1u).kind == VEX_TOK_IDENT) {
-                off = off + 2u;
-            }
-            if (VexParser_peekAt(p, off).kind == VEX_TOK_LPAREN) {
-                off = off + 1u;
-                i32 adepth = 1;
-                while (adepth > 0 && VexParser_peekAt(p, off).kind != VEX_TOK_EOF) {
-                    VexTokenKind ak = VexParser_peekAt(p, off).kind;
-                    if (ak == VEX_TOK_LPAREN) {
-                        adepth = adepth + 1;
-                    } else if (ak == VEX_TOK_RPAREN) {
-                        adepth = adepth - 1;
-                    }
-                    off = off + 1u;
+            i32 adepth = 1;
+            while (adepth > 0 && VexParser_peekAt(p, off).kind != VEX_TOK_EOF) {
+                VexTokenKind ak = VexParser_peekAt(p, off).kind;
+                if (ak == VEX_TOK_LPAREN) {
+                    adepth = adepth + 1;
+                } else if (ak == VEX_TOK_RPAREN) {
+                    adepth = adepth - 1;
                 }
+                off = off + 1u;
             }
-        } else {
-            off = off + 1u;
         }
     }
     if (VexParser_peekAt(p, off).kind == VEX_TOK_KW_FN &&
@@ -122,9 +117,7 @@ static bool VexParser_looksLikeVarDecl(readonly VexParser *p)
         }
         return pdepth == 0 && VexParser_peekAt(p, off).kind == VEX_TOK_IDENT;
     }
-    if (VexParser_peekAt(p, off).kind != VEX_TOK_IDENT &&
-        !(VexParser_peekAt(p, off).kind == VEX_TOK_KW_ATOMIC &&
-          VexParser_peekAt(p, off + 1u).kind == VEX_TOK_LT)) {
+    if (VexParser_peekAt(p, off).kind != VEX_TOK_IDENT) {
         return false;
     }
     off = off + 1u;
@@ -195,12 +188,9 @@ static bool VexParser_looksLikeVarDecl(readonly VexParser *p)
 static fn VexParser_parseForQualifiers(VexParser *p, bool *isFinal, bool *isAtomic,
                                        bool *isNotNull, bool *isNonZero, bool *isAbsolute)
 {
-    while (VexParser_check(p, VEX_TOK_KW_ATOMIC) || VexParser_check(p, VEX_TOK_DIR_ANNOTATION)) {
-        if (VexParser_match(p, VEX_TOK_KW_ATOMIC)) {
-            if (isAtomic) {
-                *isAtomic = true;
-            }
-        } else if (VexParser_check(p, VEX_TOK_DIR_ANNOTATION)) {
+    (discard) isAtomic;
+    while (VexParser_check(p, VEX_TOK_DIR_ANNOTATION)) {
+        {
             VexToken at = VexParser_advance(p);
             AnnotationId aid = Annotation_findId(VexParser_tokStr(at));
             if (aid == ANNOT_FINAL && isFinal) {
@@ -545,11 +535,11 @@ static VexStmt *VexParser_switchStmt(VexParser *p, VexToken kw)
                 }
                 (discard) VexParser_expect(p, VEX_TOK_COLON, "expected ':' after case label");
             }
-        } else if (VexParser_match(p, VEX_TOK_KW_DEFAULT)) {
+        } else if (VexParser_match(p, VEX_TOK_KW_ELSE)) {
             arm.isDefault = true;
-            (discard) VexParser_expect(p, VEX_TOK_COLON, "expected ':' after 'default'");
+            (discard) VexParser_expect(p, VEX_TOK_COLON, "expected ':' after 'else'");
         } else {
-            VexParser_error(p, VexParser_peek(p), "expected 'case' or 'default' in switch");
+            VexParser_error(p, VexParser_peek(p), "expected 'case' or 'else' in switch");
             (discard) VexParser_advance(p);
             continue;
         }
@@ -563,7 +553,7 @@ static VexStmt *VexParser_switchStmt(VexParser *p, VexToken kw)
                    VexParser_check(p, VEX_TOK_RBRACE) ||
                    VexParser_check(p, VEX_TOK_EOF) ||
                    VexParser_check(p, VEX_TOK_KW_CASE) ||
-                   VexParser_check(p, VEX_TOK_KW_DEFAULT)) {
+                   (VexParser_check(p, VEX_TOK_KW_ELSE) && VexParser_peekAt(p, 1u).kind == VEX_TOK_COLON)) {
             VexParser_error(p, VexParser_peek(p),
                             "[EMPTY]: switch arm requires a statement or '{ ... }' block (fallthrough is forbidden)");
             if (VexParser_check(p, VEX_TOK_SEMI)) {
@@ -601,7 +591,8 @@ static VexStmt *VexParser_ifStmt(VexParser *p, VexToken kw)
     VexParser_checkAssignInCond(p);
     (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after if condition");
     (*s).as.ifStmt.thenStmts = VexParser_bodyStmts(p, &(*s).as.ifStmt.thenCount);
-    if (VexParser_match(p, VEX_TOK_KW_ELSE)) {
+    if (VexParser_check(p, VEX_TOK_KW_ELSE) && VexParser_peekAt(p, 1u).kind != VEX_TOK_COLON) {
+        (discard) VexParser_advance(p);
         if (VexParser_check(p, VEX_TOK_KW_IF)) {
             VexToken nestedIf = VexParser_advance(p);
             VexStmt **elseArr = (VexStmt**) VexCompilerArena_alloc((*p).arena, sizeof(VexStmt*));
@@ -711,7 +702,10 @@ static VexStmt *VexParser_stmtImpl(VexParser *p)
         return s;
     }
 
-    if (VexParser_match(p, VEX_TOK_KW_DECONSTRUCT)) {
+    if (VexParser_check(p, VEX_TOK_IDENT) &&
+        VexStr_equalsC(VexParser_tokStr(t), "deconstruct") &&
+        VexParser_peekAt(p, 1u).kind == VEX_TOK_LPAREN) {
+        (discard) VexParser_advance(p);
         VexStmt *s = VexParser_allocStmt(p, VEX_STMT_DECONSTRUCT, t);
         (discard) VexParser_expect(p, VEX_TOK_LPAREN, "expected '(' after 'deconstruct'");
         (*s).as.decon.target = VexParser_expr(p);
@@ -733,29 +727,26 @@ static VexStmt *VexParser_stmtImpl(VexParser *p)
         bool isAbsolute = false;
         bool hasIntention = false;
         bool isSlice = false;
-        while (VexParser_check(p, VEX_TOK_DIR_ANNOTATION) ||
-               (VexParser_check(p, VEX_TOK_KW_ATOMIC) && VexParser_peekAt(p, 1u).kind != VEX_TOK_LT)) {
-            if (VexParser_check(p, VEX_TOK_DIR_ANNOTATION)) {
-                VexAnnotUse use = VexParser_parseAnnotationUse(p);
-                AnnotationId aid = Annotation_findId(use.name);
-                if (aid == ANNOT_FINAL) {
-                    isFinal = true;
-                } else if (aid == ANNOT_NONZERO) {
-                    isNonZero = true;
-                } else if (aid == ANNOT_ABSOLUTE) {
-                    isAbsolute = true;
-                } else if (aid == ANNOT_INTENTION) {
-                    hasIntention = true;
-                }
-            }
-            if (VexParser_check(p, VEX_TOK_KW_ATOMIC) && VexParser_peekAt(p, 1u).kind != VEX_TOK_LT) {
-                (discard) VexParser_advance(p);
-                isAtomic = true;
+        while (VexParser_check(p, VEX_TOK_DIR_ANNOTATION)) {
+            VexAnnotUse use = VexParser_parseAnnotationUse(p);
+            AnnotationId aid = Annotation_findId(use.name);
+            if (aid == ANNOT_FINAL) {
+                isFinal = true;
+            } else if (aid == ANNOT_NONZERO) {
+                isNonZero = true;
+            } else if (aid == ANNOT_ABSOLUTE) {
+                isAbsolute = true;
+            } else if (aid == ANNOT_INTENTION) {
+                hasIntention = true;
             }
         }
         bool isVoidFn = VexParser_check(p, VEX_TOK_KW_FN) &&
                         VexParser_peekAt(p, 1u).kind == VEX_TOK_LPAREN;
-        bool isTypedFn = VexParser_check(p, VEX_TOK_IDENT) &&
+        bool isParamPrim = VexParser_check(p, VEX_TOK_IDENT) &&
+                           (VexStr_equalsC(VexParser_tokStr(VexParser_peek(p)), "varutf8") ||
+                            VexStr_equalsC(VexParser_tokStr(VexParser_peek(p)), "varutf16")) &&
+                           VexParser_peekAt(p, 1u).kind == VEX_TOK_LPAREN;
+        bool isTypedFn = !isParamPrim && VexParser_check(p, VEX_TOK_IDENT) &&
                          (VexParser_peekAt(p, 1u).kind == VEX_TOK_KW_FN ||
                           VexParser_peekAt(p, 1u).kind == VEX_TOK_LPAREN);
         if (isVoidFn || isTypedFn) {
@@ -868,6 +859,7 @@ static VexStmt *VexParser_stmtImpl(VexParser *p)
             return s;
         }
         VexToken ty = VexParser_advance(p);
+        VexStr tyName = VexParser_parseParameterizedPrimType(p, ty);
         VexStr arrayLen;
         arrayLen.data = nullptr;
         arrayLen.len = 0u;
@@ -893,7 +885,7 @@ static VexStmt *VexParser_stmtImpl(VexParser *p)
         (discard) VexParser_expect(p, VEX_TOK_SEMI, "expected ';' after variable declaration");
         if (chainCount == 1u) {
             VexStmt *s = VexParser_allocStmt(p, VEX_STMT_VAR_DECL, ty);
-            (*s).as.varDecl.typeName = VexParser_tokStr(ty);
+            (*s).as.varDecl.typeName = tyName;
             (*s).as.varDecl.genericArgs = gargs;
             (*s).as.varDecl.genericArgCount = gcount;
             (*s).as.varDecl.varName = VexParser_tokStr(nm);
@@ -919,7 +911,7 @@ static VexStmt *VexParser_stmtImpl(VexParser *p)
         for (bytes ci = 0u; ci < chainCount; ci++) {
             bytes srcIdx = chainCount - 1u - ci;
             VexStmt *ds = VexParser_allocStmt(p, VEX_STMT_VAR_DECL, ty);
-            (*ds).as.varDecl.typeName = VexParser_tokStr(ty);
+            (*ds).as.varDecl.typeName = tyName;
             (*ds).as.varDecl.genericArgs = gargs;
             (*ds).as.varDecl.genericArgCount = gcount;
             (*ds).as.varDecl.varName = VexParser_tokStr(chainToks[srcIdx]);
