@@ -11,7 +11,7 @@ class Callbacks {
 
     construct() {
         self.onDone = Callbacks::defaultDone;
-        self.anyCallback = Math::sinf;
+        self.anyCallback = Math::sin;
         self.clampFn = Math::clamp;
     }
 
