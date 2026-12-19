@@ -49,10 +49,10 @@ typedef enum VexTrapId {
 } VexTrapId;
 
 typedef struct VexTrapMeta {
-    string key;
-    string code;
-    string msg;
-    string tip;
+    const char *key;
+    const char *code;
+    const char *msg;
+    const char *tip;
 } VexTrapMeta;
 
 static inline const VexTrapMeta *vex_trap_meta(VexTrapId id)
@@ -313,20 +313,20 @@ static inline const VexTrapMeta *vex_trap_meta(VexTrapId id)
 
 static inline _Noreturn fn vex_trap_emit_msg(
     VexTrapId id,
-    string file,
+    const char *file,
     u32 line,
-    string msgOverride,
+    const char *msgOverride,
     const void *ptr,
     const VexArena *arena)
 {
     const VexTrapMeta *m = vex_trap_meta(id);
-    string msg = msgOverride != nullptr ? msgOverride : (*m).msg;
+    const char *msg = msgOverride != nullptr ? msgOverride : (*m).msg;
     vex_crash_dump((*m).code, file, line, msg, ptr, arena, (*m).tip);
 }
 
 static inline _Noreturn fn vex_trap_emit(
     VexTrapId id,
-    string file,
+    const char *file,
     u32 line,
     const void *ptr,
     const VexArena *arena)
