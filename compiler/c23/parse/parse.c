@@ -529,7 +529,10 @@ static fn VexParser_paramList(VexParser *p, VexMethod *m)
                     if (isTypedFn) {
                         VexToken rt = VexParser_advance(p);
                         param.fnReturnType = VexParser_tokStr(rt);
-                        (discard) VexParser_match(p, VEX_TOK_KW_FN);
+                        if (VexParser_check(p, VEX_TOK_KW_FN)) {
+                            VexToken fnTok = VexParser_advance(p);
+                            VexParser_error(p, fnTok, "[PARSE]: function types do not use 'T fn(...)'; write 'T(...)' for value-returning functions or 'fn(...)' for void functions");
+                        }
                     } else {
                         (discard) VexParser_expect(p, VEX_TOK_KW_FN, "expected 'fn'");
                     }
@@ -799,7 +802,25 @@ static fn VexParser_annotationFieldDecl(VexParser *p, VexFile *f, bool isInterna
     (*f).annotationCount = (*f).annotationCount + 1u;
 }
 
-static fn VexParser_fieldBlock(VexParser *p, VexFile *f);
+static bool VexParser_platformMatches(const VexAnnotUse *annots, bytes count)
+{
+    bool sawPlatform = false;
+    bool anyMatch = false;
+    for (bytes i = 0u; i < count; i++) {
+        if (annots[i].owner.len == 0u || VexStr_equalsC(annots[i].owner, "Annotation")) {
+            AnnotationId aid = Annotation_findId(annots[i].name);
+            if (Annotation_isPlatformAnnot(aid)) {
+                sawPlatform = true;
+                if (Annotation_matchesActiveTarget(aid)) {
+                    anyMatch = true;
+                }
+            }
+        }
+    }
+    return !sawPlatform || anyMatch;
+}
+
+static fn VexParser_fieldBlock(VexParser *p, VexFile *f, bool keep);
 
 static VexGenericBound VexParser_parseGenericBound(VexParser *p)
 {
@@ -829,7 +850,7 @@ static VexGenericBound VexParser_parseGenericBound(VexParser *p)
     return bound;
 }
 
-static fn VexParser_structBlock(VexParser *p, VexFile *f)
+static fn VexParser_structBlock(VexParser *p, VexFile *f, bool keep)
 {
     VexToken skw = VexParser_expect(p, VEX_TOK_KW_STRUCT, "expected 'struct'");
     if ((*f).hasExplicitStruct) {
@@ -868,10 +889,10 @@ static fn VexParser_structBlock(VexParser *p, VexFile *f)
         }
         (discard) VexParser_expect(p, VEX_TOK_GT, "expected '>' after generic type parameters");
     }
-    VexParser_fieldBlock(p, f);
+    VexParser_fieldBlock(p, f, keep);
 }
 
-static fn VexParser_fieldBlock(VexParser *p, VexFile *f)
+static fn VexParser_fieldBlock(VexParser *p, VexFile *f, bool keep)
 {
     (discard) VexParser_expect(p, VEX_TOK_LBRACE, "expected '{' after 'struct'");
     (*f).hasStruct = true;
@@ -922,7 +943,10 @@ static fn VexParser_fieldBlock(VexParser *p, VexFile *f)
             if (isTypedFn) {
                 VexToken rt = VexParser_advance(p);
                 fld.fnReturnType = VexParser_tokStr(rt);
-                (discard) VexParser_match(p, VEX_TOK_KW_FN);
+                if (VexParser_check(p, VEX_TOK_KW_FN)) {
+                    VexToken fnTok = VexParser_advance(p);
+                    VexParser_error(p, fnTok, "[PARSE]: function types do not use 'T fn(...)'; write 'T(...)' for value-returning functions or 'fn(...)' for void functions");
+                }
             } else {
                 (discard) VexParser_expect(p, VEX_TOK_KW_FN, "expected 'fn'");
             }
@@ -989,16 +1013,18 @@ static fn VexParser_fieldBlock(VexParser *p, VexFile *f)
             continue;
         }
 
-        if ((*f).fieldCount == fieldCap) {
-            bytes next = fieldCap > 0u ? fieldCap * 2u : 8u;
-            (*f).fields = (VexField*) VexCompilerArena_grow(
-                (*p).arena, (*f).fields,
-                fieldCap * sizeof(VexField),
-                next * sizeof(VexField));
-            fieldCap = next;
+        if (keep && VexParser_platformMatches(fld.annots, fld.annotCount)) {
+            if ((*f).fieldCount == fieldCap) {
+                bytes next = fieldCap > 0u ? fieldCap * 2u : 8u;
+                (*f).fields = (VexField*) VexCompilerArena_grow(
+                    (*p).arena, (*f).fields,
+                    fieldCap * sizeof(VexField),
+                    next * sizeof(VexField));
+                fieldCap = next;
+            }
+            (*f).fields[(*f).fieldCount] = fld;
+            (*f).fieldCount = (*f).fieldCount + 1u;
         }
-        (*f).fields[(*f).fieldCount] = fld;
-        (*f).fieldCount = (*f).fieldCount + 1u;
 
         if (!VexParser_match(p, VEX_TOK_COMMA)) {
             (discard) VexParser_match(p, VEX_TOK_SEMI);
@@ -1076,7 +1102,7 @@ static bool VexParser_endsWithC(VexStr s, string suf)
     return memcmp(s.data + (s.len - slen), suf, slen) == 0;
 }
 
-static fn VexParser_externBlock(VexParser *p, VexFile *f)
+static fn VexParser_externBlock(VexParser *p, VexFile *f, bool keep)
 {
     VexToken kw = VexParser_expect(p, VEX_TOK_DIR_ANNOTATION, "expected '#extern'");
     VexExternBlock eb;
@@ -1112,20 +1138,78 @@ static fn VexParser_externBlock(VexParser *p, VexFile *f)
         (discard) VexParser_expect(p, VEX_TOK_LPAREN, "expected '(' in extern declaration");
         if (!VexParser_check(p, VEX_TOK_RPAREN)) {
             ef.hasParams = true;
-            i32 pdepth = 1;
-            while (pdepth > 0 && !VexParser_check(p, VEX_TOK_EOF)) {
-                if (VexParser_check(p, VEX_TOK_LPAREN)) {
-                    pdepth = pdepth + 1;
-                    (discard) VexParser_advance(p);
-                } else if (VexParser_check(p, VEX_TOK_RPAREN)) {
-                    pdepth = pdepth - 1;
-                    if (pdepth == 0) {
-                        break;
+            while (!VexParser_check(p, VEX_TOK_RPAREN) && !VexParser_check(p, VEX_TOK_EOF)) {
+                VexParam pr;
+                memset(&pr, 0, sizeof(VexParam));
+                pr.line = VexParser_peek(p).line;
+                bool isTypedFn = VexParser_check(p, VEX_TOK_IDENT) &&
+                                 VexParser_peekAt(p, 1u).kind == VEX_TOK_LPAREN;
+                bool isVoidFn = VexParser_check(p, VEX_TOK_KW_FN);
+                if (isTypedFn || isVoidFn) {
+                    pr.isFnParam = true;
+                    if (isTypedFn) {
+                        VexToken rt = VexParser_advance(p);
+                        pr.fnReturnType = VexParser_tokStr(rt);
+                    } else {
+                        (discard) VexParser_advance(p);
                     }
-                    (discard) VexParser_advance(p);
-                } else {
-                    (discard) VexParser_advance(p);
+                    (discard) VexParser_expect(p, VEX_TOK_LPAREN, "expected '(' for extern fn parameter type");
+                    bytes fcap = 0u;
+                    if (!VexParser_check(p, VEX_TOK_RPAREN)) {
+                        do {
+                            VexToken pt = VexParser_expect(p, VEX_TOK_IDENT, "expected extern fn param type");
+                            if (VexParser_check(p, VEX_TOK_IDENT)) {
+                                (discard) VexParser_advance(p);
+                            }
+                            if (pr.fnParamCount == fcap) {
+                                bytes next = fcap > 0u ? fcap * 2u : 4u;
+                                pr.fnParamTypes = (VexStr*) VexCompilerArena_grow(
+                                    (*p).arena, pr.fnParamTypes,
+                                    fcap * sizeof(VexStr), next * sizeof(VexStr));
+                                fcap = next;
+                            }
+                            pr.fnParamTypes[pr.fnParamCount] = VexParser_tokStr(pt);
+                            pr.fnParamCount = pr.fnParamCount + 1u;
+                        } while (VexParser_match(p, VEX_TOK_COMMA));
+                    }
+                    (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after extern fn param types");
+                    if (VexParser_check(p, VEX_TOK_IDENT)) {
+                        VexToken pnm = VexParser_advance(p);
+                        pr.name = VexParser_tokStr(pnm);
+                    }
+                } else if (VexParser_check(p, VEX_TOK_IDENT)) {
+                    VexToken pty = VexParser_advance(p);
+                    pr.typeName = VexParser_tokStr(pty);
+                    pr.isSlice = VexParser_parsePostfixBlock(p);
+                    if (VexParser_check(p, VEX_TOK_IDENT)) {
+                        VexToken pnm = VexParser_advance(p);
+                        pr.name = VexParser_tokStr(pnm);
+                    }
                 }
+                i32 pdepth = 0;
+                while (!VexParser_check(p, VEX_TOK_EOF)) {
+                    if (VexParser_check(p, VEX_TOK_LPAREN)) {
+                        pdepth = pdepth + 1;
+                        (discard) VexParser_advance(p);
+                    } else if (VexParser_check(p, VEX_TOK_RPAREN)) {
+                        if (pdepth == 0) {
+                            break;
+                        }
+                        pdepth = pdepth - 1;
+                        (discard) VexParser_advance(p);
+                    } else if (VexParser_check(p, VEX_TOK_COMMA) && pdepth == 0) {
+                        break;
+                    } else {
+                        (discard) VexParser_advance(p);
+                    }
+                }
+                ef.params = (VexParam*) VexCompilerArena_grow(
+                    (*p).arena, ef.params,
+                    ef.paramCount * sizeof(VexParam),
+                    (ef.paramCount + 1u) * sizeof(VexParam));
+                ef.params[ef.paramCount] = pr;
+                ef.paramCount = ef.paramCount + 1u;
+                (discard) VexParser_match(p, VEX_TOK_COMMA);
             }
         }
         (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' in extern declaration");
@@ -1144,12 +1228,14 @@ static fn VexParser_externBlock(VexParser *p, VexFile *f)
     (discard) VexParser_expect(p, VEX_TOK_RBRACE, "expected '}' after extern block");
     (discard) VexParser_match(p, VEX_TOK_SEMI);
 
-    (*f).externs = (VexExternBlock*) VexCompilerArena_grow(
-        (*p).arena, (*f).externs,
-        (*f).externCount * sizeof(VexExternBlock),
-        ((*f).externCount + 1u) * sizeof(VexExternBlock));
-    (*f).externs[(*f).externCount] = eb;
-    (*f).externCount = (*f).externCount + 1u;
+    if (keep) {
+        (*f).externs = (VexExternBlock*) VexCompilerArena_grow(
+            (*p).arena, (*f).externs,
+            (*f).externCount * sizeof(VexExternBlock),
+            ((*f).externCount + 1u) * sizeof(VexExternBlock));
+        (*f).externs[(*f).externCount] = eb;
+        (*f).externCount = (*f).externCount + 1u;
+    }
 }
 
 VexAnnotUse VexParser_parseAnnotationUse(VexParser *p)
@@ -1257,7 +1343,7 @@ static fn VexParser_implementsBlock(VexParser *p, VexFile *f)
     (discard) VexParser_match(p, VEX_TOK_SEMI);
 }
 
-static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out)
+static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out, bool keepBody)
 {
     if ((*p).depth >= VEX_MAX_PARSE_DEPTH) {
         VexParser_error(p, VexParser_peek(p), "maximum class nesting depth exceeded");
@@ -1296,7 +1382,7 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
             continue;
         }
         if (VexParser_check(p, VEX_TOK_KW_STRUCT)) {
-            VexParser_structBlock(p, out);
+            VexParser_structBlock(p, out, keepBody);
             continue;
         }
         if (VexParser_check(p, VEX_TOK_DIR_ANNOTATION) &&
@@ -1309,7 +1395,7 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
             VexStr_equalsC(VexParser_tokStr(VexParser_peek(p)), "#extern") &&
             (VexParser_peekAt(p, 1u).kind == VEX_TOK_STRING ||
              VexParser_peekAt(p, 1u).kind == VEX_TOK_LBRACE)) {
-            VexParser_externBlock(p, out);
+            VexParser_externBlock(p, out, keepBody);
             continue;
         }
         if (VexParser_check(p, VEX_TOK_IDENT) &&
@@ -1374,7 +1460,7 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
             }
             if (VexParser_check(p, VEX_TOK_LBRACE)) {
                 bytes beforeFields = (*out).fieldCount;
-                VexParser_fieldBlock(p, out);
+                VexParser_fieldBlock(p, out, keepBody);
                 (*out).primitiveFieldCount = (*out).fieldCount - beforeFields;
             } else {
                 (discard) VexParser_match(p, VEX_TOK_SEMI);
@@ -1432,6 +1518,11 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
             if (VexParser_match(p, VEX_TOK_DIR_OVERRIDE)) {
                 isOverride = true;
             } else if (VexParser_check(p, VEX_TOK_DIR_ANNOTATION)) {
+                if (VexStr_equalsC(VexParser_tokStr(VexParser_peek(p)), "#extern") &&
+                    (VexParser_peekAt(p, 1u).kind == VEX_TOK_STRING ||
+                     VexParser_peekAt(p, 1u).kind == VEX_TOK_LBRACE)) {
+                    break;
+                }
                 VexAnnotUse use = VexParser_parseAnnotationUse(p);
                 if (use.owner.len == 0u && VexStr_equalsC(use.name, "extern")) {
                     isExtern = true;
@@ -1480,6 +1571,16 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
             }
         }
 
+        bool keepMember = keepBody && VexParser_platformMatches(mAnnots, mAnnotCount);
+
+        if (VexParser_check(p, VEX_TOK_DIR_ANNOTATION) &&
+            VexStr_equalsC(VexParser_tokStr(VexParser_peek(p)), "#extern") &&
+            (VexParser_peekAt(p, 1u).kind == VEX_TOK_STRING ||
+             VexParser_peekAt(p, 1u).kind == VEX_TOK_LBRACE)) {
+            VexParser_externBlock(p, out, keepMember);
+            continue;
+        }
+
         if (VexParser_check(p, VEX_TOK_IDENT) &&
             VexStr_equalsC(VexParser_tokStr(VexParser_peek(p)), "Annotation") &&
             (VexParser_peekAt(p, 1u).kind == VEX_TOK_DIR_ANNOTATION ||
@@ -1491,7 +1592,7 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
 
         if (VexParser_check(p, VEX_TOK_KW_CONSTRUCT)) {
             VexToken kw = VexParser_advance(p);
-            if (isAbstract || isOverride || isFinal || isAtomic || isIntrinsic || isInterface ||
+            if (isAbstract || isOverride || isFinal || isAtomic || isInterface ||
                 isGetter || isSetter || isNotNull || isExport || isPrimitive || isScalar || isCloseable) {
                 vex_err_ctor_invalid_modifier_annotation_construct(filename, (u32)(kw.line), (u32)(kw.col));
                 (*p).hadError = true;
@@ -1501,6 +1602,7 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
             m.docComment = memDoc;
             m.name = VexParser_tokStr(kw);
             m.isConstruct = true;
+            m.isIntrinsic = isIntrinsic;
             m.isPrivate = isPrivate;
             m.isInternal = isInternal;
             m.isHotcode = isHotcode;
@@ -1513,13 +1615,24 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
             m.annotCount = mAnnotCount;
             m.line = kw.line;
             VexParser_paramList(p, &m);
-            if (VexParser_match(p, VEX_TOK_SEMI)) {
+            if (isIntrinsic) {
+                if (VexParser_match(p, VEX_TOK_SEMI)) {
+                    m.body = nullptr;
+                    m.bodyCount = 0u;
+                } else {
+                    VexParser_error(p, VexParser_peek(p), "[INTRINSIC]: #intrinsic construct must be bodyless and end with ';'");
+                    m.body = VexParser_blockStmts(p, &m.bodyCount);
+                }
+            } else if (VexParser_match(p, VEX_TOK_SEMI)) {
+                VexParser_error(p, kw, "[INTRINSIC]: bodyless construct must be marked '#intrinsic'");
                 m.body = nullptr;
                 m.bodyCount = 0u;
             } else {
                 m.body = VexParser_blockStmts(p, &m.bodyCount);
             }
-            VexParser_pushMethod(p, out, m);
+            if (keepMember) {
+                VexParser_pushMethod(p, out, m);
+            }
             continue;
         }
 
@@ -1582,13 +1695,15 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
                 bytes pgCount = 0u;
                 (discard) VexParser_parseGenericArgs(p, &pgArgs, &pgCount);
             }
-            VexParser_parseClassBody(p, rootFile, &nested);
-            (*rootFile).nestedClasses = (VexFile*) VexCompilerArena_grow(
-                arena, (*rootFile).nestedClasses,
-                (*rootFile).nestedClassCount * sizeof(VexFile),
-                ((*rootFile).nestedClassCount + 1u) * sizeof(VexFile));
-            (*rootFile).nestedClasses[(*rootFile).nestedClassCount] = nested;
-            (*rootFile).nestedClassCount = (*rootFile).nestedClassCount + 1u;
+            VexParser_parseClassBody(p, rootFile, &nested, keepMember);
+            if (keepMember) {
+                (*rootFile).nestedClasses = (VexFile*) VexCompilerArena_grow(
+                    arena, (*rootFile).nestedClasses,
+                    (*rootFile).nestedClassCount * sizeof(VexFile),
+                    ((*rootFile).nestedClassCount + 1u) * sizeof(VexFile));
+                (*rootFile).nestedClasses[(*rootFile).nestedClassCount] = nested;
+                (*rootFile).nestedClassCount = (*rootFile).nestedClassCount + 1u;
+            }
             continue;
         }
 
@@ -1648,7 +1763,9 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
             } else {
                 m.body = VexParser_blockStmts(p, &m.bodyCount);
             }
-            VexParser_pushMethod(p, out, m);
+            if (keepMember) {
+                VexParser_pushMethod(p, out, m);
+            }
             continue;
         }
 
@@ -1722,7 +1839,9 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
                 } else {
                     m.body = VexParser_blockStmts(p, &m.bodyCount);
                 }
-                VexParser_pushMethod(p, out, m);
+                if (keepMember) {
+                    VexParser_pushMethod(p, out, m);
+                }
             } else {
                 VexToken chainToks[32];
                 bytes chainCount = 1u;
@@ -1739,26 +1858,28 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
                     initExpr = VexParser_expr(p);
                 }
                 (discard) VexParser_expect(p, VEX_TOK_SEMI, "expected ';' after module variable");
-                for (bytes ci = 0u; ci < chainCount; ci++) {
-                    VexModuleVar mv;
-                    memset(&mv, 0, sizeof(VexModuleVar));
-                    mv.typeName = VexParser_tokStr(ty);
-                    mv.genericArgs = gargs;
-                    mv.genericArgCount = gcount;
-                    mv.name = VexParser_tokStr(chainToks[ci]);
-                    mv.arrayLen = arrayLen;
-                    mv.isSlice = retIsSlice;
-                    mv.isFinal = isFinal;
-                    mv.isAtomic = isAtomic;
-                    mv.isIntrinsic = isIntrinsic;
-                    mv.line = ty.line;
-                    mv.init = initExpr;
-                    (*out).modVars = (VexModuleVar*) VexCompilerArena_grow(
-                        arena, (*out).modVars,
-                        (*out).modVarCount * sizeof(VexModuleVar),
-                        ((*out).modVarCount + 1u) * sizeof(VexModuleVar));
-                    (*out).modVars[(*out).modVarCount] = mv;
-                    (*out).modVarCount = (*out).modVarCount + 1u;
+                if (keepMember) {
+                    for (bytes ci = 0u; ci < chainCount; ci++) {
+                        VexModuleVar mv;
+                        memset(&mv, 0, sizeof(VexModuleVar));
+                        mv.typeName = VexParser_tokStr(ty);
+                        mv.genericArgs = gargs;
+                        mv.genericArgCount = gcount;
+                        mv.name = VexParser_tokStr(chainToks[ci]);
+                        mv.arrayLen = arrayLen;
+                        mv.isSlice = retIsSlice;
+                        mv.isFinal = isFinal;
+                        mv.isAtomic = isAtomic;
+                        mv.isIntrinsic = isIntrinsic;
+                        mv.line = ty.line;
+                        mv.init = initExpr;
+                        (*out).modVars = (VexModuleVar*) VexCompilerArena_grow(
+                            arena, (*out).modVars,
+                            (*out).modVarCount * sizeof(VexModuleVar),
+                            ((*out).modVarCount + 1u) * sizeof(VexModuleVar));
+                        (*out).modVars[(*out).modVarCount] = mv;
+                        (*out).modVarCount = (*out).modVarCount + 1u;
+                    }
                 }
             }
             continue;
@@ -2022,7 +2143,8 @@ bool vex_parse_file(VexCompilerArena *arena, readonly VexTokenList *tokens,
         (discard) VexParser_parseGenericArgs(&p, &pgArgs, &pgCount);
     }
 
-    VexParser_parseClassBody(&p, out, out);
+    bool keepClass = VexParser_platformMatches((*out).annots, (*out).annotCount);
+    VexParser_parseClassBody(&p, out, out, keepClass);
     if (!VexParser_check(&p, VEX_TOK_EOF)) {
         VexToken extra = VexParser_peek(&p);
         if (extra.kind == VEX_TOK_RBRACE) {
