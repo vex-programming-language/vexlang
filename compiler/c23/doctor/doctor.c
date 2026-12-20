@@ -670,6 +670,26 @@ static bool VexDoctor_analyzeMethod(readonly VexOverseer *ov, readonly VexFile *
         if (emitDiag && (*blk).edgeCount == 0u) {
             VexDoctor_checkLeaksAtExit(&mc, &work);
         }
+        if (emitDiag) {
+            for (bytes s = 0u; s < mc.slotCount; s++) {
+                if (work.escaped[s] != 0u) {
+                    mc.slots[s].everEscaped = true;
+                }
+            }
+        }
+    }
+
+    if (emitDiag && !mc.hadError && mc.mir && !(*meth).isHotcode && !(*f).isHotcode) {
+        for (bytes s = 0u; s < mc.slotCount; s++) {
+            readonly VexDocSlot *sl = &mc.slots[s];
+            if (!(*sl).isParam && !(*sl).isSelfField && (*sl).declStmt &&
+                (*sl).hasOwningDecl && !(*sl).everEscaped &&
+                !(*sl).everReassigned && !(*sl).everDeconstructed) {
+                vex_mir_record_proof(mc.mir, mc.mirMethod, (*sl).declStmt,
+                                     VEX_CHECK_AUTO_DROP, VEX_PROOF_SAFE,
+                                     0u, (*sl).declLine, (*sl).declCol);
+            }
+        }
     }
 
     if (!inferringBounds && !mc.hadError && mc.paramUsedBounded) {
@@ -716,11 +736,19 @@ static bool VexDoctor_isHostOnlyPrimitive(VexStr name)
            VexStr_equalsC(name, "String");
 }
 
-static bool VexDoctor_isGpuLegalType(readonly VexOverseer *ov, VexStr name)
+static bool VexDoctor_isGpuLegalType(readonly VexOverseer *ov, readonly VexFile *curFile, VexStr name)
 {
     if (name.len == 0u || VexStr_equalsC(name, "string") || VexStr_equalsC(name, "any") ||
         VexStr_equalsC(name, "fn") || VexDoctor_isHostOnlyPrimitive(name)) {
         return false;
+    }
+    if (curFile && (*curFile).genericParamBounds) {
+        for (bytes g = 0u; g < (*curFile).genericParamCount; g++) {
+            if (VexStr_equals((*curFile).genericParams[g], name) &&
+                (*curFile).genericParamBounds[g] == VEX_GBOUND_SCALAR) {
+                return true;
+            }
+        }
     }
     if (vex_overseer_is_primitive_type(ov, name)) {
         return true;
@@ -754,9 +782,47 @@ static bool VexDoctor_findExternHeader(readonly VexFile *cls, VexStr fnName, Vex
     return false;
 }
 
-static bool VexDoctor_isGpuExternHeader(VexStr header)
+static bool VexDoctor_isGpuExternMathSymbol(VexStr fnName)
 {
-    return VexStr_equalsC(header, "math.h");
+    static readonly string mathSyms[] = {
+        "sin", "sinf", "cos", "cosf", "tan", "tanf",
+        "sinh", "sinhf", "cosh", "coshf", "tanh", "tanhf",
+        "asin", "asinf", "acos", "acosf", "atan", "atanf",
+        "atan2", "atan2f", "asinh", "asinhf", "acosh", "acoshf",
+        "atanh", "atanhf", "sqrt", "sqrtf", "cbrt", "cbrtf",
+        "hypot", "hypotf", "fma", "fmaf", "pow", "powf",
+        "exp", "expf", "exp2", "exp2f", "expm1", "expm1f",
+        "log", "logf", "log10", "log10f", "log2", "log2f",
+        "log1p", "log1pf", "fabs", "fabsf", "fmod", "fmodf",
+        "remainder", "remainderf", "copysign", "copysignf",
+        "erf", "erff", "erfc", "erfcf", "tgamma", "tgammaf",
+        "lgamma", "lgammaf", "floor", "floorf", "ceil", "ceilf",
+        "round", "roundf", "trunc", "truncf", "rint", "rintf",
+        "nearbyint", "nearbyintf", "llround", "llroundf"
+    };
+    bytes count = sizeof(mathSyms) / sizeof(mathSyms[0]);
+    for (bytes i = 0u; i < count; i++) {
+        if (VexStr_equalsC(fnName, mathSyms[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool VexDoctor_isGpuExternFn(VexStr header, VexStr fnName)
+{
+    if (VexStr_equalsC(header, "math.h")) {
+        return true;
+    }
+    bool isMathLib = VexStr_equalsC(header, "libSystem.B.dylib") ||
+                     VexStr_equalsC(header, "libm.so.6") ||
+                     VexStr_equalsC(header, "libm.so") ||
+                     VexStr_equalsC(header, "ucrtbase.dll") ||
+                     VexStr_equalsC(header, "msvcrt.dll");
+    if (!isMathLib) {
+        return false;
+    }
+    return VexDoctor_isGpuExternMathSymbol(fnName);
 }
 
 static bool VexDoctor_isGpuIntrinsic(readonly VexFile *ownerCls, readonly VexMethod *m)
@@ -1117,7 +1183,7 @@ static fn VexDoctor_checkDiscreteExpr(VexDocDiscreteCtx *ctx, readonly VexExpr *
                         VexStr extHdr;
                         memset(&extHdr, 0, sizeof(VexStr));
                         if (VexDoctor_findExternHeader((*ctx).file, calLit, &extHdr)) {
-                            if (!VexDoctor_isGpuExternHeader(extHdr)) {
+                            if (!VexDoctor_isGpuExternFn(extHdr, calLit)) {
                                 vex_err_discrete_cannot_call_extern_host_function(
                                     (*(*ctx).file).filename, (u32) ((*e).line), (u32) ((*e).col),
                                     VexStr_fromParts(calLit.data, (bytes) ((i32) calLit.len)));
@@ -1162,7 +1228,7 @@ static fn VexDoctor_checkDiscreteExpr(VexDocDiscreteCtx *ctx, readonly VexExpr *
                         VexStr extHdr;
                         memset(&extHdr, 0, sizeof(VexStr));
                         if (VexDoctor_findExternHeader(cls, mname, &extHdr)) {
-                            if (!VexDoctor_isGpuExternHeader(extHdr)) {
+                            if (!VexDoctor_isGpuExternFn(extHdr, mname)) {
                                 vex_err_discrete_cannot_call_extern_host_function(
                                     (*(*ctx).file).filename, (u32) ((*e).line), (u32) ((*e).col),
                                     VexStr_fromParts(mname.data, (bytes) ((i32) mname.len)));
@@ -1264,7 +1330,7 @@ static fn VexDoctor_checkDiscreteStmt(VexDocDiscreteCtx *ctx, readonly VexStmt *
     switch ((*s).kind) {
         case VEX_STMT_VAR_DECL: {
             if ((*ctx).inDiscrete && (*s).as.varDecl.typeName.len > 0u) {
-                if (!VexDoctor_isGpuLegalType((*ctx).ov, (*s).as.varDecl.typeName)) {
+                if (!VexDoctor_isGpuLegalType((*ctx).ov, (*ctx).file, (*s).as.varDecl.typeName)) {
                     vex_err_discrete_discrete_function_cannot_declare_local(
                         (*(*ctx).file).filename, (u32) ((*s).line), (u32) ((*s).col),
                         VexStr_fromParts((*s).as.varDecl.varName.data, (bytes) ((i32) (*s).as.varDecl.varName.len)),
@@ -1277,7 +1343,7 @@ static fn VexDoctor_checkDiscreteStmt(VexDocDiscreteCtx *ctx, readonly VexStmt *
                     if (gty.len >= 2u && gty.data[gty.len - 2u] == '[' && gty.data[gty.len - 1u] == ']') {
                         gty.len = gty.len - 2u;
                     }
-                    if (!VexDoctor_isGpuLegalType((*ctx).ov, gty)) {
+                    if (!VexDoctor_isGpuLegalType((*ctx).ov, (*ctx).file, gty)) {
                         vex_err_discrete_discrete_local_cannot_use_non(
                             (*(*ctx).file).filename, (u32) ((*s).line), (u32) ((*s).col),
                             VexStr_fromParts((*s).as.varDecl.varName.data, (bytes) ((i32) (*s).as.varDecl.varName.len)),
@@ -1342,7 +1408,7 @@ static fn VexDoctor_checkDiscreteStmt(VexDocDiscreteCtx *ctx, readonly VexStmt *
             for (bytes i = 0u; i < (*s).as.forC.initCount; i++) {
                 readonly VexForInitVar *iv = &(*s).as.forC.inits[i];
                 if ((*ctx).inDiscrete && (*iv).typeName.len > 0u &&
-                    !VexDoctor_isGpuLegalType((*ctx).ov, (*iv).typeName)) {
+                    !VexDoctor_isGpuLegalType((*ctx).ov, (*ctx).file, (*iv).typeName)) {
                     vex_err_discrete_discrete_function_cannot_declare_local(
                         (*(*ctx).file).filename, (u32) ((*s).line), (u32) ((*s).col),
                         VexStr_fromParts((*iv).varName.data, (bytes) ((i32) (*iv).varName.len)),
@@ -1404,7 +1470,7 @@ static bool VexDoctor_checkDiscreteMethod(readonly VexOverseer *ov,
 
     if (isDisc) {
         if ((*m).returnType.len > 0u && !VexStr_equalsC((*m).returnType, "fn") &&
-            !VexDoctor_isGpuLegalType(ov, (*m).returnType)) {
+            !VexDoctor_isGpuLegalType(ov, f, (*m).returnType)) {
             vex_err_discrete_discrete_method_cannot_return_non(
                 (*f).filename, (u32) ((*m).line),
                 VexStr_fromParts((*m).name.data, (bytes) ((i32) (*m).name.len)),
@@ -1417,7 +1483,7 @@ static bool VexDoctor_checkDiscreteMethod(readonly VexOverseer *ov,
             if (gty.len >= 2u && gty.data[gty.len - 2u] == '[' && gty.data[gty.len - 1u] == ']') {
                 gty.len = gty.len - 2u;
             }
-            if (!VexDoctor_isGpuLegalType(ov, gty)) {
+            if (!VexDoctor_isGpuLegalType(ov, f, gty)) {
                 vex_err_discrete_discrete_method_return_type_cannot(
                     (*f).filename, (u32) ((*m).line),
                     VexStr_fromParts((*m).name.data, (bytes) ((i32) (*m).name.len)),
@@ -1442,7 +1508,7 @@ static bool VexDoctor_checkDiscreteMethod(readonly VexOverseer *ov,
                 VexStr pty = (*m).params[dp].typeName.len > 0u
                              ? (*m).params[dp].typeName
                              : ((*m).params[dp].isSelf ? (*f).className : VexStr_fromC(""));
-                if (!VexDoctor_isGpuLegalType(ov, pty)) {
+                if (!VexDoctor_isGpuLegalType(ov, f, pty)) {
                     vex_err_discrete_discrete_method_parameter_has_non(
                         (*f).filename, (u32) ((*m).params[dp].line),
                         VexStr_fromParts((*m).name.data, (bytes) ((i32) (*m).name.len)),
@@ -1456,7 +1522,7 @@ static bool VexDoctor_checkDiscreteMethod(readonly VexOverseer *ov,
                     if (gty.len >= 2u && gty.data[gty.len - 2u] == '[' && gty.data[gty.len - 1u] == ']') {
                         gty.len = gty.len - 2u;
                     }
-                    if (!VexDoctor_isGpuLegalType(ov, gty)) {
+                    if (!VexDoctor_isGpuLegalType(ov, f, gty)) {
                         vex_err_discrete_discrete_method_parameter_cannot_use(
                             (*f).filename, (u32) ((*m).params[dp].line),
                             VexStr_fromParts((*m).name.data, (bytes) ((i32) (*m).name.len)),

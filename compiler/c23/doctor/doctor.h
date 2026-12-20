@@ -157,6 +157,11 @@ typedef struct VexDocSlot {
     u32    declCol;
     i64    typeLo;
     i64    typeHi;
+    readonly VexStmt *declStmt;
+    bool   hasOwningDecl;
+    bool   everEscaped;
+    bool   everReassigned;
+    bool   everDeconstructed;
 } VexDocSlot;
 
 typedef enum VexCloseState {
