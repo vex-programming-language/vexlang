@@ -1,0 +1,134 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.mir
+
+/**
+ * Shared integer tag constants for MIR control-flow edges, check obligations,
+ * proof verdicts, and AST node namespaces.
+ *
+ * How it works: mirrors the enums in `compiler/c23/mir/mir.h` (`VexEdgeKind`,
+ * `VexMirCheckKind`, `VexMirProofState`) plus `NODE_EXPR` / `NODE_STMT` so
+ * proof table keys stay collision-free without raw C pointers. Name lookup
+ * helpers use `if` chains because Stage 0 `vexc` rejects `#final` identifiers
+ * as `switch` case labels.
+ *
+ * Memory, Ownership & `#hotcode`: stateless constant container (no `struct {}`).
+ * All name lookup helpers return static string literals with zero allocations.
+ *
+ * Scope and Limitations:
+ * - Tag values mirror `compiler/c23/mir/mir.h` exactly; keep both in sync if
+ *   new edge, check, or proof states are added.
+ *
+ * Example:
+ * ```vex
+ * u8 checkKind = MirKinds.CHECK_BOUNDS;
+ * u8 proof = MirKinds.PROOF_SAFE;
+ * string name = MirKinds.proofStateName(proof);
+ * ```
+ *
+ * @field EDGE_FALLTHROUGH sequential control-flow transfer
+ */
+class MirKinds {
+    #final u8 EDGE_FALLTHROUGH = 0;
+    #final u8 EDGE_CONTINUE = 1;
+    #final u8 EDGE_LOOP_BREAK = 2;
+    #final u8 EDGE_SWITCH_BREAK = 3;
+    #final u8 EDGE_RETURN_CRASH = 4;
+
+    #final u8 CHECK_BOUNDS = 0;
+    #final u8 CHECK_SLICE = 1;
+    #final u8 CHECK_DIV = 2;
+    #final u8 CHECK_SHIFT = 3;
+    #final u8 CHECK_NULL = 4;
+    #final u8 CHECK_LIVE = 5;
+    #final u8 CHECK_AUTO_DROP = 6;
+
+    #final u8 PROOF_UNPROVED = 0;
+    #final u8 PROOF_SAFE = 1;
+    #final u8 PROOF_ASSERT_TRAPPED = 2;
+    #final u8 PROOF_ERROR = 3;
+
+    #final u8 NODE_EXPR = 0;
+    #final u8 NODE_STMT = 1;
+
+    /**
+     * Returns a short printable name for an `EDGE_*` tag.
+     *
+     * @param kind CFG edge kind tag
+     * @return static label for `kind`, or `"UNKNOWN_EDGE"` if unrecognized
+     */
+    string edgeKindName(u8 kind) {
+        if (kind == EDGE_FALLTHROUGH) {
+            return "FALLTHROUGH";
+        } else if (kind == EDGE_CONTINUE) {
+            return "CONTINUE";
+        } else if (kind == EDGE_LOOP_BREAK) {
+            return "LOOP_BREAK";
+        } else if (kind == EDGE_SWITCH_BREAK) {
+            return "SWITCH_BREAK";
+        } else if (kind == EDGE_RETURN_CRASH) {
+            return "RETURN_CRASH";
+        }
+        return "UNKNOWN_EDGE";
+    }
+
+    /**
+     * Returns a short printable name for a `CHECK_*` tag.
+     *
+     * @param kind runtime check obligation tag
+     * @return static label for `kind`, or `"UNKNOWN_CHECK"` if unrecognized
+     */
+    string checkKindName(u8 kind) {
+        if (kind == CHECK_BOUNDS) {
+            return "BOUNDS";
+        } else if (kind == CHECK_SLICE) {
+            return "SLICE";
+        } else if (kind == CHECK_DIV) {
+            return "DIV";
+        } else if (kind == CHECK_SHIFT) {
+            return "SHIFT";
+        } else if (kind == CHECK_NULL) {
+            return "NULL";
+        } else if (kind == CHECK_LIVE) {
+            return "LIVE";
+        } else if (kind == CHECK_AUTO_DROP) {
+            return "AUTO_DROP";
+        }
+        return "UNKNOWN_CHECK";
+    }
+
+    /**
+     * Returns a short printable name for a `PROOF_*` tag.
+     *
+     * @param state proof verdict tag
+     * @return static label for `state`, or `"UNKNOWN_PROOF"` if unrecognized
+     */
+    string proofStateName(u8 state) {
+        if (state == PROOF_UNPROVED) {
+            return "UNPROVED";
+        } else if (state == PROOF_SAFE) {
+            return "SAFE";
+        } else if (state == PROOF_ASSERT_TRAPPED) {
+            return "ASSERT_TRAPPED";
+        } else if (state == PROOF_ERROR) {
+            return "ERROR";
+        }
+        return "UNKNOWN_PROOF";
+    }
+}

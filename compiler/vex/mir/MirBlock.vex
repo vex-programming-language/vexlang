@@ -1,0 +1,135 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.mir
+
+#import compiler.vex.ast.AstKinds
+#import compiler.vex.mir.MirEdge
+#import vex.structures.ArrayList
+
+/**
+ * Basic block in a per-method control-flow graph matching `VexCfgBlock` in
+ * `compiler/c23/mir/mir.h`.
+ *
+ * How it works: stores 1-based `AstFile` statement pool IDs in `stmtIds`,
+ * outgoing `MirEdge` records in `edges`, and optional branch/step expression
+ * pool IDs (`AstKinds.NONE_ID` when absent).
+ *
+ * Memory, Ownership & `#hotcode`: owns `stmtIds` and `edges` (plus every
+ * `MirEdge` element stored in `edges`). `close(self)` is idempotent via
+ * `closed`.
+ *
+ * Scope and Limitations:
+ * - Statement and expression IDs belong to the `AstFile` referenced by the
+ *   enclosing `MirMethod.fileIdx`.
+ *
+ * Example:
+ * ```vex
+ * MirBlock bb = MirBlock(0);
+ * MirBlock.addEdge(bb, 1, MirKinds.EDGE_FALLTHROUGH);
+ * MirBlock.close(bb);
+ * deconstruct(bb);
+ * ```
+ *
+ * @field id               basic-block identifier within its owning `MirCfg`
+ * @field stmtIds          1-based `AstFile` statement pool IDs in block order
+ * @field edges            outgoing directed CFG edges
+ * @field branchCondExprId branch condition expression pool ID, or `NONE_ID`
+ * @field stepExprId       loop step expression pool ID, or `NONE_ID`
+ * @field trueTarget       successor block ID when branch condition is true
+ * @field falseTarget      successor block ID when branch condition is false
+ * @field hasBranchCond    true when `branchCondExprId` is active
+ * @field terminated       true when block ends with return, break, continue, or crash
+ * @field closed           idempotency guard for `close(self)`
+ */
+class MirBlock {
+    struct {
+        u32 id,
+        ArrayList<u32> stmtIds,
+        ArrayList<MirEdge> edges,
+        u32 branchCondExprId,
+        u32 stepExprId,
+        u32 trueTarget,
+        u32 falseTarget,
+        bool hasBranchCond,
+        bool terminated,
+        bool closed
+    }
+
+    /**
+     * Constructs an empty basic block with identifier `id`.
+     *
+     * @param id basic-block identifier
+     */
+    construct(u32 id) {
+        self.id = id;
+        ArrayList<u32> st = ArrayList();
+        ArrayList<MirEdge> ed = ArrayList();
+        self.stmtIds = st;
+        self.edges = ed;
+        self.branchCondExprId = AstKinds.NONE_ID;
+        self.stepExprId = AstKinds.NONE_ID;
+        self.trueTarget = 0;
+        self.falseTarget = 0;
+        self.hasBranchCond = false;
+        self.terminated = false;
+        self.closed = false;
+    }
+
+    /**
+     * Appends one statement pool ID to this basic block.
+     *
+     * @param self   basic block handle
+     * @param stmtId 1-based `AstFile` statement pool ID
+     */
+    fn addStmt(self, u32 stmtId) {
+        ArrayList.add(self.stmtIds, stmtId);
+    }
+
+    /**
+     * Appends a directed outgoing edge to this basic block.
+     *
+     * @param self        basic block handle
+     * @param targetBlock destination block identifier
+     * @param kind        `MirKinds.EDGE_*` classification tag
+     */
+    fn addEdge(self, u32 targetBlock, u8 kind) {
+        ArrayList.add(self.edges, MirEdge(targetBlock, kind));
+    }
+
+    /**
+     * Releases owned statement ID and edge lists idempotently.
+     *
+     * @param self basic block handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        bytes ec = ArrayList.len(self.edges);
+        for (bytes i = 0; i < ec; i++) {
+            MirEdge e = (MirEdge) ArrayList.get(self.edges, i);
+            deconstruct(e);
+        }
+        ArrayList.close(self.edges);
+        deconstruct(self.edges);
+        ArrayList.close(self.stmtIds);
+        deconstruct(self.stmtIds);
+    }
+}

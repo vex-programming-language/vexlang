@@ -1,0 +1,111 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.mir
+
+#import compiler.vex.mir.MirCfg
+#import compiler.vex.mir.MirCheckOp
+#import vex.structures.ArrayList
+
+/**
+ * Per-method MIR record storing its CFG and runtime check proof obligations,
+ * matching `VexMirMethod` in `compiler/c23/mir/mir.h`.
+ *
+ * How it works: identifies the owning file and method by `(fileIdx, methodIdx)`
+ * indices instead of raw `VexFile*` / `VexMethod*` pointers so `mir/` has zero
+ * dependency on `overseer/`.
+ *
+ * Memory, Ownership & `#hotcode`: owns `cfg` and `checks` (plus every
+ * `MirCheckOp` element stored in `checks`). `close(self)` is idempotent via
+ * `closed`.
+ *
+ * Scope and Limitations:
+ * - Single-threaded MIR container populated during verification and read during
+ *   code generation.
+ *
+ * Example:
+ * ```vex
+ * MirCfg cfg = MirCfg();
+ * MirMethod mm = MirMethod(0, 0, cfg);
+ * MirMethod.addCheck(mm, MirCheckOp(MirKinds.CHECK_DIV, MirKinds.PROOF_SAFE, 0, MirKinds.NODE_EXPR, 3, 0, 12, 9));
+ * MirMethod.close(mm);
+ * deconstruct(mm);
+ * ```
+ *
+ * @field fileIdx   index into the program's `AstFile` table
+ * @field methodIdx index into the owning `AstFile.methods` list
+ * @field cfg       method control-flow graph
+ * @field checks    recorded proof obligations for this method
+ * @field closed    idempotency guard for `close(self)`
+ */
+class MirMethod {
+    struct {
+        u32 fileIdx,
+        u32 methodIdx,
+        MirCfg cfg,
+        ArrayList<MirCheckOp> checks,
+        bool closed
+    }
+
+    /**
+     * Constructs a per-method MIR record taking ownership of `cfg`.
+     *
+     * @param fileIdx   index into the program's `AstFile` table
+     * @param methodIdx index into the owning `AstFile.methods` list
+     * @param cfg       control-flow graph owned by this record
+     */
+    construct(u32 fileIdx, u32 methodIdx, MirCfg cfg) {
+        self.fileIdx = fileIdx;
+        self.methodIdx = methodIdx;
+        self.cfg = cfg;
+        ArrayList<MirCheckOp> ch = ArrayList();
+        self.checks = ch;
+        self.closed = false;
+    }
+
+    /**
+     * Appends one proof-tracked check obligation to this method record.
+     *
+     * @param self method MIR handle
+     * @param op   check obligation record (ownership transfers to `self`)
+     */
+    fn addCheck(self, MirCheckOp op) {
+        ArrayList.add(self.checks, op);
+    }
+
+    /**
+     * Releases the owned CFG and check obligation records idempotently.
+     *
+     * @param self method MIR handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        bytes n = ArrayList.len(self.checks);
+        for (bytes i = 0; i < n; i++) {
+            MirCheckOp op = (MirCheckOp) ArrayList.get(self.checks, i);
+            deconstruct(op);
+        }
+        ArrayList.close(self.checks);
+        deconstruct(self.checks);
+        MirCfg.close(self.cfg);
+        deconstruct(self.cfg);
+    }
+}
