@@ -1,0 +1,292 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.instance
+
+#import compiler.vex.instance.GrammarTable
+#import compiler.vex.instance.OpRule
+#import compiler.vex.instance.TokenKind
+
+/**
+ * Operator and punctuator lookup table ordered longest-first, mirroring
+ * `OPERATOR_TABLE` and `OperatorFlags` in `compiler/c23/instance/operator.h`
+ * and `instance.c`.
+ *
+ * How it works: defines `OP_FLAG_*` bitmasks and matches 3-byte, 2-byte, then
+ * 1-byte spellings greedily starting at `pos` inside `src`, avoiding branching
+ * chains in the lexer.
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`).
+ * `matchLongest` and `byToken` allocate an `OpRule` record in the active arena;
+ * string-returning helpers deconstruct temporary rules internally.
+ *
+ * Scope and Limitations:
+ * - Mirrors all 48 rows of `OPERATOR_TABLE` verbatim (longest-first).
+ * - `matchLongest` returns `OpRule.empty()` when `pos >= src.len` or no
+ *   operator/punctuator begins at `pos`.
+ *
+ * Example:
+ * ```vex
+ * OpRule r = OpTable.matchLongest("a <<= 1", 2);
+ * bool isAsgn = OpTable.isAssign(r.token);
+ * string base = OpTable.compoundBaseSpelling(r.token);
+ * deconstruct(r);
+ * ```
+ *
+ * @field OP_FLAG_NONE     no operator flags set
+ * @field OP_FLAG_PUNCT    punctuation/delimiter token
+ * @field OP_FLAG_UNARY    unary operator token
+ * @field OP_FLAG_BINARY   binary operator token
+ * @field OP_FLAG_ASSIGN   assignment operator token
+ * @field OP_FLAG_COMPOUND compound assignment operator token
+ * @field OP_FLAG_COMPARE  comparison operator token
+ * @field OP_FLAG_LOGICAL  logical operator token
+ * @field OP_FLAG_BITWISE  bitwise operator token
+ * @field OP_FLAG_ARITH    arithmetic operator token
+ * @field OP_FLAG_EMIT_C   emitted directly in C/GLSL/MSL output
+ * @see compiler.vex.instance.OpRule
+ * @see compiler.vex.instance.GrammarTable
+ */
+class OpTable {
+    #final u32 OP_FLAG_NONE = 0;
+    #final u32 OP_FLAG_PUNCT = 1 << 0;
+    #final u32 OP_FLAG_UNARY = 1 << 1;
+    #final u32 OP_FLAG_BINARY = 1 << 2;
+    #final u32 OP_FLAG_ASSIGN = 1 << 3;
+    #final u32 OP_FLAG_COMPOUND = 1 << 4;
+    #final u32 OP_FLAG_COMPARE = 1 << 5;
+    #final u32 OP_FLAG_LOGICAL = 1 << 6;
+    #final u32 OP_FLAG_BITWISE = 1 << 7;
+    #final u32 OP_FLAG_ARITH = 1 << 8;
+    #final u32 OP_FLAG_EMIT_C = 1 << 9;
+
+    /**
+     * Matches the longest operator or punctuator starting at `pos` inside `src`.
+     *
+     * @param src source text buffer
+     * @param pos byte cursor position inside `src`
+     * @return matched `OpRule`, or `OpRule.empty()` if none matches
+     */
+    OpRule matchLongest(string src, bytes pos) {
+        bytes slen = src.len;
+        if (pos >= slen) {
+            return OpRule.empty();
+        }
+        bytes rem = slen - pos;
+        u8 b0 = (u8) src[pos];
+        u8 b1 = 0;
+        if (rem >= 2 && pos + 1 < slen) {
+            b1 = (u8) src[pos + 1];
+        }
+        u8 b2 = 0;
+        if (rem >= 3 && pos + 2 < slen) {
+            b2 = (u8) src[pos + 2];
+        }
+        if (rem >= 3 && b0 == (u8) '.' && b1 == (u8) '.' && b2 == (u8) '.') { return OpRule("...", TokenKind.TOK_ELLIPSIS, TokenKind.TOK_EOF, 3, 0, OP_FLAG_PUNCT); }
+        if (rem >= 3 && b0 == (u8) '<' && b1 == (u8) '<' && b2 == (u8) '=') { return OpRule("<<=", TokenKind.TOK_SHL_ASSIGN, TokenKind.TOK_SHL, 3, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (rem >= 3 && b0 == (u8) '>' && b1 == (u8) '>' && b2 == (u8) '=') { return OpRule(">>=", TokenKind.TOK_SHR_ASSIGN, TokenKind.TOK_SHR, 3, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '.' && b1 == (u8) '.') { return OpRule("..", TokenKind.TOK_DOT_DOT, TokenKind.TOK_EOF, 2, 0, OP_FLAG_PUNCT); }
+        if (rem >= 2 && b0 == (u8) '*' && b1 == (u8) '*') { return OpRule("**", TokenKind.TOK_STAR_STAR, TokenKind.TOK_EOF, 2, 13, OP_FLAG_BINARY | OP_FLAG_ARITH); }
+        if (rem >= 2 && b0 == (u8) ':' && b1 == (u8) ':') { return OpRule("::", TokenKind.TOK_COLON_COLON, TokenKind.TOK_EOF, 2, 0, OP_FLAG_PUNCT); }
+        if (rem >= 2 && b0 == (u8) '+' && b1 == (u8) '+') { return OpRule("++", TokenKind.TOK_PLUS_PLUS, TokenKind.TOK_EOF, 2, 0, OP_FLAG_UNARY | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '-' && b1 == (u8) '-') { return OpRule("--", TokenKind.TOK_MINUS_MINUS, TokenKind.TOK_EOF, 2, 0, OP_FLAG_UNARY | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '=' && b1 == (u8) '=') { return OpRule("==", TokenKind.TOK_EQ, TokenKind.TOK_EOF, 2, 8, OP_FLAG_BINARY | OP_FLAG_COMPARE | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '!' && b1 == (u8) '=') { return OpRule("!=", TokenKind.TOK_NEQ, TokenKind.TOK_EOF, 2, 8, OP_FLAG_BINARY | OP_FLAG_COMPARE | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '<' && b1 == (u8) '=') { return OpRule("<=", TokenKind.TOK_LTE, TokenKind.TOK_EOF, 2, 9, OP_FLAG_BINARY | OP_FLAG_COMPARE | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '>' && b1 == (u8) '=') { return OpRule(">=", TokenKind.TOK_GTE, TokenKind.TOK_EOF, 2, 9, OP_FLAG_BINARY | OP_FLAG_COMPARE | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '<' && b1 == (u8) '<') { return OpRule("<<", TokenKind.TOK_SHL, TokenKind.TOK_EOF, 2, 10, OP_FLAG_BINARY | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '>' && b1 == (u8) '>') { return OpRule(">>", TokenKind.TOK_SHR, TokenKind.TOK_EOF, 2, 10, OP_FLAG_BINARY | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '&' && b1 == (u8) '&') { return OpRule("&&", TokenKind.TOK_AND, TokenKind.TOK_EOF, 2, 4, OP_FLAG_BINARY | OP_FLAG_LOGICAL | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '|' && b1 == (u8) '|') { return OpRule("||", TokenKind.TOK_OR, TokenKind.TOK_EOF, 2, 3, OP_FLAG_BINARY | OP_FLAG_LOGICAL | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '+' && b1 == (u8) '=') { return OpRule("+=", TokenKind.TOK_PLUS_ASSIGN, TokenKind.TOK_PLUS, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '-' && b1 == (u8) '=') { return OpRule("-=", TokenKind.TOK_MINUS_ASSIGN, TokenKind.TOK_MINUS, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '*' && b1 == (u8) '=') { return OpRule("*=", TokenKind.TOK_STAR_ASSIGN, TokenKind.TOK_STAR, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '/' && b1 == (u8) '=') { return OpRule("/=", TokenKind.TOK_SLASH_ASSIGN, TokenKind.TOK_SLASH, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '%' && b1 == (u8) '=') { return OpRule("%=", TokenKind.TOK_PERCENT_ASSIGN, TokenKind.TOK_PERCENT, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '&' && b1 == (u8) '=') { return OpRule("&=", TokenKind.TOK_AMP_ASSIGN, TokenKind.TOK_AMP, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '|' && b1 == (u8) '=') { return OpRule("|=", TokenKind.TOK_PIPE_ASSIGN, TokenKind.TOK_PIPE, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (rem >= 2 && b0 == (u8) '^' && b1 == (u8) '=') { return OpRule("^=", TokenKind.TOK_CARET_ASSIGN, TokenKind.TOK_CARET, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (b0 == (u8) '{') { return OpRule("{", TokenKind.TOK_LBRACE, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (b0 == (u8) '}') { return OpRule("}", TokenKind.TOK_RBRACE, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (b0 == (u8) '(') { return OpRule("(", TokenKind.TOK_LPAREN, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (b0 == (u8) ')') { return OpRule(")", TokenKind.TOK_RPAREN, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (b0 == (u8) '[') { return OpRule("[", TokenKind.TOK_LBRACKET, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (b0 == (u8) ']') { return OpRule("]", TokenKind.TOK_RBRACKET, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (b0 == (u8) ';') { return OpRule(";", TokenKind.TOK_SEMI, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (b0 == (u8) ',') { return OpRule(",", TokenKind.TOK_COMMA, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (b0 == (u8) ':') { return OpRule(":", TokenKind.TOK_COLON, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (b0 == (u8) '.') { return OpRule(".", TokenKind.TOK_DOT, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (b0 == (u8) '?') { return OpRule("?", TokenKind.TOK_QUESTION, TokenKind.TOK_EOF, 1, 2, OP_FLAG_PUNCT); }
+        if (b0 == (u8) '=') { return OpRule("=", TokenKind.TOK_ASSIGN, TokenKind.TOK_EOF, 1, 1, OP_FLAG_ASSIGN | OP_FLAG_EMIT_C); }
+        if (b0 == (u8) '+') { return OpRule("+", TokenKind.TOK_PLUS, TokenKind.TOK_EOF, 1, 11, OP_FLAG_UNARY | OP_FLAG_BINARY | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (b0 == (u8) '-') { return OpRule("-", TokenKind.TOK_MINUS, TokenKind.TOK_EOF, 1, 11, OP_FLAG_UNARY | OP_FLAG_BINARY | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (b0 == (u8) '*') { return OpRule("*", TokenKind.TOK_STAR, TokenKind.TOK_EOF, 1, 12, OP_FLAG_BINARY | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (b0 == (u8) '/') { return OpRule("/", TokenKind.TOK_SLASH, TokenKind.TOK_EOF, 1, 12, OP_FLAG_BINARY | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (b0 == (u8) '%') { return OpRule("%", TokenKind.TOK_PERCENT, TokenKind.TOK_EOF, 1, 12, OP_FLAG_BINARY | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (b0 == (u8) '^') { return OpRule("^", TokenKind.TOK_CARET, TokenKind.TOK_EOF, 1, 6, OP_FLAG_BINARY | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (b0 == (u8) '~') { return OpRule("~", TokenKind.TOK_TILDE, TokenKind.TOK_EOF, 1, 0, OP_FLAG_UNARY | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (b0 == (u8) '!') { return OpRule("!", TokenKind.TOK_BANG, TokenKind.TOK_EOF, 1, 0, OP_FLAG_UNARY | OP_FLAG_LOGICAL | OP_FLAG_EMIT_C); }
+        if (b0 == (u8) '&') { return OpRule("&", TokenKind.TOK_AMP, TokenKind.TOK_EOF, 1, 7, OP_FLAG_BINARY | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (b0 == (u8) '|') { return OpRule("|", TokenKind.TOK_PIPE, TokenKind.TOK_EOF, 1, 5, OP_FLAG_BINARY | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (b0 == (u8) '<') { return OpRule("<", TokenKind.TOK_LT, TokenKind.TOK_EOF, 1, 9, OP_FLAG_BINARY | OP_FLAG_COMPARE | OP_FLAG_EMIT_C); }
+        if (b0 == (u8) '>') { return OpRule(">", TokenKind.TOK_GT, TokenKind.TOK_EOF, 1, 9, OP_FLAG_BINARY | OP_FLAG_COMPARE | OP_FLAG_EMIT_C); }
+        return OpRule.empty();
+    }
+
+    /**
+     * Looks up an `OpRule` by `TokenKind` ordinal.
+     *
+     * @param tok token kind constant
+     * @return matching `OpRule`, or `OpRule.empty()` if not an operator/punctuator
+     */
+    OpRule byToken(u32 tok) {
+        if (tok == TokenKind.TOK_ELLIPSIS) { return OpRule("...", TokenKind.TOK_ELLIPSIS, TokenKind.TOK_EOF, 3, 0, OP_FLAG_PUNCT); }
+        if (tok == TokenKind.TOK_SHL_ASSIGN) { return OpRule("<<=", TokenKind.TOK_SHL_ASSIGN, TokenKind.TOK_SHL, 3, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_SHR_ASSIGN) { return OpRule(">>=", TokenKind.TOK_SHR_ASSIGN, TokenKind.TOK_SHR, 3, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_DOT_DOT) { return OpRule("..", TokenKind.TOK_DOT_DOT, TokenKind.TOK_EOF, 2, 0, OP_FLAG_PUNCT); }
+        if (tok == TokenKind.TOK_STAR_STAR) { return OpRule("**", TokenKind.TOK_STAR_STAR, TokenKind.TOK_EOF, 2, 13, OP_FLAG_BINARY | OP_FLAG_ARITH); }
+        if (tok == TokenKind.TOK_COLON_COLON) { return OpRule("::", TokenKind.TOK_COLON_COLON, TokenKind.TOK_EOF, 2, 0, OP_FLAG_PUNCT); }
+        if (tok == TokenKind.TOK_PLUS_PLUS) { return OpRule("++", TokenKind.TOK_PLUS_PLUS, TokenKind.TOK_EOF, 2, 0, OP_FLAG_UNARY | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_MINUS_MINUS) { return OpRule("--", TokenKind.TOK_MINUS_MINUS, TokenKind.TOK_EOF, 2, 0, OP_FLAG_UNARY | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_EQ) { return OpRule("==", TokenKind.TOK_EQ, TokenKind.TOK_EOF, 2, 8, OP_FLAG_BINARY | OP_FLAG_COMPARE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_NEQ) { return OpRule("!=", TokenKind.TOK_NEQ, TokenKind.TOK_EOF, 2, 8, OP_FLAG_BINARY | OP_FLAG_COMPARE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_LTE) { return OpRule("<=", TokenKind.TOK_LTE, TokenKind.TOK_EOF, 2, 9, OP_FLAG_BINARY | OP_FLAG_COMPARE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_GTE) { return OpRule(">=", TokenKind.TOK_GTE, TokenKind.TOK_EOF, 2, 9, OP_FLAG_BINARY | OP_FLAG_COMPARE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_SHL) { return OpRule("<<", TokenKind.TOK_SHL, TokenKind.TOK_EOF, 2, 10, OP_FLAG_BINARY | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_SHR) { return OpRule(">>", TokenKind.TOK_SHR, TokenKind.TOK_EOF, 2, 10, OP_FLAG_BINARY | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_AND) { return OpRule("&&", TokenKind.TOK_AND, TokenKind.TOK_EOF, 2, 4, OP_FLAG_BINARY | OP_FLAG_LOGICAL | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_OR) { return OpRule("||", TokenKind.TOK_OR, TokenKind.TOK_EOF, 2, 3, OP_FLAG_BINARY | OP_FLAG_LOGICAL | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_PLUS_ASSIGN) { return OpRule("+=", TokenKind.TOK_PLUS_ASSIGN, TokenKind.TOK_PLUS, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_MINUS_ASSIGN) { return OpRule("-=", TokenKind.TOK_MINUS_ASSIGN, TokenKind.TOK_MINUS, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_STAR_ASSIGN) { return OpRule("*=", TokenKind.TOK_STAR_ASSIGN, TokenKind.TOK_STAR, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_SLASH_ASSIGN) { return OpRule("/=", TokenKind.TOK_SLASH_ASSIGN, TokenKind.TOK_SLASH, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_PERCENT_ASSIGN) { return OpRule("%=", TokenKind.TOK_PERCENT_ASSIGN, TokenKind.TOK_PERCENT, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_AMP_ASSIGN) { return OpRule("&=", TokenKind.TOK_AMP_ASSIGN, TokenKind.TOK_AMP, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_PIPE_ASSIGN) { return OpRule("|=", TokenKind.TOK_PIPE_ASSIGN, TokenKind.TOK_PIPE, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_CARET_ASSIGN) { return OpRule("^=", TokenKind.TOK_CARET_ASSIGN, TokenKind.TOK_CARET, 2, 1, OP_FLAG_ASSIGN | OP_FLAG_COMPOUND | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_LBRACE) { return OpRule("{", TokenKind.TOK_LBRACE, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (tok == TokenKind.TOK_RBRACE) { return OpRule("}", TokenKind.TOK_RBRACE, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (tok == TokenKind.TOK_LPAREN) { return OpRule("(", TokenKind.TOK_LPAREN, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (tok == TokenKind.TOK_RPAREN) { return OpRule(")", TokenKind.TOK_RPAREN, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (tok == TokenKind.TOK_LBRACKET) { return OpRule("[", TokenKind.TOK_LBRACKET, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (tok == TokenKind.TOK_RBRACKET) { return OpRule("]", TokenKind.TOK_RBRACKET, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (tok == TokenKind.TOK_SEMI) { return OpRule(";", TokenKind.TOK_SEMI, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (tok == TokenKind.TOK_COMMA) { return OpRule(",", TokenKind.TOK_COMMA, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (tok == TokenKind.TOK_COLON) { return OpRule(":", TokenKind.TOK_COLON, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (tok == TokenKind.TOK_DOT) { return OpRule(".", TokenKind.TOK_DOT, TokenKind.TOK_EOF, 1, 0, OP_FLAG_PUNCT); }
+        if (tok == TokenKind.TOK_QUESTION) { return OpRule("?", TokenKind.TOK_QUESTION, TokenKind.TOK_EOF, 1, 2, OP_FLAG_PUNCT); }
+        if (tok == TokenKind.TOK_ASSIGN) { return OpRule("=", TokenKind.TOK_ASSIGN, TokenKind.TOK_EOF, 1, 1, OP_FLAG_ASSIGN | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_PLUS) { return OpRule("+", TokenKind.TOK_PLUS, TokenKind.TOK_EOF, 1, 11, OP_FLAG_UNARY | OP_FLAG_BINARY | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_MINUS) { return OpRule("-", TokenKind.TOK_MINUS, TokenKind.TOK_EOF, 1, 11, OP_FLAG_UNARY | OP_FLAG_BINARY | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_STAR) { return OpRule("*", TokenKind.TOK_STAR, TokenKind.TOK_EOF, 1, 12, OP_FLAG_BINARY | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_SLASH) { return OpRule("/", TokenKind.TOK_SLASH, TokenKind.TOK_EOF, 1, 12, OP_FLAG_BINARY | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_PERCENT) { return OpRule("%", TokenKind.TOK_PERCENT, TokenKind.TOK_EOF, 1, 12, OP_FLAG_BINARY | OP_FLAG_ARITH | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_CARET) { return OpRule("^", TokenKind.TOK_CARET, TokenKind.TOK_EOF, 1, 6, OP_FLAG_BINARY | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_TILDE) { return OpRule("~", TokenKind.TOK_TILDE, TokenKind.TOK_EOF, 1, 0, OP_FLAG_UNARY | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_BANG) { return OpRule("!", TokenKind.TOK_BANG, TokenKind.TOK_EOF, 1, 0, OP_FLAG_UNARY | OP_FLAG_LOGICAL | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_AMP) { return OpRule("&", TokenKind.TOK_AMP, TokenKind.TOK_EOF, 1, 7, OP_FLAG_BINARY | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_PIPE) { return OpRule("|", TokenKind.TOK_PIPE, TokenKind.TOK_EOF, 1, 5, OP_FLAG_BINARY | OP_FLAG_BITWISE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_LT) { return OpRule("<", TokenKind.TOK_LT, TokenKind.TOK_EOF, 1, 9, OP_FLAG_BINARY | OP_FLAG_COMPARE | OP_FLAG_EMIT_C); }
+        if (tok == TokenKind.TOK_GT) { return OpRule(">", TokenKind.TOK_GT, TokenKind.TOK_EOF, 1, 9, OP_FLAG_BINARY | OP_FLAG_COMPARE | OP_FLAG_EMIT_C); }
+        return OpRule.empty();
+    }
+
+    /**
+     * Returns the C/GLSL/MSL emission spelling for `tok`, or `""` when not
+     * emitted directly as an operator.
+     *
+     * @param tok token kind constant
+     * @return operator spelling or `""`
+     */
+    string emitSpelling(u32 tok) {
+        OpRule r = byToken(tok);
+        if (!r.isValid()) {
+            return "";
+        }
+        string out = "";
+        if ((r.flags & OP_FLAG_EMIT_C) != 0) {
+            out = r.spelling;
+        }
+        deconstruct(r);
+        return out;
+    }
+
+    /**
+     * Returns the underlying binary operator spelling for a compound assignment
+     * token (for example `"+"` for `TOK_PLUS_ASSIGN`), or `""` otherwise.
+     *
+     * @param tok compound assignment token kind
+     * @return base binary operator spelling or `""`
+     */
+    string compoundBaseSpelling(u32 tok) {
+        OpRule r = byToken(tok);
+        if (!r.isValid()) {
+            return "";
+        }
+        if ((r.flags & OP_FLAG_COMPOUND) == 0) {
+            deconstruct(r);
+            return "";
+        }
+        u32 baseTok = r.baseBinToken;
+        deconstruct(r);
+        OpRule base = byToken(baseTok);
+        if (!base.isValid()) {
+            return "";
+        }
+        string out = base.spelling;
+        deconstruct(base);
+        return out;
+    }
+
+    /**
+     * Reports whether `tok` is `'='` or any compound assignment operator.
+     *
+     * @param tok token kind constant
+     * @return `true` when `OP_FLAG_ASSIGN` is set
+     */
+    bool isAssign(u32 tok) {
+        OpRule r = byToken(tok);
+        if (!r.isValid()) {
+            return false;
+        }
+        bool out = (r.flags & OP_FLAG_ASSIGN) != 0;
+        deconstruct(r);
+        return out;
+    }
+
+    /**
+     * Returns the human-readable display spelling for any `TokenKind`
+     * (keyword, label, or operator), or `"?"` if unknown.
+     *
+     * @param kind token kind constant
+     * @return static spelling or `"?"`
+     */
+    string tokenDisplayName(u32 kind) {
+        string kw = GrammarTable.keywordOrLabelName(kind);
+        if (kw.len > 0) {
+            return kw;
+        }
+        OpRule op = byToken(kind);
+        if (op.isValid()) {
+            string out = op.spelling;
+            deconstruct(op);
+            return out;
+        }
+        return "?";
+    }
+}

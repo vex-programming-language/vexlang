@@ -1,0 +1,391 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.instance
+
+#import compiler.vex.instance.BuiltinClassRule
+#import compiler.vex.instance.BuiltinMethodRule
+
+/**
+ * Built-in runtime/stdlib class and intrinsic method lookup table matching
+ * `compiler/c23/instance/method.h` and `instance.c`.
+ *
+ * How it works: defines all `BUILTIN_CLASS_*` ids (`0..24`), `METH_FLAG_*`
+ * behavioral flags, all 24 built-in class rules, and every built-in method rule
+ * grouped by owning class id for fast zero-init dispatch.
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`).
+ * `findBuiltinClass` and `findMethod` construct rule records in the active
+ * arena; boolean query helpers deconstruct temporary rules internally.
+ *
+ * Scope and Limitations:
+ * - Mirrors `BUILTIN_CLASS_TABLE` (24 entries) and `BUILTIN_METHOD_TABLE`
+ *   (141 entries) verbatim.
+ *
+ * Example:
+ * ```vex
+ * bool isBuiltin = MethodTable.isBuiltinClass("Array");
+ * bool nonNeg = MethodTable.isNonNegLength("Array", "length");
+ * ```
+ *
+ * @field BUILTIN_CLASS_NONE  sentinel for non-builtin classes (0)
+ * @field METH_FLAG_NONE      no method behavioral flags set
+ * @field METH_FLAG_ALLOCATES allocates in the active arena
+ * @field METH_FLAG_NON_NEG   guaranteed non-negative return value
+ * @field METH_FLAG_NEVER_NULL guaranteed non-null return value
+ * @field METH_FLAG_PURE      side-effect-free pure intrinsic
+ * @field METH_FLAG_NO_HOTCODE forbidden inside `#hotcode` methods
+ * @field METH_FLAG_TERMINATES diverging / never returns
+ * @see compiler.vex.instance.BuiltinClassRule
+ * @see compiler.vex.instance.BuiltinMethodRule
+ */
+class MethodTable {
+    #final u32 BUILTIN_CLASS_NONE = 0;
+    #final u32 BUILTIN_CLASS_CONSOLE = 1;
+    #final u32 BUILTIN_CLASS_OBJECT = 2;
+    #final u32 BUILTIN_CLASS_FUNCTION = 3;
+    #final u32 BUILTIN_CLASS_SYSTEM = 4;
+    #final u32 BUILTIN_CLASS_CLASS = 5;
+    #final u32 BUILTIN_CLASS_ARRAY = 6;
+    #final u32 BUILTIN_CLASS_STRING = 7;
+    #final u32 BUILTIN_CLASS_UTF8 = 8;
+    #final u32 BUILTIN_CLASS_RANGE = 9;
+    #final u32 BUILTIN_CLASS_ENUM = 10;
+    #final u32 BUILTIN_CLASS_ANNOTATION = 11;
+    #final u32 BUILTIN_CLASS_MATH = 12;
+    #final u32 BUILTIN_CLASS_MEMORY = 13;
+    #final u32 BUILTIN_CLASS_F16 = 14;
+    #final u32 BUILTIN_CLASS_F32 = 15;
+    #final u32 BUILTIN_CLASS_F64 = 16;
+    #final u32 BUILTIN_CLASS_OBJC = 17;
+    #final u32 BUILTIN_CLASS_BOOL = 18;
+    #final u32 BUILTIN_CLASS_NUMBER = 19;
+    #final u32 BUILTIN_CLASS_STRUCT = 20;
+    #final u32 BUILTIN_CLASS_COMPILER = 21;
+    #final u32 BUILTIN_CLASS_TYPE = 22;
+    #final u32 BUILTIN_CLASS_FIELD = 23;
+    #final u32 BUILTIN_CLASS_RELATIONAL = 24;
+
+    #final u32 METH_FLAG_NONE = 0;
+    #final u32 METH_FLAG_ALLOCATES = 1 << 0;
+    #final u32 METH_FLAG_NON_NEG = 1 << 1;
+    #final u32 METH_FLAG_NEVER_NULL = 1 << 2;
+    #final u32 METH_FLAG_PURE = 1 << 3;
+    #final u32 METH_FLAG_NO_HOTCODE = 1 << 4;
+    #final u32 METH_FLAG_TERMINATES = 1 << 5;
+
+    /**
+     * Looks up a built-in class rule by exact Vex class name.
+     *
+     * @param name class name
+     * @return matching `BuiltinClassRule`, or `BuiltinClassRule.empty()` if absent
+     */
+    BuiltinClassRule findBuiltinClass(string name) {
+        if (name == "Console") { return BuiltinClassRule(BUILTIN_CLASS_CONSOLE, "Console", true); }
+        if (name == "Object") { return BuiltinClassRule(BUILTIN_CLASS_OBJECT, "Object", true); }
+        if (name == "Function") { return BuiltinClassRule(BUILTIN_CLASS_FUNCTION, "Function", true); }
+        if (name == "System") { return BuiltinClassRule(BUILTIN_CLASS_SYSTEM, "System", true); }
+        if (name == "Class") { return BuiltinClassRule(BUILTIN_CLASS_CLASS, "Class", true); }
+        if (name == "Array") { return BuiltinClassRule(BUILTIN_CLASS_ARRAY, "Array", true); }
+        if (name == "String") { return BuiltinClassRule(BUILTIN_CLASS_STRING, "String", false); }
+        if (name == "UTF8") { return BuiltinClassRule(BUILTIN_CLASS_UTF8, "UTF8", true); }
+        if (name == "Range") { return BuiltinClassRule(BUILTIN_CLASS_RANGE, "Range", false); }
+        if (name == "Enum") { return BuiltinClassRule(BUILTIN_CLASS_ENUM, "Enum", true); }
+        if (name == "Annotation") { return BuiltinClassRule(BUILTIN_CLASS_ANNOTATION, "Annotation", true); }
+        if (name == "Math") { return BuiltinClassRule(BUILTIN_CLASS_MATH, "Math", true); }
+        if (name == "Memory") { return BuiltinClassRule(BUILTIN_CLASS_MEMORY, "Memory", true); }
+        if (name == "F16") { return BuiltinClassRule(BUILTIN_CLASS_F16, "F16", true); }
+        if (name == "F32") { return BuiltinClassRule(BUILTIN_CLASS_F32, "F32", true); }
+        if (name == "F64") { return BuiltinClassRule(BUILTIN_CLASS_F64, "F64", true); }
+        if (name == "ObjC") { return BuiltinClassRule(BUILTIN_CLASS_OBJC, "ObjC", true); }
+        if (name == "Bool") { return BuiltinClassRule(BUILTIN_CLASS_BOOL, "Bool", true); }
+        if (name == "Number") { return BuiltinClassRule(BUILTIN_CLASS_NUMBER, "Number", true); }
+        if (name == "Struct") { return BuiltinClassRule(BUILTIN_CLASS_STRUCT, "Struct", true); }
+        if (name == "Compiler") { return BuiltinClassRule(BUILTIN_CLASS_COMPILER, "Compiler", true); }
+        if (name == "Type") { return BuiltinClassRule(BUILTIN_CLASS_TYPE, "Type", true); }
+        if (name == "Field") { return BuiltinClassRule(BUILTIN_CLASS_FIELD, "Field", true); }
+        if (name == "Relational") { return BuiltinClassRule(BUILTIN_CLASS_RELATIONAL, "Relational", true); }
+        return BuiltinClassRule.empty();
+    }
+
+    /**
+     * Reports whether `name` is a compiler-recognized built-in class.
+     *
+     * @param name class name
+     * @return `true` when recognized
+     */
+    bool isBuiltinClass(string name) {
+        BuiltinClassRule cls = findBuiltinClass(name);
+        bool ok = cls.isValid();
+        if (ok) {
+            deconstruct(cls);
+        }
+        return ok;
+    }
+
+    /**
+     * Reports whether `name` is a stateless built-in class whose direct
+     * instantiation (`Class()`) is forbidden.
+     *
+     * @param name class name
+     * @return `true` when built-in and stateless
+     */
+    bool isStatelessBuiltinClass(string name) {
+        BuiltinClassRule cls = findBuiltinClass(name);
+        if (!cls.isValid()) {
+            return false;
+        }
+        bool out = cls.isStateless;
+        deconstruct(cls);
+        return out;
+    }
+
+    /**
+     * Looks up a built-in intrinsic method rule by owning class name and
+     * method name.
+     *
+     * @param className  owning built-in class name
+     * @param methodName method name
+     * @return matching `BuiltinMethodRule`, or `BuiltinMethodRule.empty()` if absent
+     */
+    BuiltinMethodRule findMethod(string className, string methodName) {
+        BuiltinClassRule cls = findBuiltinClass(className);
+        if (!cls.isValid()) {
+            return BuiltinMethodRule.empty();
+        }
+        u32 owner = cls.id;
+        deconstruct(cls);
+        if (owner == BUILTIN_CLASS_CONSOLE) {
+            if (methodName == "print") { return BuiltinMethodRule(BUILTIN_CLASS_CONSOLE, "print", "fn", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE); }
+            if (methodName == "printf") { return BuiltinMethodRule(BUILTIN_CLASS_CONSOLE, "printf", "fn", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE); }
+            if (methodName == "write") { return BuiltinMethodRule(BUILTIN_CLASS_CONSOLE, "write", "fn", false, METH_FLAG_NO_HOTCODE); }
+            if (methodName == "error") { return BuiltinMethodRule(BUILTIN_CLASS_CONSOLE, "error", "fn", false, METH_FLAG_NO_HOTCODE); }
+            if (methodName == "warn") { return BuiltinMethodRule(BUILTIN_CLASS_CONSOLE, "warn", "fn", false, METH_FLAG_NO_HOTCODE); }
+            if (methodName == "throw") { return BuiltinMethodRule(BUILTIN_CLASS_CONSOLE, "throw", "fn", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE | METH_FLAG_TERMINATES); }
+            if (methodName == "flush") { return BuiltinMethodRule(BUILTIN_CLASS_CONSOLE, "flush", "fn", false, METH_FLAG_NONE); }
+            if (methodName == "readLine") { return BuiltinMethodRule(BUILTIN_CLASS_CONSOLE, "readLine", "string", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_OBJECT) {
+            if (methodName == "size") { return BuiltinMethodRule(BUILTIN_CLASS_OBJECT, "size", "bytes", false, METH_FLAG_PURE | METH_FLAG_NON_NEG); }
+            if (methodName == "align") { return BuiltinMethodRule(BUILTIN_CLASS_OBJECT, "align", "bytes", false, METH_FLAG_PURE | METH_FLAG_NON_NEG); }
+            if (methodName == "typeName") { return BuiltinMethodRule(BUILTIN_CLASS_OBJECT, "typeName", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "address") { return BuiltinMethodRule(BUILTIN_CLASS_OBJECT, "address", "u64", false, METH_FLAG_PURE); }
+            if (methodName == "anyNull") { return BuiltinMethodRule(BUILTIN_CLASS_OBJECT, "anyNull", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "allNull") { return BuiltinMethodRule(BUILTIN_CLASS_OBJECT, "allNull", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "allLive") { return BuiltinMethodRule(BUILTIN_CLASS_OBJECT, "allLive", "bool", false, METH_FLAG_PURE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_FUNCTION) {
+            if (methodName == "getName") { return BuiltinMethodRule(BUILTIN_CLASS_FUNCTION, "getName", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "getFullName") { return BuiltinMethodRule(BUILTIN_CLASS_FUNCTION, "getFullName", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "isDiscrete") { return BuiltinMethodRule(BUILTIN_CLASS_FUNCTION, "isDiscrete", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "isHotcode") { return BuiltinMethodRule(BUILTIN_CLASS_FUNCTION, "isHotcode", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "isColdcode") { return BuiltinMethodRule(BUILTIN_CLASS_FUNCTION, "isColdcode", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "isIntrinsic") { return BuiltinMethodRule(BUILTIN_CLASS_FUNCTION, "isIntrinsic", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "address") { return BuiltinMethodRule(BUILTIN_CLASS_FUNCTION, "address", "u64", false, METH_FLAG_PURE); }
+            if (methodName == "get") { return BuiltinMethodRule(BUILTIN_CLASS_FUNCTION, "get", "any", false, METH_FLAG_NO_HOTCODE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_COMPILER) {
+            if (methodName == "load") { return BuiltinMethodRule(BUILTIN_CLASS_COMPILER, "load", "Class", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE); }
+            if (methodName == "loadSource") { return BuiltinMethodRule(BUILTIN_CLASS_COMPILER, "loadSource", "Class", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE); }
+            if (methodName == "loadFile") { return BuiltinMethodRule(BUILTIN_CLASS_COMPILER, "loadFile", "Class", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE); }
+            if (methodName == "lastError") { return BuiltinMethodRule(BUILTIN_CLASS_COMPILER, "lastError", "string", false, METH_FLAG_NONE); }
+            if (methodName == "unload") { return BuiltinMethodRule(BUILTIN_CLASS_COMPILER, "unload", "bool", false, METH_FLAG_NO_HOTCODE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_SYSTEM) {
+            if (methodName == "exit") { return BuiltinMethodRule(BUILTIN_CLASS_SYSTEM, "exit", "fn", false, METH_FLAG_TERMINATES); }
+            if (methodName == "crash") { return BuiltinMethodRule(BUILTIN_CLASS_SYSTEM, "crash", "fn", false, METH_FLAG_TERMINATES); }
+            if (methodName == "args") { return BuiltinMethodRule(BUILTIN_CLASS_SYSTEM, "args", "string", true, METH_FLAG_NONE); }
+            if (methodName == "env") { return BuiltinMethodRule(BUILTIN_CLASS_SYSTEM, "env", "string", false, METH_FLAG_NONE); }
+            if (methodName == "osName") { return BuiltinMethodRule(BUILTIN_CLASS_SYSTEM, "osName", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "arch") { return BuiltinMethodRule(BUILTIN_CLASS_SYSTEM, "arch", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "timeMillis") { return BuiltinMethodRule(BUILTIN_CLASS_SYSTEM, "timeMillis", "u64", false, METH_FLAG_NON_NEG); }
+            if (methodName == "timeNanos") { return BuiltinMethodRule(BUILTIN_CLASS_SYSTEM, "timeNanos", "u64", false, METH_FLAG_NON_NEG); }
+            if (methodName == "sleepMillis") { return BuiltinMethodRule(BUILTIN_CLASS_SYSTEM, "sleepMillis", "fn", false, METH_FLAG_NONE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_CLASS) {
+            if (methodName == "of") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "of", "Class", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "equals") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "equals", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "name") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "name", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "fullName") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "fullName", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "size") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "size", "bytes", false, METH_FLAG_PURE | METH_FLAG_NON_NEG); }
+            if (methodName == "isInstance") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "isInstance", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "hasAnnotation") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "hasAnnotation", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "annotationCount") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "annotationCount", "bytes", false, METH_FLAG_PURE | METH_FLAG_NON_NEG); }
+            if (methodName == "annotationName") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "annotationName", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "annotationArg") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "annotationArg", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "fieldHasAnnotation") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "fieldHasAnnotation", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "fieldAnnotationArg") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "fieldAnnotationArg", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "methodHasAnnotation") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "methodHasAnnotation", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "methodAnnotationArg") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "methodAnnotationArg", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "fields") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "fields", "Field", true, METH_FLAG_PURE); }
+            if (methodName == "functions") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "functions", "string", true, METH_FLAG_PURE); }
+            if (methodName == "interfaces") { return BuiltinMethodRule(BUILTIN_CLASS_CLASS, "interfaces", "string", true, METH_FLAG_PURE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_ARRAY) {
+            if (methodName == "length") { return BuiltinMethodRule(BUILTIN_CLASS_ARRAY, "length", "bytes", false, METH_FLAG_PURE | METH_FLAG_NON_NEG); }
+            if (methodName == "copy") { return BuiltinMethodRule(BUILTIN_CLASS_ARRAY, "copy", "", true, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE); }
+            if (methodName == "filter") { return BuiltinMethodRule(BUILTIN_CLASS_ARRAY, "filter", "", true, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE); }
+            if (methodName == "forEach") { return BuiltinMethodRule(BUILTIN_CLASS_ARRAY, "forEach", "fn", false, METH_FLAG_NONE); }
+            if (methodName == "any") { return BuiltinMethodRule(BUILTIN_CLASS_ARRAY, "any", "bool", false, METH_FLAG_NONE); }
+            if (methodName == "all") { return BuiltinMethodRule(BUILTIN_CLASS_ARRAY, "all", "bool", false, METH_FLAG_NONE); }
+            if (methodName == "count") { return BuiltinMethodRule(BUILTIN_CLASS_ARRAY, "count", "bytes", false, METH_FLAG_NON_NEG); }
+            if (methodName == "isEmpty") { return BuiltinMethodRule(BUILTIN_CLASS_ARRAY, "isEmpty", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "hasItems") { return BuiltinMethodRule(BUILTIN_CLASS_ARRAY, "hasItems", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "has") { return BuiltinMethodRule(BUILTIN_CLASS_ARRAY, "has", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "get") { return BuiltinMethodRule(BUILTIN_CLASS_ARRAY, "get", "", false, METH_FLAG_NONE); }
+            if (methodName == "set") { return BuiltinMethodRule(BUILTIN_CLASS_ARRAY, "set", "fn", false, METH_FLAG_NONE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_STRING) {
+            if (methodName == "length") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "length", "bytes", false, METH_FLAG_PURE | METH_FLAG_NON_NEG); }
+            if (methodName == "parse") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "parse", "string", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE); }
+            if (methodName == "equals") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "equals", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "equalsIgnoreCase") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "equalsIgnoreCase", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "are") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "are", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "none") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "none", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "areIgnoreCase") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "areIgnoreCase", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "concat") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "concat", "string", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE); }
+            if (methodName == "contains") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "contains", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "hasText") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "hasText", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "startsWith") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "startsWith", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "startsWithAny") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "startsWithAny", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "endsWith") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "endsWith", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "endsWithAny") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "endsWithAny", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "containsAny") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "containsAny", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "slice") { return BuiltinMethodRule(BUILTIN_CLASS_STRING, "slice", "string", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_BOOL) {
+            if (methodName == "or") { return BuiltinMethodRule(BUILTIN_CLASS_BOOL, "or", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "and") { return BuiltinMethodRule(BUILTIN_CLASS_BOOL, "and", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "none") { return BuiltinMethodRule(BUILTIN_CLASS_BOOL, "none", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "xor") { return BuiltinMethodRule(BUILTIN_CLASS_BOOL, "xor", "bool", false, METH_FLAG_PURE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_NUMBER) {
+            if (methodName == "are") { return BuiltinMethodRule(BUILTIN_CLASS_NUMBER, "are", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "none") { return BuiltinMethodRule(BUILTIN_CLASS_NUMBER, "none", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "between") { return BuiltinMethodRule(BUILTIN_CLASS_NUMBER, "between", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "outside") { return BuiltinMethodRule(BUILTIN_CLASS_NUMBER, "outside", "bool", false, METH_FLAG_PURE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_STRUCT) {
+            if (methodName == "innerJoin") { return BuiltinMethodRule(BUILTIN_CLASS_STRUCT, "innerJoin", "i64", true, METH_FLAG_ALLOCATES); }
+            if (methodName == "join") { return BuiltinMethodRule(BUILTIN_CLASS_STRUCT, "join", "i64", true, METH_FLAG_ALLOCATES); }
+            if (methodName == "leftJoin") { return BuiltinMethodRule(BUILTIN_CLASS_STRUCT, "leftJoin", "i64", true, METH_FLAG_ALLOCATES); }
+            if (methodName == "rightJoin") { return BuiltinMethodRule(BUILTIN_CLASS_STRUCT, "rightJoin", "i64", true, METH_FLAG_ALLOCATES); }
+            if (methodName == "fullJoin") { return BuiltinMethodRule(BUILTIN_CLASS_STRUCT, "fullJoin", "i64", true, METH_FLAG_ALLOCATES); }
+            if (methodName == "semiJoin") { return BuiltinMethodRule(BUILTIN_CLASS_STRUCT, "semiJoin", "i64", true, METH_FLAG_ALLOCATES); }
+            if (methodName == "antiJoin") { return BuiltinMethodRule(BUILTIN_CLASS_STRUCT, "antiJoin", "i64", true, METH_FLAG_ALLOCATES); }
+            if (methodName == "pairCount") { return BuiltinMethodRule(BUILTIN_CLASS_STRUCT, "pairCount", "bytes", false, METH_FLAG_PURE | METH_FLAG_NON_NEG); }
+            if (methodName == "leftAt") { return BuiltinMethodRule(BUILTIN_CLASS_STRUCT, "leftAt", "i64", false, METH_FLAG_PURE); }
+            if (methodName == "rightAt") { return BuiltinMethodRule(BUILTIN_CLASS_STRUCT, "rightAt", "i64", false, METH_FLAG_PURE); }
+            if (methodName == "hasLeft") { return BuiltinMethodRule(BUILTIN_CLASS_STRUCT, "hasLeft", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "hasRight") { return BuiltinMethodRule(BUILTIN_CLASS_STRUCT, "hasRight", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "groupCount") { return BuiltinMethodRule(BUILTIN_CLASS_STRUCT, "groupCount", "bytes", false, METH_FLAG_PURE | METH_FLAG_NON_NEG); }
+            if (methodName == "distinctCount") { return BuiltinMethodRule(BUILTIN_CLASS_STRUCT, "distinctCount", "bytes", false, METH_FLAG_PURE | METH_FLAG_NON_NEG); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_UTF8) {
+            if (methodName == "fromString") { return BuiltinMethodRule(BUILTIN_CLASS_UTF8, "fromString", "utf8", true, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE); }
+            if (methodName == "toString") { return BuiltinMethodRule(BUILTIN_CLASS_UTF8, "toString", "string", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE); }
+            if (methodName == "length") { return BuiltinMethodRule(BUILTIN_CLASS_UTF8, "length", "bytes", false, METH_FLAG_PURE | METH_FLAG_NON_NEG); }
+            if (methodName == "are") { return BuiltinMethodRule(BUILTIN_CLASS_UTF8, "are", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "none") { return BuiltinMethodRule(BUILTIN_CLASS_UTF8, "none", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "between") { return BuiltinMethodRule(BUILTIN_CLASS_UTF8, "between", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "isAlpha") { return BuiltinMethodRule(BUILTIN_CLASS_UTF8, "isAlpha", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "isDigit") { return BuiltinMethodRule(BUILTIN_CLASS_UTF8, "isDigit", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "isHex") { return BuiltinMethodRule(BUILTIN_CLASS_UTF8, "isHex", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "isSpace") { return BuiltinMethodRule(BUILTIN_CLASS_UTF8, "isSpace", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "isIdentStart") { return BuiltinMethodRule(BUILTIN_CLASS_UTF8, "isIdentStart", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "isIdentPart") { return BuiltinMethodRule(BUILTIN_CLASS_UTF8, "isIdentPart", "bool", false, METH_FLAG_PURE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_RANGE) {
+            if (methodName == "of") { return BuiltinMethodRule(BUILTIN_CLASS_RANGE, "of", "Range", false, METH_FLAG_PURE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_F16) {
+            if (methodName == "toBits") { return BuiltinMethodRule(BUILTIN_CLASS_F16, "toBits", "u16", false, METH_FLAG_PURE); }
+            if (methodName == "fromBits") { return BuiltinMethodRule(BUILTIN_CLASS_F16, "fromBits", "f16", false, METH_FLAG_PURE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_F32) {
+            if (methodName == "toBits") { return BuiltinMethodRule(BUILTIN_CLASS_F32, "toBits", "u32", false, METH_FLAG_PURE); }
+            if (methodName == "fromBits") { return BuiltinMethodRule(BUILTIN_CLASS_F32, "fromBits", "f32", false, METH_FLAG_PURE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_F64) {
+            if (methodName == "toBits") { return BuiltinMethodRule(BUILTIN_CLASS_F64, "toBits", "u64", false, METH_FLAG_PURE); }
+            if (methodName == "fromBits") { return BuiltinMethodRule(BUILTIN_CLASS_F64, "fromBits", "f64", false, METH_FLAG_PURE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_TYPE) {
+            if (methodName == "of") { return BuiltinMethodRule(BUILTIN_CLASS_TYPE, "of", "Type", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "is") { return BuiltinMethodRule(BUILTIN_CLASS_TYPE, "is", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "name") { return BuiltinMethodRule(BUILTIN_CLASS_TYPE, "name", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "size") { return BuiltinMethodRule(BUILTIN_CLASS_TYPE, "size", "bytes", false, METH_FLAG_PURE | METH_FLAG_NON_NEG); }
+            if (methodName == "isClass") { return BuiltinMethodRule(BUILTIN_CLASS_TYPE, "isClass", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "isPrimitive") { return BuiltinMethodRule(BUILTIN_CLASS_TYPE, "isPrimitive", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "asClass") { return BuiltinMethodRule(BUILTIN_CLASS_TYPE, "asClass", "Class", false, METH_FLAG_PURE); }
+            if (methodName == "equals") { return BuiltinMethodRule(BUILTIN_CLASS_TYPE, "equals", "bool", false, METH_FLAG_PURE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_FIELD) {
+            if (methodName == "name") { return BuiltinMethodRule(BUILTIN_CLASS_FIELD, "name", "string", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "type") { return BuiltinMethodRule(BUILTIN_CLASS_FIELD, "type", "Type", false, METH_FLAG_PURE | METH_FLAG_NEVER_NULL); }
+            if (methodName == "offset") { return BuiltinMethodRule(BUILTIN_CLASS_FIELD, "offset", "bytes", false, METH_FLAG_PURE | METH_FLAG_NON_NEG); }
+            if (methodName == "isFinal") { return BuiltinMethodRule(BUILTIN_CLASS_FIELD, "isFinal", "bool", false, METH_FLAG_PURE); }
+            if (methodName == "get") { return BuiltinMethodRule(BUILTIN_CLASS_FIELD, "get", "Maybe", false, METH_FLAG_PURE); }
+            return BuiltinMethodRule.empty();
+        }
+        if (owner == BUILTIN_CLASS_RELATIONAL) {
+            if (methodName == "define") { return BuiltinMethodRule(BUILTIN_CLASS_RELATIONAL, "define", "bool", false, METH_FLAG_ALLOCATES | METH_FLAG_NO_HOTCODE); }
+            if (methodName == "get") { return BuiltinMethodRule(BUILTIN_CLASS_RELATIONAL, "get", "i64", false, METH_FLAG_NO_HOTCODE); }
+            if (methodName == "set") { return BuiltinMethodRule(BUILTIN_CLASS_RELATIONAL, "set", "bool", false, METH_FLAG_NO_HOTCODE); }
+            if (methodName == "has") { return BuiltinMethodRule(BUILTIN_CLASS_RELATIONAL, "has", "bool", false, METH_FLAG_NO_HOTCODE); }
+            if (methodName == "fields") { return BuiltinMethodRule(BUILTIN_CLASS_RELATIONAL, "fields", "string", false, METH_FLAG_NO_HOTCODE); }
+            return BuiltinMethodRule.empty();
+        }
+        return BuiltinMethodRule.empty();
+    }
+
+    /**
+     * Reports whether a built-in method is guaranteed to return a non-negative
+     * length, count, offset, or timestamp (`METH_FLAG_NON_NEG`).
+     *
+     * @param className  owning built-in class name
+     * @param methodName method name
+     * @return `true` when `result >= 0` is guaranteed
+     */
+    bool isNonNegLength(string className, string methodName) {
+        BuiltinMethodRule rule = findMethod(className, methodName);
+        if (!rule.isValid()) {
+            return false;
+        }
+        bool out = (rule.flags & METH_FLAG_NON_NEG) != 0;
+        deconstruct(rule);
+        return out;
+    }
+}

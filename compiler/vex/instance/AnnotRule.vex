@@ -1,0 +1,100 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.instance
+
+/**
+ * Metadata record for one built-in `#annotation`, mirroring `AnnotationRule`
+ * in `compiler/c23/instance/annotation.h`.
+ *
+ * How it works: stores bare and `#`-prefixed names, canonical `ANNOT_*` id,
+ * allowed AST target bitmask, argument arity bounds (`maxArgs == 255` means
+ * variadic), and compiler phase role bitmask.
+ *
+ * Memory, Ownership & `#hotcode`: immutable descriptor holding static string
+ * literals and scalars; allocated in the active arena on construction.
+ *
+ * Scope and Limitations:
+ * - An absent/user-defined sentinel uses `id == 0` (`ANNOT_UNKNOWN`).
+ *
+ * Example:
+ * ```vex
+ * AnnotRule r = AnnotRule("hotcode", "#hotcode", AnnotTable.ANNOT_HOTCODE, 0, 0, 0, 0);
+ * deconstruct(r);
+ * ```
+ *
+ * @field name           bare annotation name without leading `#`
+ * @field prefixed       source spelling with leading `#`
+ * @field id             canonical `AnnotTable.ANNOT_*` identifier
+ * @field allowedTargets `AnnotTable.ANNOT_TARGET_*` bitmask
+ * @field minArgs        minimum argument count
+ * @field maxArgs        maximum argument count (`255` = variadic)
+ * @field roles          `AnnotTable.ANNOT_ROLE_*` bitmask
+ * @see compiler.vex.instance.AnnotTable
+ */
+class AnnotRule {
+    struct {
+        string name,
+        string prefixed,
+        u32 id,
+        u32 allowedTargets,
+        u8 minArgs,
+        u8 maxArgs,
+        u32 roles
+    }
+
+    /**
+     * Constructs an annotation metadata rule record.
+     *
+     * @param name           bare annotation name
+     * @param prefixed       `#`-prefixed spelling
+     * @param id             canonical `ANNOT_*` identifier
+     * @param allowedTargets `ANNOT_TARGET_*` bitmask
+     * @param minArgs        minimum argument count
+     * @param maxArgs        maximum argument count (`255` = variadic)
+     * @param roles          `ANNOT_ROLE_*` bitmask
+     */
+    construct(string name, string prefixed, u32 id, u32 allowedTargets, u8 minArgs, u8 maxArgs, u32 roles) {
+        self.name = name;
+        self.prefixed = prefixed;
+        self.id = id;
+        self.allowedTargets = allowedTargets;
+        self.minArgs = minArgs;
+        self.maxArgs = maxArgs;
+        self.roles = roles;
+    }
+
+    /**
+     * Returns an unknown-annotation sentinel (`id == 0`).
+     *
+     * @return sentinel `AnnotRule`
+     */
+    AnnotRule empty() {
+        return AnnotRule("", "", 0, 0, 0, 0, 0);
+    }
+
+    /**
+     * Reports whether this record represents a built-in annotation.
+     *
+     * @param self rule instance
+     * @return `true` when `self.id != 0`
+     */
+    bool isValid(self) {
+        return self.id != 0;
+    }
+}

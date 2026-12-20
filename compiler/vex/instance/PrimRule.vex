@@ -1,0 +1,121 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.instance
+
+/**
+ * Metadata record for one built-in Vex primitive, color, bitfield, fixed-point,
+ * vector, or matrix type, mirroring `PrimitiveRule` in
+ * `compiler/c23/instance/primitive.h`.
+ *
+ * How it works: stores canonical naming, C/MSL/GLSL emission spellings,
+ * `PrimFlags` bitmask, width/size/alignment in bytes on 64-bit targets, and
+ * signed domain bounds used by static integer proofs. An empty sentinel record
+ * uses `name == ""` and `flags == 0`.
+ *
+ * Memory, Ownership & `#hotcode`: immutable value-like descriptor holding only
+ * borrowed static string literals and scalars; allocated in the active arena on
+ * construction.
+ *
+ * Scope and Limitations:
+ * - Mirrors `PRIMITIVE_TABLE` in `compiler/c23/instance/instance.c`; `minVal`
+ *   and `maxVal` are meaningful only when `(flags & PrimFlags.INT) != 0` (or
+ *   for bitfield/bool/utf8/fixed entries as recorded).
+ *
+ * Example:
+ * ```vex
+ * PrimRule r = PrimRule("bytes", "u64", "bytes", "ulong", "uint", 99, 64, 8, 8, 0, 9223372036854775807);
+ * deconstruct(r);
+ * ```
+ *
+ * @field name          Vex type name
+ * @field canonicalName canonical equivalent type name (`"u64"` for `"bytes"`)
+ * @field cType         emitted C23 type spelling
+ * @field msl           emitted Metal Shading Language type spelling
+ * @field glsl          emitted GLSL type spelling
+ * @field flags         `compiler.vex.base.PrimFlags` bitmask
+ * @field bitWidth      integer bit width (`0` for non-integer types)
+ * @field byteSize      size in bytes on 64-bit target
+ * @field alignBytes    natural alignment in bytes on 64-bit target
+ * @field minVal        signed lower bound for integer domain proofs
+ * @field maxVal        signed upper bound clamped to `INT64_MAX`
+ * @see compiler.vex.instance.PrimTable
+ */
+class PrimRule {
+    struct {
+        string name,
+        string canonicalName,
+        string cType,
+        string msl,
+        string glsl,
+        u32 flags,
+        u16 bitWidth,
+        u16 byteSize,
+        u16 alignBytes,
+        i64 minVal,
+        i64 maxVal
+    }
+
+    /**
+     * Constructs a primitive metadata rule record.
+     *
+     * @param name          Vex type name
+     * @param canonicalName canonical equivalent type name
+     * @param cType         emitted C23 type spelling
+     * @param msl           emitted MSL type spelling
+     * @param glsl          emitted GLSL type spelling
+     * @param flags         `PrimFlags` bitmask
+     * @param bitWidth      integer bit width
+     * @param byteSize      byte size on 64-bit target
+     * @param alignBytes    natural alignment in bytes
+     * @param minVal        signed lower bound
+     * @param maxVal        signed upper bound
+     */
+    construct(string name, string canonicalName, string cType, string msl, string glsl, u32 flags, u16 bitWidth, u16 byteSize, u16 alignBytes, i64 minVal, i64 maxVal) {
+        self.name = name;
+        self.canonicalName = canonicalName;
+        self.cType = cType;
+        self.msl = msl;
+        self.glsl = glsl;
+        self.flags = flags;
+        self.bitWidth = bitWidth;
+        self.byteSize = byteSize;
+        self.alignBytes = alignBytes;
+        self.minVal = minVal;
+        self.maxVal = maxVal;
+    }
+
+    /**
+     * Returns an empty sentinel record (`name == ""`, `flags == 0`).
+     *
+     * @return sentinel `PrimRule`
+     */
+    PrimRule empty() {
+        return PrimRule("", "", "", "", "", 0, 0, 0, 0, 0, 0);
+    }
+
+    /**
+     * Reports whether this record represents a valid primitive entry.
+     *
+     * @param self rule instance
+     * @return `true` when `self.name.len > 0`
+     */
+    bool isValid(self) {
+        return self.name.len > 0;
+    }
+}
