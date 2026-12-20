@@ -50,8 +50,9 @@ Built-in type names cannot be shadowed by user classes, fields, parameters, or v
 - **Signed integers:** `i8`, `i16`, `i32`, `i64`, `i128`
 - **Floating point:** `b16` (bfloat16), `f16` (IEEE-754 half), `f32`, `f64`
 - **Logical, text, dynamic:** `bool`, `utf8`, `utf8[]`, `string`, `any`, `fn`
-- **SIMD vectors:** `vec2f`, `vec3f`, `vec4f`, `vec2d`, `vec3d`, `vec4d`, `vec2i`, `vec3i`, `vec4i`, `vec2u`, `vec3u`, `vec4u`
-- **SIMD matrices:** `mat2f`, `mat3f`, `mat4f`, `mat2d`, `mat3d`, `mat4d`
+- **SIMD vectors:** `vec2<T>`, `vec3<T>`, `vec4<T>` (numeric `#scalar T`, no shorthand aliases)
+- **SIMD matrices:** `mat2<T>`, `mat3<T>`, `mat4<T>` (numeric `#scalar T`, no shorthand aliases)
+- **2D rectangles:** `rect<T>` (numeric `#scalar T`, no shorthand aliases)
 
 ### `u32` Default Integer Rule (`TYPE-001`)
 
