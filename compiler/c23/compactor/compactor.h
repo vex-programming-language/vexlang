@@ -312,6 +312,7 @@ typedef struct VexCompLocal {
     u8     regFlags;
     bool   isSlice;
     bool   isFnVar;
+    bool   autoDrop;
     VexStr paramDeclName;
     VexStr paramVariant;
 } VexCompLocal;
@@ -343,6 +344,8 @@ typedef struct VexCompLowerer {
     u16                     nextLabel;
     u16                     breakLabel;
     u16                     continueLabel;
+    bytes                   breakLocalDepth;
+    bytes                   continueLocalDepth;
     bool                    methodTouchesSecure;
     u64                     methodCaps;
     readonly VexExpr      **synthExprs;
