@@ -1,0 +1,192 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.ast
+
+#import compiler.vex.ast.AstAnnotUse
+#import vex.structures.ArrayList
+
+/**
+ * Instance field inside a class `struct` block (including function-typed
+ * fields), matching `VexField` in `compiler/c23/ast/ast.h`.
+ *
+ * How it works: records field type, generic arguments, visibility and qualifier
+ * flags, optional function-field signature lists, attached annotations, and
+ * documentation text.
+ *
+ * Memory, Ownership & `#hotcode`: owns `genericArgs`, `fnParamTypes`,
+ * `fnParamSlices`, and `annots` (plus each `AstAnnotUse`). `close(self)` is
+ * idempotent via `closed`.
+ *
+ * Scope and Limitations:
+ * - Single-threaded AST record produced by the parser.
+ *
+ * Example:
+ * ```vex
+ * AstField f = AstField("u32", "count", 14);
+ * AstField.close(f);
+ * deconstruct(f);
+ * ```
+ *
+ * @field typeName      declared field type spelling
+ * @field genericArgs   generic type argument spellings
+ * @field name          field identifier
+ * @field arrayLen      optional fixed-array length text
+ * @field isSlice       true when typed as `T[]`
+ * @field isPublic      true when explicitly public visibility applies
+ * @field isInternal    true when `internal` visibility is declared
+ * @field isPrivate     true when `private` visibility is declared
+ * @field isFinal       true when `#final` is attached
+ * @field isAtomic      true when `atomic` qualifier is present
+ * @field isFnField     true for function-typed fields
+ * @field fnVariadic    true for variadic function-typed fields
+ * @field fnParamIsPack true when function field uses a parameter pack
+ * @field isNotNull     true when `#notnull` is attached
+ * @field isNonZero     true when `#nonzero` is attached
+ * @field isAbsolute    true when `#absolute` is attached
+ * @field fnReturnType  return type spelling when `isFnField` is true
+ * @field fnParamTypes  parameter type spellings when `isFnField` is true
+ * @field fnParamSlices parameter slice flags when `isFnField` is true
+ * @field annots        attached annotation uses
+ * @field docComment    preceding Javadoc comment text
+ * @field line          1-based source line
+ * @field closed        idempotency guard for `close(self)`
+ */
+class AstField {
+    struct {
+        string typeName,
+        ArrayList<string> genericArgs,
+        string name,
+        string arrayLen,
+        bool isSlice,
+        bool isPublic,
+        bool isInternal,
+        bool isPrivate,
+        bool isFinal,
+        bool isAtomic,
+        bool isFnField,
+        bool fnVariadic,
+        bool fnParamIsPack,
+        bool isNotNull,
+        bool isNonZero,
+        bool isAbsolute,
+        string fnReturnType,
+        ArrayList<string> fnParamTypes,
+        ArrayList<bool> fnParamSlices,
+        ArrayList<AstAnnotUse> annots,
+        string docComment,
+        u32 line,
+        bool closed
+    }
+
+    /**
+     * Constructs an empty field declaration record.
+     */
+    construct() {
+        self.typeName = "";
+        ArrayList<string> gargs = ArrayList();
+        ArrayList<string> fnpt = ArrayList();
+        ArrayList<bool> fnps = ArrayList();
+        ArrayList<AstAnnotUse> an = ArrayList();
+        self.genericArgs = gargs;
+        self.name = "";
+        self.arrayLen = "";
+        self.isSlice = false;
+        self.isPublic = false;
+        self.isInternal = false;
+        self.isPrivate = false;
+        self.isFinal = false;
+        self.isAtomic = false;
+        self.isFnField = false;
+        self.fnVariadic = false;
+        self.fnParamIsPack = false;
+        self.isNotNull = false;
+        self.isNonZero = false;
+        self.isAbsolute = false;
+        self.fnReturnType = "";
+        self.fnParamTypes = fnpt;
+        self.fnParamSlices = fnps;
+        self.annots = an;
+        self.docComment = "";
+        self.line = 0;
+        self.closed = false;
+    }
+
+    /**
+     * Constructs a field declaration with type, name, and source line.
+     *
+     * @param typeName declared field type spelling
+     * @param name     field identifier
+     * @param line     1-based source line
+     */
+    construct(string typeName, string name, u32 line) {
+        self.typeName = typeName;
+        ArrayList<string> gargs = ArrayList();
+        ArrayList<string> fnpt = ArrayList();
+        ArrayList<bool> fnps = ArrayList();
+        ArrayList<AstAnnotUse> an = ArrayList();
+        self.genericArgs = gargs;
+        self.name = name;
+        self.arrayLen = "";
+        self.isSlice = false;
+        self.isPublic = false;
+        self.isInternal = false;
+        self.isPrivate = false;
+        self.isFinal = false;
+        self.isAtomic = false;
+        self.isFnField = false;
+        self.fnVariadic = false;
+        self.fnParamIsPack = false;
+        self.isNotNull = false;
+        self.isNonZero = false;
+        self.isAbsolute = false;
+        self.fnReturnType = "";
+        self.fnParamTypes = fnpt;
+        self.fnParamSlices = fnps;
+        self.annots = an;
+        self.docComment = "";
+        self.line = line;
+        self.closed = false;
+    }
+
+    /**
+     * Releases owned lists and attached annotations idempotently.
+     *
+     * @param self field handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        bytes ac = ArrayList.len(self.annots);
+        for (bytes i = 0; i < ac; i++) {
+            AstAnnotUse au = (AstAnnotUse) ArrayList.get(self.annots, i);
+            AstAnnotUse.close(au);
+            deconstruct(au);
+        }
+        ArrayList.close(self.annots);
+        deconstruct(self.annots);
+        ArrayList.close(self.genericArgs);
+        deconstruct(self.genericArgs);
+        ArrayList.close(self.fnParamTypes);
+        deconstruct(self.fnParamTypes);
+        ArrayList.close(self.fnParamSlices);
+        deconstruct(self.fnParamSlices);
+    }
+}

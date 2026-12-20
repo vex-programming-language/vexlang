@@ -1,0 +1,63 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.ast
+
+/**
+ * Adopted `#interface` method reference inside a class `#implements` block,
+ * matching `VexImplEntry` in `compiler/c23/ast/ast.h`.
+ *
+ * How it works: records the declaring abstract class name, adopted method name,
+ * and 1-based source line.
+ *
+ * Memory, Ownership & `#hotcode`: holds no nested owned collections; strings
+ * are borrowed slices. Safe to `deconstruct` directly.
+ *
+ * Scope and Limitations:
+ * - Single-threaded AST record produced by the parser.
+ *
+ * Example:
+ * ```vex
+ * AstImplEntry ie = AstImplEntry("List", "add", 15);
+ * deconstruct(ie);
+ * ```
+ *
+ * @field ownerClass abstract class declaring the `#interface` method
+ * @field methodName name of the `#interface` method
+ * @field line       1-based source line
+ */
+class AstImplEntry {
+    struct {
+        string ownerClass,
+        string methodName,
+        u32 line
+    }
+
+    /**
+     * Constructs an adopted `#interface` entry record.
+     *
+     * @param ownerClass abstract class declaring the `#interface` method
+     * @param methodName name of the `#interface` method
+     * @param line       1-based source line
+     */
+    construct(string ownerClass, string methodName, u32 line) {
+        self.ownerClass = ownerClass;
+        self.methodName = methodName;
+        self.line = line;
+    }
+}

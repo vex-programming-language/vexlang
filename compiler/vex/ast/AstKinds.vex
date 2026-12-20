@@ -1,0 +1,220 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.ast
+
+/**
+ * Shared integer tag constants for AST node kinds, generic bounds, annotation
+ * retention levels, and the 0-valued null-node sentinel.
+ *
+ * How it works: defines `#final` numeric constants matching `compiler/c23/ast/ast.h`
+ * so AST nodes stored in `AstFile`'s 1-based pools can tag variants without raw C
+ * unions or pointer sentinels. Name lookup helpers use `if` chains because Stage 0
+ * `vexc` rejects `#final` identifiers as `switch` case labels.
+ *
+ * Memory, Ownership & `#hotcode`: stateless constant container (no `struct {}`).
+ * All name lookup helpers return static string literals with zero allocations.
+ *
+ * Scope and Limitations:
+ * - Tag values mirror `compiler/c23/ast/ast.h` exactly; keep both in sync if new
+ *   AST kinds are added.
+ * - `NONE_ID` (`0`) marks an absent node in `AstFile`'s 1-based `exprs`/`stmts` pools.
+ *
+ * Example:
+ * ```vex
+ * u32 missing = AstKinds.NONE_ID;
+ * u8 kind = AstKinds.EXPR_BINARY;
+ * string label = AstKinds.exprKindName(kind);
+ * ```
+ *
+ * @field NONE_ID 1-based pool sentinel meaning no node
+ */
+class AstKinds {
+    #final u32 NONE_ID = 0;
+
+    #final u8 ANNOT_RET_SOURCE = 0;
+    #final u8 ANNOT_RET_VEXC = 1;
+    #final u8 ANNOT_RET_RUNTIME = 2;
+
+    #final u8 GBOUND_NONE = 0;
+    #final u8 GBOUND_HANDLE = 1;
+    #final u8 GBOUND_PRIMITIVE = 2;
+    #final u8 GBOUND_SCALAR = 3;
+
+    #final u8 EXPR_INT = 0;
+    #final u8 EXPR_FLOAT = 1;
+    #final u8 EXPR_STRING = 2;
+    #final u8 EXPR_CHAR = 3;
+    #final u8 EXPR_BOOL = 4;
+    #final u8 EXPR_NULL = 5;
+    #final u8 EXPR_EMPTY_BLOCK = 6;
+    #final u8 EXPR_SELF = 7;
+    #final u8 EXPR_IDENT = 8;
+    #final u8 EXPR_MEMBER = 9;
+    #final u8 EXPR_INDEX = 10;
+    #final u8 EXPR_SLICE = 11;
+    #final u8 EXPR_FN_REF = 12;
+    #final u8 EXPR_CALL = 13;
+    #final u8 EXPR_CAST = 14;
+    #final u8 EXPR_UNARY = 15;
+    #final u8 EXPR_POSTFIX = 16;
+    #final u8 EXPR_BINARY = 17;
+    #final u8 EXPR_TERNARY = 18;
+    #final u8 EXPR_LAMBDA = 19;
+    #final u8 EXPR_VIEW_LIT = 20;
+
+    #final u8 STMT_VAR_DECL = 0;
+    #final u8 STMT_ASSIGN = 1;
+    #final u8 STMT_RETURN = 2;
+    #final u8 STMT_IF = 3;
+    #final u8 STMT_WHILE = 4;
+    #final u8 STMT_FOR_C = 5;
+    #final u8 STMT_FOR_IN = 6;
+    #final u8 STMT_SWITCH = 7;
+    #final u8 STMT_BREAK = 8;
+    #final u8 STMT_CONTINUE = 9;
+    #final u8 STMT_DECONSTRUCT = 10;
+    #final u8 STMT_EXPR = 11;
+    #final u8 STMT_BLOCK = 12;
+
+    /**
+     * Returns a short printable name for an `EXPR_*` tag.
+     *
+     * @param kind expression kind tag
+     * @return static label for `kind`, or `"UNKNOWN_EXPR"` if unrecognized
+     */
+    string exprKindName(u8 kind) {
+        if (kind == EXPR_INT) {
+            return "INT";
+        } else if (kind == EXPR_FLOAT) {
+            return "FLOAT";
+        } else if (kind == EXPR_STRING) {
+            return "STRING";
+        } else if (kind == EXPR_CHAR) {
+            return "CHAR";
+        } else if (kind == EXPR_BOOL) {
+            return "BOOL";
+        } else if (kind == EXPR_NULL) {
+            return "NULL";
+        } else if (kind == EXPR_EMPTY_BLOCK) {
+            return "EMPTY_BLOCK";
+        } else if (kind == EXPR_SELF) {
+            return "SELF";
+        } else if (kind == EXPR_IDENT) {
+            return "IDENT";
+        } else if (kind == EXPR_MEMBER) {
+            return "MEMBER";
+        } else if (kind == EXPR_INDEX) {
+            return "INDEX";
+        } else if (kind == EXPR_SLICE) {
+            return "SLICE";
+        } else if (kind == EXPR_FN_REF) {
+            return "FN_REF";
+        } else if (kind == EXPR_CALL) {
+            return "CALL";
+        } else if (kind == EXPR_CAST) {
+            return "CAST";
+        } else if (kind == EXPR_UNARY) {
+            return "UNARY";
+        } else if (kind == EXPR_POSTFIX) {
+            return "POSTFIX";
+        } else if (kind == EXPR_BINARY) {
+            return "BINARY";
+        } else if (kind == EXPR_TERNARY) {
+            return "TERNARY";
+        } else if (kind == EXPR_LAMBDA) {
+            return "LAMBDA";
+        } else if (kind == EXPR_VIEW_LIT) {
+            return "VIEW_LIT";
+        }
+        return "UNKNOWN_EXPR";
+    }
+
+    /**
+     * Returns a short printable name for a `STMT_*` tag.
+     *
+     * @param kind statement kind tag
+     * @return static label for `kind`, or `"UNKNOWN_STMT"` if unrecognized
+     */
+    string stmtKindName(u8 kind) {
+        if (kind == STMT_VAR_DECL) {
+            return "VAR_DECL";
+        } else if (kind == STMT_ASSIGN) {
+            return "ASSIGN";
+        } else if (kind == STMT_RETURN) {
+            return "RETURN";
+        } else if (kind == STMT_IF) {
+            return "IF";
+        } else if (kind == STMT_WHILE) {
+            return "WHILE";
+        } else if (kind == STMT_FOR_C) {
+            return "FOR_C";
+        } else if (kind == STMT_FOR_IN) {
+            return "FOR_IN";
+        } else if (kind == STMT_SWITCH) {
+            return "SWITCH";
+        } else if (kind == STMT_BREAK) {
+            return "BREAK";
+        } else if (kind == STMT_CONTINUE) {
+            return "CONTINUE";
+        } else if (kind == STMT_DECONSTRUCT) {
+            return "DECONSTRUCT";
+        } else if (kind == STMT_EXPR) {
+            return "EXPR";
+        } else if (kind == STMT_BLOCK) {
+            return "BLOCK";
+        }
+        return "UNKNOWN_STMT";
+    }
+
+    /**
+     * Returns a short printable name for a `GBOUND_*` generic bound tag.
+     *
+     * @param bound generic constraint tag
+     * @return static label for `bound`, or `"UNKNOWN_BOUND"` if unrecognized
+     */
+    string genericBoundName(u8 bound) {
+        if (bound == GBOUND_NONE) {
+            return "NONE";
+        } else if (bound == GBOUND_HANDLE) {
+            return "HANDLE";
+        } else if (bound == GBOUND_PRIMITIVE) {
+            return "PRIMITIVE";
+        } else if (bound == GBOUND_SCALAR) {
+            return "SCALAR";
+        }
+        return "UNKNOWN_BOUND";
+    }
+
+    /**
+     * Returns a short printable name for an `ANNOT_RET_*` retention level tag.
+     *
+     * @param retention annotation retention tag
+     * @return static label for `retention`, or `"UNKNOWN_RETENTION"` if unrecognized
+     */
+    string annotRetentionName(u8 retention) {
+        if (retention == ANNOT_RET_SOURCE) {
+            return "SOURCE";
+        } else if (retention == ANNOT_RET_VEXC) {
+            return "VEXC";
+        } else if (retention == ANNOT_RET_RUNTIME) {
+            return "RUNTIME";
+        }
+        return "UNKNOWN_RETENTION";
+    }
+}

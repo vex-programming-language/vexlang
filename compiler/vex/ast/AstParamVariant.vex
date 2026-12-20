@@ -1,0 +1,75 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.ast
+
+/**
+ * Single tagged variant inside a `param` tagged union declaration, matching
+ * `VexParamVariant` in `compiler/c23/ast/ast.h`.
+ *
+ * How it works: stores variant name, optional typed payload metadata, and
+ * 1-based source line in a flat AST record.
+ *
+ * Memory, Ownership & `#hotcode`: holds no nested owned collections; strings
+ * are borrowed slices. Safe to `deconstruct` directly.
+ *
+ * Scope and Limitations:
+ * - Supports a single optional payload type per variant, matching `ast.h`.
+ *
+ * Example:
+ * ```vex
+ * AstParamVariant v = AstParamVariant("Circle", "f64", false, "r", true, 20);
+ * deconstruct(v);
+ * ```
+ *
+ * @field name           variant name
+ * @field payloadType    payload type name when `hasPayload` is true
+ * @field payloadIsSlice true when payload type is a slice `T[]`
+ * @field payloadField   payload field identifier
+ * @field hasPayload     true when variant carries a typed payload
+ * @field line           1-based source line
+ */
+class AstParamVariant {
+    struct {
+        string name,
+        string payloadType,
+        bool payloadIsSlice,
+        string payloadField,
+        bool hasPayload,
+        u32 line
+    }
+
+    /**
+     * Constructs a tagged-union variant record.
+     *
+     * @param name           variant name
+     * @param payloadType    payload type name (empty when `hasPayload` is false)
+     * @param payloadIsSlice true when payload type is `T[]`
+     * @param payloadField   payload field name
+     * @param hasPayload     true when variant carries a payload
+     * @param line           1-based source line
+     */
+    construct(string name, string payloadType, bool payloadIsSlice, string payloadField, bool hasPayload, u32 line) {
+        self.name = name;
+        self.payloadType = payloadType;
+        self.payloadIsSlice = payloadIsSlice;
+        self.payloadField = payloadField;
+        self.hasPayload = hasPayload;
+        self.line = line;
+    }
+}

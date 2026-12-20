@@ -1,0 +1,89 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.ast
+
+#import compiler.vex.ast.AstExternFn
+#import vex.structures.ArrayList
+
+/**
+ * Extern C header block inside a class, matching `VexExternBlock` in
+ * `compiler/c23/ast/ast.h`.
+ *
+ * How it works: pairs the referenced header path with its ordered list of
+ * `AstExternFn` entries and source line.
+ *
+ * Memory, Ownership & `#hotcode`: owns `fns` and every `AstExternFn` handle
+ * stored in it. `close(self)` is idempotent via `closed`.
+ *
+ * Scope and Limitations:
+ * - Single-threaded AST record produced by the parser.
+ *
+ * Example:
+ * ```vex
+ * AstExternBlock blk = AstExternBlock("stdio.h", 28);
+ * AstExternBlock.close(blk);
+ * deconstruct(blk);
+ * ```
+ *
+ * @field header referenced C header name
+ * @field fns    declared extern function entries
+ * @field line   1-based source line
+ * @field closed idempotency guard for `close(self)`
+ */
+class AstExternBlock {
+    struct {
+        string header,
+        ArrayList<AstExternFn> fns,
+        u32 line,
+        bool closed
+    }
+
+    /**
+     * Constructs an extern header block record.
+     *
+     * @param header referenced C header name
+     * @param line   1-based source line
+     */
+    construct(string header, u32 line) {
+        self.header = header;
+        ArrayList<AstExternFn> list = ArrayList();
+        self.fns = list;
+        self.line = line;
+        self.closed = false;
+    }
+
+    /**
+     * Releases owned `fns` list and element handles idempotently.
+     *
+     * @param self extern block handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        bytes n = ArrayList.len(self.fns);
+        for (bytes i = 0; i < n; i++) {
+            AstExternFn ef = (AstExternFn) ArrayList.get(self.fns, i);
+            deconstruct(ef);
+        }
+        ArrayList.close(self.fns);
+        deconstruct(self.fns);
+    }
+}

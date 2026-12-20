@@ -1,0 +1,189 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.ast
+
+#import compiler.vex.ast.AstAnnotUse
+#import vex.structures.ArrayList
+
+/**
+ * Function, lambda, or annotation parameter entry matching `VexParam` in
+ * `compiler/c23/ast/ast.h`.
+ *
+ * How it works: preserves every qualifier flag, function-parameter signature
+ * list, generic argument list, tagged-union qualifier, and attached annotation
+ * list using owned `ArrayList` containers and zero raw pointers.
+ *
+ * Memory, Ownership & `#hotcode`: owns `genericArgs`, `fnParamTypes`, and
+ * `annots` (plus every `AstAnnotUse` element stored in `annots`). `close(self)`
+ * is idempotent via `closed`.
+ *
+ * Scope and Limitations:
+ * - Single-threaded AST record populated during parsing and read during checks
+ *   and codegen.
+ *
+ * Example:
+ * ```vex
+ * AstParam p = AstParam("u32", "count", 8);
+ * AstParam.close(p);
+ * deconstruct(p);
+ * ```
+ *
+ * @field typeName          declared parameter type spelling
+ * @field genericArgs       generic type argument spellings
+ * @field name              parameter identifier
+ * @field arrayLen          optional fixed-array length expression text
+ * @field isSlice           true when typed as `T[]`
+ * @field isSelf            true for `self` receiver parameter
+ * @field isFinal           true when `#final` is attached
+ * @field isAtomic          true when `atomic` qualifier is present
+ * @field isVariadic        true for trailing `T...` pack parameter
+ * @field variadicMax       optional upper bound for variadic pack count
+ * @field isFnParam         true when parameter has a function type
+ * @field isNotNull         true when `#notnull` is attached
+ * @field isNonZero         true when `#nonzero` is attached
+ * @field isAbsolute        true when `#absolute` is attached
+ * @field isBounded         true when `#bounded` is attached
+ * @field isHandle          true when `#handle` is attached
+ * @field fnReturnType      return type spelling when `isFnParam` is true
+ * @field fnParamTypes      parameter type spellings when `isFnParam` is true
+ * @field paramVariantName  tagged-union variant qualifier name
+ * @field paramQualExplicit true when variant qualifier was written explicitly
+ * @field annots            attached annotation uses
+ * @field line              1-based source line
+ * @field closed            idempotency guard for `close(self)`
+ */
+class AstParam {
+    struct {
+        string typeName,
+        ArrayList<string> genericArgs,
+        string name,
+        string arrayLen,
+        bool isSlice,
+        bool isSelf,
+        bool isFinal,
+        bool isAtomic,
+        bool isVariadic,
+        u32 variadicMax,
+        bool isFnParam,
+        bool isNotNull,
+        bool isNonZero,
+        bool isAbsolute,
+        bool isBounded,
+        bool isHandle,
+        string fnReturnType,
+        ArrayList<string> fnParamTypes,
+        string paramVariantName,
+        bool paramQualExplicit,
+        ArrayList<AstAnnotUse> annots,
+        u32 line,
+        bool closed
+    }
+
+    /**
+     * Constructs an empty parameter record with initialized child lists.
+     */
+    construct() {
+        self.typeName = "";
+        ArrayList<string> gargs = ArrayList();
+        self.genericArgs = gargs;
+        self.name = "";
+        self.arrayLen = "";
+        self.isSlice = false;
+        self.isSelf = false;
+        self.isFinal = false;
+        self.isAtomic = false;
+        self.isVariadic = false;
+        self.variadicMax = 0;
+        self.isFnParam = false;
+        self.isNotNull = false;
+        self.isNonZero = false;
+        self.isAbsolute = false;
+        self.isBounded = false;
+        self.isHandle = false;
+        self.fnReturnType = "";
+        ArrayList<string> fnpt = ArrayList();
+        self.fnParamTypes = fnpt;
+        self.paramVariantName = "";
+        self.paramQualExplicit = false;
+        ArrayList<AstAnnotUse> an = ArrayList();
+        self.annots = an;
+        self.line = 0;
+        self.closed = false;
+    }
+
+    /**
+     * Constructs a parameter record with declared type, name, and source line.
+     *
+     * @param typeName declared parameter type spelling
+     * @param name     parameter identifier
+     * @param line     1-based source line
+     */
+    construct(string typeName, string name, u32 line) {
+        self.typeName = typeName;
+        ArrayList<string> gargs = ArrayList();
+        self.genericArgs = gargs;
+        self.name = name;
+        self.arrayLen = "";
+        self.isSlice = false;
+        self.isSelf = false;
+        self.isFinal = false;
+        self.isAtomic = false;
+        self.isVariadic = false;
+        self.variadicMax = 0;
+        self.isFnParam = false;
+        self.isNotNull = false;
+        self.isNonZero = false;
+        self.isAbsolute = false;
+        self.isBounded = false;
+        self.isHandle = false;
+        self.fnReturnType = "";
+        ArrayList<string> fnpt = ArrayList();
+        self.fnParamTypes = fnpt;
+        self.paramVariantName = "";
+        self.paramQualExplicit = false;
+        ArrayList<AstAnnotUse> an = ArrayList();
+        self.annots = an;
+        self.line = line;
+        self.closed = false;
+    }
+
+    /**
+     * Releases owned lists and attached `AstAnnotUse` entries idempotently.
+     *
+     * @param self parameter handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        bytes ac = ArrayList.len(self.annots);
+        for (bytes i = 0; i < ac; i++) {
+            AstAnnotUse au = (AstAnnotUse) ArrayList.get(self.annots, i);
+            AstAnnotUse.close(au);
+            deconstruct(au);
+        }
+        ArrayList.close(self.annots);
+        deconstruct(self.annots);
+        ArrayList.close(self.fnParamTypes);
+        deconstruct(self.fnParamTypes);
+        ArrayList.close(self.genericArgs);
+        deconstruct(self.genericArgs);
+    }
+}

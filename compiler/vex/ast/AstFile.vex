@@ -1,0 +1,523 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.ast
+
+#import compiler.vex.ast.AstAnnotItem
+#import compiler.vex.ast.AstEnumDecl
+#import compiler.vex.ast.AstExpr
+#import compiler.vex.ast.AstExternBlock
+#import compiler.vex.ast.AstField
+#import compiler.vex.ast.AstImplEntry
+#import compiler.vex.ast.AstImport
+#import compiler.vex.ast.AstManifest
+#import compiler.vex.ast.AstMethod
+#import compiler.vex.ast.AstModVar
+#import compiler.vex.ast.AstParamDecl
+#import compiler.vex.ast.AstStmt
+#import vex.lang.System
+#import vex.structures.ArrayList
+
+/**
+ * Root AST for one `.vex` translation unit matching `VexFile` in
+ * `compiler/c23/ast/ast.h`, extended with 1-based expression and statement
+ * node pools.
+ *
+ * How it works: every `AstExpr` and `AstStmt` belonging to this translation
+ * unit is stored in `exprs` or `stmts` and referenced by a 1-based `u32` ID
+ * (`AstKinds.NONE_ID = 0` means absent). This eliminates raw C pointers, avoids
+ * `null` references, and breaks the `AstExpr` / `AstStmt` import cycle. Nested
+ * classes are flattened into the program's `ArrayList<AstFile>` with
+ * `outerClassName` set (matching `overseer.c`), referenced here by index in
+ * `nestedFileIds` to avoid self-recursive `ArrayList<AstFile>`.
+ *
+ * Memory, Ownership & `#hotcode`: owns all child declaration lists, `manifest`,
+ * `exprs` (plus every `AstExpr`), and `stmts` (plus every `AstStmt`).
+ * `close(self)` releases every owned child handle idempotently via `closed`.
+ *
+ * Scope and Limitations:
+ * - Single-threaded AST container populated during parsing.
+ * - `exprAt`/`setExpr`/`stmtAt`/`setStmt` trap via `System.crash` when given
+ *   `AstKinds.NONE_ID` or an out-of-range ID; call `hasExpr`/`hasStmt` first
+ *   when absence is valid.
+ *
+ * Example:
+ * ```vex
+ * AstFile f = AstFile("Main.vex", "class Main {}");
+ * u32 eid = AstFile.allocExpr(f, AstExpr.makeInt("1", 1, 1));
+ * AstExpr e = AstFile.exprAt(f, eid);
+ * AstFile.close(f);
+ * deconstruct(f);
+ * ```
+ *
+ * @field filename            source file path
+ * @field source              full source text buffer
+ * @field packageName         declared `#package` dotted name
+ * @field imports             top-level `#import` entries
+ * @field annots              class-level attached annotations
+ * @field className           top-level or nested class name
+ * @field parentName          optional parent class name
+ * @field isFinal             true when `#final` is attached
+ * @field isAbstract          true when `abstract` is declared
+ * @field isInternal          true when `internal` visibility is declared
+ * @field isPrivate           true when `private` visibility is declared
+ * @field isHotcode           true when `#hotcode` is attached
+ * @field isColdcode          true when `#coldcode` is attached
+ * @field isDiscrete          true when `#discrete` is attached
+ * @field isPrimitive         true when `#primitive` is declared
+ * @field isScalar            true when `#scalar` is declared
+ * @field isCloseable         true when class declares `close(self)`
+ * @field isDocument          true when document class metadata applies
+ * @field isManifest          true for `manifest.vex` translation units
+ * @field manifest            parsed `#manifest` metadata
+ * @field packageDoc          optional package Javadoc comment text
+ * @field docComment          class Javadoc comment text
+ * @field isFromVexc          true when loaded from a binary `.vexc` artifact
+ * @field vexcAlias           import alias for `.vexc` classes
+ * @field vexcSymbolPrefix    symbol prefix for `.vexc` classes
+ * @field primitiveAlias      primitive type alias spelling
+ * @field primitiveDecls      primitive helper declaration names
+ * @field primitiveFieldCount number of fields in primitive layout
+ * @field hasStruct           true when class has instance fields
+ * @field hasExplicitStruct   true when `struct { ... }` was explicitly written
+ * @field hasInterface        true when class declares `#interface` methods
+ * @field inheritsStruct      true when subclass inherits parent `struct` layout
+ * @field genericParams       generic type parameter names
+ * @field genericParamBounds  `AstKinds.GBOUND_*` tags aligned with `genericParams`
+ * @field hasVariadicGeneric  true when trailing generic parameter is variadic
+ * @field modVars             module-internal variable declarations
+ * @field enums               enum declarations
+ * @field paramDecls          tagged-union `param` declarations
+ * @field annotations         annotation declarations
+ * @field externs             extern C header blocks
+ * @field fields              instance field declarations
+ * @field methods             method, function, and constructor declarations
+ * @field implEntries         adopted `#interface` entries
+ * @field outerClassName      enclosing class name for flattened nested classes
+ * @field nestedFileIds       program-table indices of flattened nested classes
+ * @field exprs               1-based backing pool of `AstExpr` nodes
+ * @field stmts               1-based backing pool of `AstStmt` nodes
+ * @field closed              idempotency guard for `close(self)`
+ */
+class AstFile {
+    struct {
+        string filename,
+        string source,
+        string packageName,
+        ArrayList<AstImport> imports,
+        ArrayList<AstAnnotUse> annots,
+        string className,
+        string parentName,
+        bool isFinal,
+        bool isAbstract,
+        bool isInternal,
+        bool isPrivate,
+        bool isHotcode,
+        bool isColdcode,
+        bool isDiscrete,
+        bool isPrimitive,
+        bool isScalar,
+        bool isCloseable,
+        bool isDocument,
+        bool isManifest,
+        AstManifest manifest,
+        string packageDoc,
+        string docComment,
+        bool isFromVexc,
+        string vexcAlias,
+        string vexcSymbolPrefix,
+        string primitiveAlias,
+        ArrayList<string> primitiveDecls,
+        bytes primitiveFieldCount,
+        bool hasStruct,
+        bool hasExplicitStruct,
+        bool hasInterface,
+        bool inheritsStruct,
+        ArrayList<string> genericParams,
+        ArrayList<u8> genericParamBounds,
+        bool hasVariadicGeneric,
+        ArrayList<AstModVar> modVars,
+        ArrayList<AstEnumDecl> enums,
+        ArrayList<AstParamDecl> paramDecls,
+        ArrayList<AstAnnotItem> annotations,
+        ArrayList<AstExternBlock> externs,
+        ArrayList<AstField> fields,
+        ArrayList<AstMethod> methods,
+        ArrayList<AstImplEntry> implEntries,
+        string outerClassName,
+        ArrayList<u32> nestedFileIds,
+        ArrayList<AstExpr> exprs,
+        ArrayList<AstStmt> stmts,
+        bool closed
+    }
+
+    /**
+     * Constructs an empty translation-unit AST with initialized node pools.
+     *
+     * @param filename source file path
+     * @param source   full source text buffer
+     */
+    construct(string filename, string source) {
+        self.filename = filename;
+        self.source = source;
+        self.packageName = "";
+        ArrayList<AstImport> imps = ArrayList();
+        ArrayList<AstAnnotUse> ans = ArrayList();
+        ArrayList<string> primDecls = ArrayList();
+        ArrayList<string> gparams = ArrayList();
+        ArrayList<u8> gbounds = ArrayList();
+        ArrayList<AstModVar> mvs = ArrayList();
+        ArrayList<AstEnumDecl> ens = ArrayList();
+        ArrayList<AstParamDecl> pds = ArrayList();
+        ArrayList<AstAnnotItem> ais = ArrayList();
+        ArrayList<AstExternBlock> exs = ArrayList();
+        ArrayList<AstField> fds = ArrayList();
+        ArrayList<AstMethod> mts = ArrayList();
+        ArrayList<AstImplEntry> ies = ArrayList();
+        ArrayList<u32> nids = ArrayList();
+        ArrayList<AstExpr> exPool = ArrayList();
+        ArrayList<AstStmt> stPool = ArrayList();
+        self.imports = imps;
+        self.annots = ans;
+        self.className = "";
+        self.parentName = "";
+        self.isFinal = false;
+        self.isAbstract = false;
+        self.isInternal = false;
+        self.isPrivate = false;
+        self.isHotcode = false;
+        self.isColdcode = false;
+        self.isDiscrete = false;
+        self.isPrimitive = false;
+        self.isScalar = false;
+        self.isCloseable = false;
+        self.isDocument = false;
+        self.isManifest = false;
+        self.manifest = AstManifest();
+        self.packageDoc = "";
+        self.docComment = "";
+        self.isFromVexc = false;
+        self.vexcAlias = "";
+        self.vexcSymbolPrefix = "";
+        self.primitiveAlias = "";
+        self.primitiveDecls = primDecls;
+        self.primitiveFieldCount = 0;
+        self.hasStruct = false;
+        self.hasExplicitStruct = false;
+        self.hasInterface = false;
+        self.inheritsStruct = false;
+        self.genericParams = gparams;
+        self.genericParamBounds = gbounds;
+        self.hasVariadicGeneric = false;
+        self.modVars = mvs;
+        self.enums = ens;
+        self.paramDecls = pds;
+        self.annotations = ais;
+        self.externs = exs;
+        self.fields = fds;
+        self.methods = mts;
+        self.implEntries = ies;
+        self.outerClassName = "";
+        self.nestedFileIds = nids;
+        self.exprs = exPool;
+        self.stmts = stPool;
+        self.closed = false;
+    }
+
+    /**
+     * Appends `expr` to the file's expression pool and returns its 1-based ID.
+     *
+     * @param self translation unit handle
+     * @param expr expression node to store (ownership transfers to `self`)
+     * @return 1-based expression pool ID (`>= 1`)
+     */
+    u32 allocExpr(self, AstExpr expr) {
+        ArrayList.add(self.exprs, expr);
+        return (u32) ArrayList.len(self.exprs);
+    }
+
+    /**
+     * Reports whether `id` refers to a live expression in this file's pool.
+     *
+     * @param self translation unit handle
+     * @param id   1-based expression pool ID
+     * @return true when `1 <= id <= exprCount(self)`
+     */
+    bool hasExpr(self, u32 id) {
+        if (id == AstKinds.NONE_ID) {
+            return false;
+        }
+        return (bytes) (id - 1) < ArrayList.len(self.exprs);
+    }
+
+    /**
+     * Returns the expression node stored at 1-based pool ID `id`.
+     *
+     * Traps via `System.crash` if `id` is `NONE_ID` or out of bounds.
+     *
+     * @param self translation unit handle
+     * @param id   1-based expression pool ID
+     * @return stored `AstExpr` handle
+     */
+    AstExpr exprAt(self, u32 id) {
+        if (id == AstKinds.NONE_ID) {
+            System.crash("AstFile.exprAt: NONE_ID");
+        }
+        bytes idx = (bytes) (id - 1);
+        if (idx >= ArrayList.len(self.exprs)) {
+            System.crash("AstFile.exprAt: expression ID out of bounds");
+        }
+        return (AstExpr) ArrayList.get(self.exprs, idx);
+    }
+
+    /**
+     * Replaces the expression node stored at 1-based pool ID `id`.
+     *
+     * Traps via `System.crash` if `id` is `NONE_ID` or out of bounds.
+     *
+     * @param self translation unit handle
+     * @param id   1-based expression pool ID
+     * @param expr replacement expression node
+     */
+    fn setExpr(self, u32 id, AstExpr expr) {
+        if (id == AstKinds.NONE_ID) {
+            System.crash("AstFile.setExpr: NONE_ID");
+        }
+        bytes idx = (bytes) (id - 1);
+        if (idx >= ArrayList.len(self.exprs)) {
+            System.crash("AstFile.setExpr: expression ID out of bounds");
+        }
+        ArrayList.set(self.exprs, idx, expr);
+    }
+
+    /**
+     * Returns the number of expressions stored in this file's pool.
+     *
+     * @param self translation unit handle
+     * @return allocated expression count
+     */
+    bytes exprCount(self) {
+        return ArrayList.len(self.exprs);
+    }
+
+    /**
+     * Appends `stmt` to the file's statement pool and returns its 1-based ID.
+     *
+     * @param self translation unit handle
+     * @param stmt statement node to store (ownership transfers to `self`)
+     * @return 1-based statement pool ID (`>= 1`)
+     */
+    u32 allocStmt(self, AstStmt stmt) {
+        ArrayList.add(self.stmts, stmt);
+        return (u32) ArrayList.len(self.stmts);
+    }
+
+    /**
+     * Reports whether `id` refers to a live statement in this file's pool.
+     *
+     * @param self translation unit handle
+     * @param id   1-based statement pool ID
+     * @return true when `1 <= id <= stmtCount(self)`
+     */
+    bool hasStmt(self, u32 id) {
+        if (id == AstKinds.NONE_ID) {
+            return false;
+        }
+        return (bytes) (id - 1) < ArrayList.len(self.stmts);
+    }
+
+    /**
+     * Returns the statement node stored at 1-based pool ID `id`.
+     *
+     * Traps via `System.crash` if `id` is `NONE_ID` or out of bounds.
+     *
+     * @param self translation unit handle
+     * @param id   1-based statement pool ID
+     * @return stored `AstStmt` handle
+     */
+    AstStmt stmtAt(self, u32 id) {
+        if (id == AstKinds.NONE_ID) {
+            System.crash("AstFile.stmtAt: NONE_ID");
+        }
+        bytes idx = (bytes) (id - 1);
+        if (idx >= ArrayList.len(self.stmts)) {
+            System.crash("AstFile.stmtAt: statement ID out of bounds");
+        }
+        return (AstStmt) ArrayList.get(self.stmts, idx);
+    }
+
+    /**
+     * Replaces the statement node stored at 1-based pool ID `id`.
+     *
+     * Traps via `System.crash` if `id` is `NONE_ID` or out of bounds.
+     *
+     * @param self translation unit handle
+     * @param id   1-based statement pool ID
+     * @param stmt replacement statement node
+     */
+    fn setStmt(self, u32 id, AstStmt stmt) {
+        if (id == AstKinds.NONE_ID) {
+            System.crash("AstFile.setStmt: NONE_ID");
+        }
+        bytes idx = (bytes) (id - 1);
+        if (idx >= ArrayList.len(self.stmts)) {
+            System.crash("AstFile.setStmt: statement ID out of bounds");
+        }
+        ArrayList.set(self.stmts, idx, stmt);
+    }
+
+    /**
+     * Returns the number of statements stored in this file's pool.
+     *
+     * @param self translation unit handle
+     * @return allocated statement count
+     */
+    bytes stmtCount(self) {
+        return ArrayList.len(self.stmts);
+    }
+
+    /**
+     * Releases all owned declarations, manifest, pools, and child handles idempotently.
+     *
+     * @param self translation unit handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+
+        bytes exCount = ArrayList.len(self.exprs);
+        for (bytes i = 0; i < exCount; i++) {
+            AstExpr e = (AstExpr) ArrayList.get(self.exprs, i);
+            AstExpr.close(e);
+            deconstruct(e);
+        }
+        ArrayList.close(self.exprs);
+        deconstruct(self.exprs);
+
+        bytes stCount = ArrayList.len(self.stmts);
+        for (bytes i = 0; i < stCount; i++) {
+            AstStmt s = (AstStmt) ArrayList.get(self.stmts, i);
+            AstStmt.close(s);
+            deconstruct(s);
+        }
+        ArrayList.close(self.stmts);
+        deconstruct(self.stmts);
+
+        bytes impCount = ArrayList.len(self.imports);
+        for (bytes i = 0; i < impCount; i++) {
+            AstImport imp = (AstImport) ArrayList.get(self.imports, i);
+            deconstruct(imp);
+        }
+        ArrayList.close(self.imports);
+        deconstruct(self.imports);
+
+        bytes anCount = ArrayList.len(self.annots);
+        for (bytes i = 0; i < anCount; i++) {
+            AstAnnotUse au = (AstAnnotUse) ArrayList.get(self.annots, i);
+            AstAnnotUse.close(au);
+            deconstruct(au);
+        }
+        ArrayList.close(self.annots);
+        deconstruct(self.annots);
+
+        bytes mvCount = ArrayList.len(self.modVars);
+        for (bytes i = 0; i < mvCount; i++) {
+            AstModVar mv = (AstModVar) ArrayList.get(self.modVars, i);
+            AstModVar.close(mv);
+            deconstruct(mv);
+        }
+        ArrayList.close(self.modVars);
+        deconstruct(self.modVars);
+
+        bytes enCount = ArrayList.len(self.enums);
+        for (bytes i = 0; i < enCount; i++) {
+            AstEnumDecl en = (AstEnumDecl) ArrayList.get(self.enums, i);
+            AstEnumDecl.close(en);
+            deconstruct(en);
+        }
+        ArrayList.close(self.enums);
+        deconstruct(self.enums);
+
+        bytes pdCount = ArrayList.len(self.paramDecls);
+        for (bytes i = 0; i < pdCount; i++) {
+            AstParamDecl pd = (AstParamDecl) ArrayList.get(self.paramDecls, i);
+            AstParamDecl.close(pd);
+            deconstruct(pd);
+        }
+        ArrayList.close(self.paramDecls);
+        deconstruct(self.paramDecls);
+
+        bytes aiCount = ArrayList.len(self.annotations);
+        for (bytes i = 0; i < aiCount; i++) {
+            AstAnnotItem ai = (AstAnnotItem) ArrayList.get(self.annotations, i);
+            AstAnnotItem.close(ai);
+            deconstruct(ai);
+        }
+        ArrayList.close(self.annotations);
+        deconstruct(self.annotations);
+
+        bytes extCount = ArrayList.len(self.externs);
+        for (bytes i = 0; i < extCount; i++) {
+            AstExternBlock eb = (AstExternBlock) ArrayList.get(self.externs, i);
+            AstExternBlock.close(eb);
+            deconstruct(eb);
+        }
+        ArrayList.close(self.externs);
+        deconstruct(self.externs);
+
+        bytes fdCount = ArrayList.len(self.fields);
+        for (bytes i = 0; i < fdCount; i++) {
+            AstField fd = (AstField) ArrayList.get(self.fields, i);
+            AstField.close(fd);
+            deconstruct(fd);
+        }
+        ArrayList.close(self.fields);
+        deconstruct(self.fields);
+
+        bytes mtCount = ArrayList.len(self.methods);
+        for (bytes i = 0; i < mtCount; i++) {
+            AstMethod mt = (AstMethod) ArrayList.get(self.methods, i);
+            AstMethod.close(mt);
+            deconstruct(mt);
+        }
+        ArrayList.close(self.methods);
+        deconstruct(self.methods);
+
+        bytes ieCount = ArrayList.len(self.implEntries);
+        for (bytes i = 0; i < ieCount; i++) {
+            AstImplEntry ie = (AstImplEntry) ArrayList.get(self.implEntries, i);
+            deconstruct(ie);
+        }
+        ArrayList.close(self.implEntries);
+        deconstruct(self.implEntries);
+
+        AstManifest.close(self.manifest);
+        deconstruct(self.manifest);
+
+        ArrayList.close(self.primitiveDecls);
+        deconstruct(self.primitiveDecls);
+        ArrayList.close(self.genericParams);
+        deconstruct(self.genericParams);
+        ArrayList.close(self.genericParamBounds);
+        deconstruct(self.genericParamBounds);
+        ArrayList.close(self.nestedFileIds);
+        deconstruct(self.nestedFileIds);
+    }
+}

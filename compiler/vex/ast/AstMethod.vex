@@ -1,0 +1,199 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.ast
+
+#import compiler.vex.ast.AstAnnotUse
+#import compiler.vex.ast.AstParam
+#import vex.structures.ArrayList
+
+/**
+ * Class method, static function, constructor, or destructor AST record matching
+ * `VexMethod` in `compiler/c23/ast/ast.h`.
+ *
+ * How it works: preserves every modifier flag, discrete workgroup dimensions,
+ * parameter descriptors, 1-based `AstFile` statement IDs for the body, attached
+ * annotations, and doc comment text.
+ *
+ * Memory, Ownership & `#hotcode`: owns `returnGenericArgs`, `params` (plus each
+ * `AstParam`), `bodyStmtIds`, and `annots` (plus each `AstAnnotUse`).
+ * `close(self)` is idempotent via `closed`.
+ *
+ * Scope and Limitations:
+ * - Statement IDs inside `bodyStmtIds` refer to the enclosing `AstFile` pool.
+ *
+ * Example:
+ * ```vex
+ * AstMethod m = AstMethod("u32", "count", 30);
+ * AstMethod.close(m);
+ * deconstruct(m);
+ * ```
+ *
+ * @field returnType        return type spelling
+ * @field returnGenericArgs return type generic arguments
+ * @field returnIsSlice     true when return type is a slice `T[]`
+ * @field name              method identifier
+ * @field isConstruct       true for `construct` declarations
+ * @field isDeconstruct     true for `deconstruct` declarations
+ * @field isPrivate         true when `private` visibility is declared
+ * @field isInternal        true when `internal` visibility is declared
+ * @field isAbstract        true when `abstract` is declared
+ * @field isFinal           true when `#final` is attached
+ * @field isOverride        true when `#override` is attached
+ * @field isIntrinsic       true when `#intrinsic` is attached
+ * @field isInterface       true when `#interface` is attached
+ * @field isExtern          true when `#extern` is attached
+ * @field externAlias       optional C symbol alias for `#extern`
+ * @field isPrimitive       true when `#primitive` is attached
+ * @field isGetter          true when getter annotation is attached
+ * @field isSetter          true when setter annotation is attached
+ * @field isHotcode         true when `#hotcode` is attached
+ * @field isColdcode        true when `#coldcode` is attached
+ * @field isDiscrete        true when `#discrete` GPU kernel annotation is attached
+ * @field discreteLocalX    discrete workgroup X dimension
+ * @field discreteLocalY    discrete workgroup Y dimension
+ * @field discreteLocalZ    discrete workgroup Z dimension
+ * @field isNotNull         true when `#notnull` is attached
+ * @field isExport          true when `#export` is attached
+ * @field hasSelf           true when method takes a `self` receiver
+ * @field isVariadic        true when trailing parameter is variadic
+ * @field params            ordered parameter descriptors
+ * @field bodyStmtIds       1-based `AstFile` statement pool IDs for method body
+ * @field annots            attached annotation uses
+ * @field docComment        preceding Javadoc comment text
+ * @field line              1-based source line
+ * @field closed            idempotency guard for `close(self)`
+ */
+class AstMethod {
+    struct {
+        string returnType,
+        ArrayList<string> returnGenericArgs,
+        bool returnIsSlice,
+        string name,
+        bool isConstruct,
+        bool isDeconstruct,
+        bool isPrivate,
+        bool isInternal,
+        bool isAbstract,
+        bool isFinal,
+        bool isOverride,
+        bool isIntrinsic,
+        bool isInterface,
+        bool isExtern,
+        string externAlias,
+        bool isPrimitive,
+        bool isGetter,
+        bool isSetter,
+        bool isHotcode,
+        bool isColdcode,
+        bool isDiscrete,
+        u32 discreteLocalX,
+        u32 discreteLocalY,
+        u32 discreteLocalZ,
+        bool isNotNull,
+        bool isExport,
+        bool hasSelf,
+        bool isVariadic,
+        ArrayList<AstParam> params,
+        ArrayList<u32> bodyStmtIds,
+        ArrayList<AstAnnotUse> annots,
+        string docComment,
+        u32 line,
+        bool closed
+    }
+
+    /**
+     * Constructs a method declaration record with return type, name, and line.
+     *
+     * @param returnType return type spelling
+     * @param name       method identifier
+     * @param line       1-based source line
+     */
+    construct(string returnType, string name, u32 line) {
+        self.returnType = returnType;
+        ArrayList<string> rgargs = ArrayList();
+        ArrayList<AstParam> ps = ArrayList();
+        ArrayList<u32> body = ArrayList();
+        ArrayList<AstAnnotUse> an = ArrayList();
+        self.returnGenericArgs = rgargs;
+        self.returnIsSlice = false;
+        self.name = name;
+        self.isConstruct = false;
+        self.isDeconstruct = false;
+        self.isPrivate = false;
+        self.isInternal = false;
+        self.isAbstract = false;
+        self.isFinal = false;
+        self.isOverride = false;
+        self.isIntrinsic = false;
+        self.isInterface = false;
+        self.isExtern = false;
+        self.externAlias = "";
+        self.isPrimitive = false;
+        self.isGetter = false;
+        self.isSetter = false;
+        self.isHotcode = false;
+        self.isColdcode = false;
+        self.isDiscrete = false;
+        self.discreteLocalX = 0;
+        self.discreteLocalY = 0;
+        self.discreteLocalZ = 0;
+        self.isNotNull = false;
+        self.isExport = false;
+        self.hasSelf = false;
+        self.isVariadic = false;
+        self.params = ps;
+        self.bodyStmtIds = body;
+        self.annots = an;
+        self.docComment = "";
+        self.line = line;
+        self.closed = false;
+    }
+
+    /**
+     * Releases owned lists, parameters, and annotations idempotently.
+     *
+     * @param self method declaration handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        bytes pc = ArrayList.len(self.params);
+        for (bytes i = 0; i < pc; i++) {
+            AstParam p = (AstParam) ArrayList.get(self.params, i);
+            AstParam.close(p);
+            deconstruct(p);
+        }
+        ArrayList.close(self.params);
+        deconstruct(self.params);
+        bytes ac = ArrayList.len(self.annots);
+        for (bytes j = 0; j < ac; j++) {
+            AstAnnotUse au = (AstAnnotUse) ArrayList.get(self.annots, j);
+            AstAnnotUse.close(au);
+            deconstruct(au);
+        }
+        ArrayList.close(self.annots);
+        deconstruct(self.annots);
+        ArrayList.close(self.returnGenericArgs);
+        deconstruct(self.returnGenericArgs);
+        ArrayList.close(self.bodyStmtIds);
+        deconstruct(self.bodyStmtIds);
+    }
+}
