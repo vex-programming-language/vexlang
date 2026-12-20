@@ -193,6 +193,10 @@ readonly VexMethod *VexCheck_findMethod(readonly VexFile *cls, VexStr name)
 
 bool VexCheck_isVecType(VexStr name)
 {
+    char kind = 0;
+    if (vex_prim_decode_math_type(name, VexStr_fromParts(nullptr, 0u), &kind, nullptr, nullptr) && kind == 'v') {
+        return true;
+    }
     return vex_prim_is_vec(name);
 }
 
@@ -651,6 +655,10 @@ bool VexCheck_exprIsAtomic(readonly VexExpr *e)
 
 static bool VexCheck_isMatType(VexStr name)
 {
+    char kind = 0;
+    if (vex_prim_decode_math_type(name, VexStr_fromParts(nullptr, 0u), &kind, nullptr, nullptr) && kind == 'm') {
+        return true;
+    }
     return vex_prim_is_mat(name);
 }
 
@@ -1180,15 +1188,6 @@ readonly VexMethod *VexCheck_findMethodOverloadEx(VexScope *sc, readonly VexFile
                 break;
             }
             VexInferredType at = VexCheck_inferType(sc, args[a]);
-            if (at.isKnown && !at.isSlice && !(*m).params[a].isSelf &&
-                (VexStr_equalsC(at.name, "Array") || VexStr_equalsC(at.name, "array"))) {
-                const VexStr *gArgs = nullptr;
-                bytes gCount = 0u;
-                if (VexCheck_resolveExprGenericArgs(sc, args[a], &gArgs, &gCount) && gCount == 1u) {
-                    at.name = gArgs[0];
-                    at.isSlice = true;
-                }
-            }
             if (at.isKnown) {
                 VexStr pTy = (*m).params[a].typeName;
                 if (!(*m).params[a].isSlice && (*m).params[a].paramVariantName.len > 0u) {
@@ -1288,6 +1287,8 @@ readonly VexMethod *VexCheck_findInstanceMethodOverload(VexScope *sc, readonly V
                     score = score + 10;
                 } else if (VexCheck_typesCompatible(sc, pty, pSlice, at)) {
                     score = score + 2;
+                } else if (VexCheck_isClassGenericParam(cur, pty) && pSlice == at.isSlice) {
+                    score = score + 1;
                 } else {
                     ok = false;
                     break;
@@ -1532,6 +1533,10 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                         t.isSlice = false;
                         t.isKnown = true;
                     }
+                } else if (ot.isKnown && !ot.isSlice && VexCheck_scalarBitLaneBits(ot.name) > 0u) {
+                    t.name = VexStr_fromC("bit1");
+                    t.isSlice = false;
+                    t.isKnown = true;
                 }
             }
             return t;
@@ -1544,6 +1549,9 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
             VexLocalVar *v = VexScope_find(sc, (*e).as.lit);
             if (v) {
                 t.name = (*v).typeName;
+                if ((*v).genericArgCount > 0u && (*v).genericArgs) {
+                    t.genericArg = (*v).genericArgs[0];
+                }
                 t.isSlice = (*v).isSlice;
                 t.isKnown = (*v).typeName.len > 0u;
                 return t;
@@ -1552,6 +1560,9 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                 readonly VexModuleVar *mv = VexCheck_findModVar((*sc).currentFile, (*e).as.lit);
                 if (mv && (*mv).typeName.len > 0u) {
                     t.name = (*mv).typeName;
+                    if ((*mv).genericArgCount > 0u && (*mv).genericArgs) {
+                        t.genericArg = (*mv).genericArgs[0];
+                    }
                     t.isSlice = (*mv).isSlice;
                     t.isKnown = true;
                 }
@@ -1674,17 +1685,6 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                     }
                 }
             }
-            if (VexStr_equalsC(fld, "col")) {
-                VexInferredType ot = VexCheck_inferType(sc, obj);
-                if (ot.isKnown) {
-                    if (VexStr_equalsC(ot.name, "mat4f")) { t.name = VexStr_fromC("vec4f"); t.isKnown = true; return t; }
-                    if (VexStr_equalsC(ot.name, "mat3f")) { t.name = VexStr_fromC("vec3f"); t.isKnown = true; return t; }
-                    if (VexStr_equalsC(ot.name, "mat2f")) { t.name = VexStr_fromC("vec2f"); t.isKnown = true; return t; }
-                    if (VexStr_equalsC(ot.name, "mat4d")) { t.name = VexStr_fromC("vec4d"); t.isKnown = true; return t; }
-                    if (VexStr_equalsC(ot.name, "mat3d")) { t.name = VexStr_fromC("vec3d"); t.isKnown = true; return t; }
-                    if (VexStr_equalsC(ot.name, "mat2d")) { t.name = VexStr_fromC("vec2d"); t.isKnown = true; return t; }
-                }
-            }
             if (obj && (*obj).kind == VEX_EXPR_SELF && (*sc).currentFile) {
                 readonly VexField *f = VexCheck_findField(sc, (*sc).currentFile, fld);
                 if (f && (*f).typeName.len > 0u && !VexCheck_isClassGenericParam((*sc).currentFile, (*f).typeName)) {
@@ -1795,6 +1795,19 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
             }
             VexInferredType lt = VexCheck_inferType(sc, (*e).as.binary.left);
             VexInferredType rt = VexCheck_inferType(sc, (*e).as.binary.right);
+            char lKind = 0;
+            char rKind = 0;
+            bool lMath = !lt.isSlice && vex_prim_decode_math_type(lt.name, lt.genericArg, &lKind, nullptr, nullptr);
+            bool rMath = !rt.isSlice && vex_prim_decode_math_type(rt.name, rt.genericArg, &rKind, nullptr, nullptr);
+            if (lMath && rMath && lKind == 'm' && rKind == 'v' && (*e).as.binary.op == VEX_TOK_STAR) {
+                return rt;
+            }
+            if (lMath && !rMath) {
+                return lt;
+            }
+            if (rMath && !lMath) {
+                return rt;
+            }
             if (lt.isLiteral && rt.isKnown && !rt.isLiteral) {
                 return rt;
             }
@@ -1824,14 +1837,20 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                     t.isKnown = true;
                     return t;
                 }
-                if (VexCheck_isVecType(cal)) {
+                if (VexCheck_isVecType(cal) || VexCheck_isMatType(cal) || vex_prim_is_rect(cal)) {
                     t.name = cal;
+                    if ((*e).as.call.genericArgCount > 0u && (*e).as.call.genericArgs) {
+                        t.genericArg = (*e).as.call.genericArgs[0];
+                    }
                     t.isKnown = true;
                     return t;
                 }
                 readonly VexFile *ctorCls = VexCheck_findClass((*sc).files, (*sc).fileCount, cal);
                 if (ctorCls && ((*ctorCls).hasStruct || (*ctorCls).isPrimitive)) {
                     t.name = (*ctorCls).className;
+                    if ((*e).as.call.genericArgCount > 0u && (*e).as.call.genericArgs) {
+                        t.genericArg = (*e).as.call.genericArgs[0];
+                    }
                     t.isKnown = true;
                     return t;
                 }
@@ -2082,7 +2101,8 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                         } else if (VexStr_equalsC(mname, "sendF64")) {
                             t.name = VexStr_fromC("f64");
                         } else if (VexStr_equalsC(mname, "sendRect")) {
-                            t.name = VexStr_fromC("vec4d");
+                            t.name = VexStr_fromC("vec4");
+                            t.genericArg = VexStr_fromC("f64");
                         } else if (VexStr_equalsC(mname, "poolPop") || VexStr_equalsC(mname, "release") ||
                                    VexStr_equalsC(mname, "sendSetF64") || VexStr_equalsC(mname, "sendSetSize") ||
                                    VexStr_equalsC(mname, "sendClearColor")) {
@@ -2151,9 +2171,42 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                                 }
                             }
                             if (im && (*im).returnType.len > 0u) {
-                                t.name = VexStr_equalsC((*im).returnType, "Self") ? (*recvCls).className : (*im).returnType;
-                                t.isSlice = (*im).returnIsSlice;
-                                t.isKnown = true;
+                                bool retIsGenParam = false;
+                                for (bytes gp = 0u; gp < (*recvCls).genericParamCount; gp++) {
+                                    if (VexStr_equals((*recvCls).genericParams[gp], (*im).returnType)) {
+                                        retIsGenParam = true;
+                                        const VexStr *gArgs = nullptr;
+                                        bytes gCount = 0u;
+                                        if (VexCheck_resolveExprGenericArgs(sc, obj, &gArgs, &gCount) && gp < gCount) {
+                                            VexStr sub = gArgs[gp];
+                                            bool subSlice = (*im).returnIsSlice;
+                                            if (sub.len > 2u && sub.data[sub.len - 2u] == '[' && sub.data[sub.len - 1u] == ']') {
+                                                sub.len -= 2u;
+                                                subSlice = true;
+                                            }
+                                            if (!VexCheck_findClass((*sc).files, (*sc).fileCount, sub)) {
+                                                for (bytes ui = 1u; ui < sub.len; ui++) {
+                                                    if (sub.data[ui] == '_') {
+                                                        VexStr base = VexStr_fromParts(sub.data, ui);
+                                                        if (VexCheck_findClass((*sc).files, (*sc).fileCount, base)) {
+                                                            sub = base;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            t.name = sub;
+                                            t.isSlice = subSlice;
+                                            t.isKnown = true;
+                                        }
+                                        break;
+                                    }
+                                }
+                                if (!retIsGenParam) {
+                                    t.name = VexStr_equalsC((*im).returnType, "Self") ? (*recvCls).className : (*im).returnType;
+                                    t.isSlice = (*im).returnIsSlice;
+                                    t.isKnown = true;
+                                }
                                 return t;
                             }
                         }
@@ -2318,10 +2371,12 @@ bool VexCheck_typesCompatible(readonly VexScope *sc, VexStr dstTy, bool dstSlice
                 !src.isSlice && VexStr_equalsC(src.name, "string")) {
                 return true;
             }
-            if (dstSlice && VexCheck_isPrimWrapperType(sc, src.name)) {
+            if (dstSlice && VexCheck_isPrimWrapperType(sc, src.name) &&
+                !VexStr_equalsC(src.name, "Array") && !VexStr_equalsC(src.name, "array")) {
                 return true;
             }
-            if (src.isSlice && VexCheck_isPrimWrapperType(sc, dstTy)) {
+            if (src.isSlice && VexCheck_isPrimWrapperType(sc, dstTy) &&
+                !VexStr_equalsC(dstTy, "Array") && !VexStr_equalsC(dstTy, "array")) {
                 return true;
             }
             return false;
@@ -2356,15 +2411,34 @@ bool VexCheck_typesCompatible(readonly VexScope *sc, VexStr dstTy, bool dstSlice
         return VexStr_equalsC(src.name, "string") || vex_prim_is_varutf16(src.name, nullptr);
     }
     {
+        char dKind = 0;
+        char sKind = 0;
+        u32 dDim = 0u;
+        u32 sDim = 0u;
+        VexStr dElem;
+        VexStr sElem;
+        dElem.data = nullptr; dElem.len = 0u;
+        sElem.data = nullptr; sElem.len = 0u;
+        bool dMath = vex_prim_decode_math_type(dstTy, VexStr_fromParts(nullptr, 0u), &dKind, &dDim, &dElem);
+        bool sMath = vex_prim_decode_math_type(src.name, src.genericArg, &sKind, &sDim, &sElem);
+        if (dMath && sMath) {
+            if (dKind != sKind || dDim != sDim) {
+                return false;
+            }
+            if (dElem.len > 0u && sElem.len > 0u) {
+                return VexStr_equals(dElem, sElem) || Primitive_areEquivalent(dElem, sElem);
+            }
+            return true;
+        }
         readonly VexFile *dc = VexCheck_findClass((*sc).files, (*sc).fileCount, dstTy);
         readonly VexFile *scCls = VexCheck_findClass((*sc).files, (*sc).fileCount, src.name);
         if (dc && dc == scCls) {
             return true;
         }
-        if (dc && (*dc).isPrimitive && (*dc).primitiveFieldCount > 0u && !VexCheck_isCoexistType(dstTy)) {
+        if (dc && (*dc).isPrimitive && (*dc).primitiveFieldCount == 1u && !VexCheck_isCoexistType(dstTy)) {
             return true;
         }
-        if (scCls && (*scCls).isPrimitive && (*scCls).primitiveFieldCount > 0u && !VexCheck_isCoexistType(src.name)) {
+        if (scCls && (*scCls).isPrimitive && (*scCls).primitiveFieldCount == 1u && !VexCheck_isCoexistType(src.name)) {
             return true;
         }
     }
@@ -2399,6 +2473,10 @@ bool VexCheck_typesCompatible(readonly VexScope *sc, VexStr dstTy, bool dstSlice
         if (sw > 0u && VexCheck_bitCastByteSize(sc, dstTy) == sw) {
             return true;
         }
+        u32 dlw = VexCheck_bitLaneWidth(dstTy);
+        if (dlw > 0u && dlw < 8u) {
+            return true;
+        }
         u32 lw = VexCheck_bitLaneWidth(src.name);
         if (lw > 0u && lw < 8u) {
             if (VexCheck_isIntType(dstTy) && VexCheck_intBitWidth(dstTy) >= lw) {
@@ -2414,6 +2492,16 @@ bool VexCheck_typesCompatible(readonly VexScope *sc, VexStr dstTy, bool dstSlice
         return false;
     }
     if (vex_prim_is_bits(dstTy)) {
+        u32 dlw = VexCheck_bitLaneWidth(dstTy);
+        if (dlw > 0u && dlw < 8u) {
+            if (VexCheck_isIntType(src.name) ||
+                VexStr_equalsC(src.name, "int_lit") ||
+                VexStr_equalsC(src.name, "bool") ||
+                VexStr_equalsC(src.name, "utf8") ||
+                vex_prim_is_bits(src.name)) {
+                return true;
+            }
+        }
         return false;
     }
     if (VexStr_equals(dstTy, src.name) || Primitive_areEquivalent(dstTy, src.name)) {
@@ -2632,7 +2720,7 @@ bool VexCheck_isPrimWrapperType(readonly VexScope *sc, VexStr ty)
         return false;
     }
     readonly VexFile *cls = VexCheck_findClass((*sc).files, (*sc).fileCount, ty);
-    return cls && (*cls).isPrimitive && (*cls).primitiveFieldCount > 0u;
+    return cls && (*cls).isPrimitive && (*cls).primitiveFieldCount == 1u;
 }
 
 bool VexCheck_isFinalWrapperType(readonly VexScope *sc, VexStr ty)
@@ -2650,11 +2738,14 @@ fn VexCheck_checkCondExpr(VexScope *sc, readonly VexExpr *cond, string stmtName,
     if (!ct.isKnown) {
         return;
     }
-    if (VexStr_equalsC(ct.name, "bool") && !ct.isSlice) {
+    if (ct.isSlice) {
         return;
     }
-    if (!ct.isSlice && (VexCheck_isClassTypeName(sc, ct.name) || VexStr_equalsC(ct.name, "any") ||
-                        VexStr_equalsC(ct.name, "null") || VexCheck_isPrimWrapperType(sc, ct.name))) {
+    if (VexStr_equalsC(ct.name, "bool") || VexStr_equalsC(ct.name, "string") || VexStr_equalsC(ct.name, "fn")) {
+        return;
+    }
+    if (VexCheck_isClassTypeName(sc, ct.name) || VexStr_equalsC(ct.name, "any") ||
+        VexStr_equalsC(ct.name, "null") || VexCheck_isPrimWrapperType(sc, ct.name)) {
         return;
     }
     vex_err_cond_condition_must_bool_class_handle((*sc).filename, (u32)(line), (u32)(col), stmtName, VexStr_fromParts(ct.name.data, (bytes)((i32) ct.name.len)), ct.isSlice ? "[]" : "");
@@ -2740,7 +2831,35 @@ fn VexCheck_checkGenericBounds(VexScope *sc, VexStr typeName, const VexStr *gene
                             (*sc).hadError = true;
                         }
                     } else if (bound == VEX_GBOUND_SCALAR) {
-                        if (!VexCheck_isScalarType(sc, argBase, argIsSlice)) {
+                        bool isMathGeneric = VexStr_equalsC((*targetCls).className, "Vec2") ||
+                                             VexStr_equalsC((*targetCls).className, "Vec3") ||
+                                             VexStr_equalsC((*targetCls).className, "Vec4") ||
+                                             VexStr_equalsC((*targetCls).className, "Mat2") ||
+                                             VexStr_equalsC((*targetCls).className, "Mat3") ||
+                                             VexStr_equalsC((*targetCls).className, "Mat4") ||
+                                             VexStr_equalsC((*targetCls).className, "Rect");
+                        if (isMathGeneric) {
+                            bool okNum = !argIsSlice && vex_prim_is_numeric_scalar(argBase);
+                            if (!okNum && !argIsSlice && (*sc).currentFile) {
+                                for (bytes cg = 0u; cg < (*(*sc).currentFile).genericParamCount; cg++) {
+                                    if (VexStr_equals((*(*sc).currentFile).genericParams[cg], argBase) &&
+                                        (*(*sc).currentFile).genericParamBounds &&
+                                        (*(*sc).currentFile).genericParamBounds[cg] == VEX_GBOUND_SCALAR) {
+                                        okNum = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!okNum) {
+                                vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)(line), (u32)(col),
+                                        "%s:%u:%u: error: [GENERIC-BOUND]: numeric #scalar generic parameter '%.*s' of '%.*s' requires a numeric scalar type (int, float, or fix), not '%.*s'\n",
+                                        (*sc).filename, (u32)(line), (u32)(col),
+                                        (i32) (*targetCls).genericParams[pidx].len, (*targetCls).genericParams[pidx].data,
+                                        (i32) (*targetCls).className.len, (*targetCls).className.data,
+                                        (i32) genericArgs[g].len, genericArgs[g].data);
+                                (*sc).hadError = true;
+                            }
+                        } else if (!VexCheck_isScalarType(sc, argBase, argIsSlice)) {
                             vex_err_scalar_generic_parameter_requires_scalar((*sc).filename, (u32)(line), (u32)(col), VexStr_fromParts((*targetCls).genericParams[pidx].data, (bytes)((i32) (*targetCls).genericParams[pidx].len)), VexStr_fromParts((*targetCls).className.data, (bytes)((i32) (*targetCls).className.len)), VexStr_fromParts(genericArgs[g].data, (bytes)((i32) genericArgs[g].len)));
                             (*sc).hadError = true;
                         }
@@ -3068,8 +3187,70 @@ fn VexCheck_checkBinaryOp(VexScope *sc, readonly VexExpr *e)
 
     if (op == VEX_TOK_PLUS || op == VEX_TOK_MINUS || op == VEX_TOK_STAR ||
         op == VEX_TOK_SLASH) {
-        bool lNum = !lt.isSlice && (VexCheck_isNumericType(lt.name) || VexCheck_isVecType(lt.name) || VexCheck_isMatType(lt.name) || VexCheck_isPrimWrapperType(sc, lt.name));
-        bool rNum = !rt.isSlice && (VexCheck_isNumericType(rt.name) || VexCheck_isVecType(rt.name) || VexCheck_isMatType(rt.name) || VexCheck_isPrimWrapperType(sc, rt.name));
+        char lKind = 0;
+        char rKind = 0;
+        u32 lDim = 0u;
+        u32 rDim = 0u;
+        VexStr lElem;
+        VexStr rElem;
+        lElem.data = nullptr; lElem.len = 0u;
+        rElem.data = nullptr; rElem.len = 0u;
+        bool lMath = !lt.isSlice && vex_prim_decode_math_type(lt.name, lt.genericArg, &lKind, &lDim, &lElem);
+        bool rMath = !rt.isSlice && vex_prim_decode_math_type(rt.name, rt.genericArg, &rKind, &rDim, &rElem);
+        if ((lMath && lKind == 'r') || (rMath && rKind == 'r')) {
+            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                    "%s:%u:%u: error: [OP-RECT]: arithmetic operators are not supported on 'rect<T>'; use explicit methods (translate, scale, inset, expand, intersect, unite)\n",
+                    (*sc).filename, (u32)((*e).line), (u32)((*e).col));
+            (*sc).hadError = true;
+            return;
+        }
+        bool lScalarParam = !lt.isSlice && (*sc).currentFile && VexCheck_isClassGenericParam((*sc).currentFile, lt.name) && VexCheck_isScalarType(sc, lt.name, false);
+        bool rScalarParam = !rt.isSlice && (*sc).currentFile && VexCheck_isClassGenericParam((*sc).currentFile, rt.name) && VexCheck_isScalarType(sc, rt.name, false);
+        if (lMath || rMath) {
+            bool okMath = false;
+            if (lMath && rMath) {
+                bool sameElem = (lElem.len == 0u || rElem.len == 0u ||
+                                 VexStr_equals(lElem, rElem) || Primitive_areEquivalent(lElem, rElem));
+                if (lKind == 'v' && rKind == 'v') {
+                    okMath = (lDim == rDim) && sameElem;
+                } else if (lKind == 'm' && rKind == 'm') {
+                    okMath = (lDim == rDim) && sameElem && (op != VEX_TOK_SLASH);
+                } else if (lKind == 'm' && rKind == 'v') {
+                    okMath = (lDim == rDim) && sameElem && (op == VEX_TOK_STAR);
+                }
+            } else if (lMath && !rt.isSlice && (VexCheck_isNumericType(rt.name) || VexCheck_isPrimWrapperType(sc, rt.name) || rScalarParam)) {
+                bool elemMatch = rt.isLiteral || lElem.len == 0u ||
+                                 VexStr_equals(lElem, rt.name) || Primitive_areEquivalent(lElem, rt.name) ||
+                                 (vex_prim_is_fixed(lElem) && (vex_prim_is_int(rt.name) || vex_prim_is_float(rt.name)));
+                if (lKind == 'v') {
+                    okMath = elemMatch;
+                } else if (lKind == 'm') {
+                    okMath = elemMatch && (op == VEX_TOK_STAR || op == VEX_TOK_SLASH);
+                }
+            } else if (rMath && !lt.isSlice && (VexCheck_isNumericType(lt.name) || VexCheck_isPrimWrapperType(sc, lt.name) || lScalarParam)) {
+                bool elemMatch = lt.isLiteral || rElem.len == 0u ||
+                                 VexStr_equals(rElem, lt.name) || Primitive_areEquivalent(rElem, lt.name) ||
+                                 (vex_prim_is_fixed(rElem) && (vex_prim_is_int(lt.name) || vex_prim_is_float(lt.name)));
+                if (rKind == 'v') {
+                    okMath = elemMatch;
+                } else if (rKind == 'm') {
+                    okMath = elemMatch && (op == VEX_TOK_STAR);
+                }
+            }
+            if (!okMath) {
+                vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                        "%s:%u:%u: error: [OP-MATH]: incompatible vector/matrix operands '%.*s%s%.*s%s' and '%.*s%s%.*s%s' (requires matching dimensions and scalar type; cast explicitly)\n",
+                        (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                        (i32) lt.name.len, lt.name.data,
+                        lt.genericArg.len > 0u ? "<" : "", (i32) lt.genericArg.len, lt.genericArg.len > 0u ? lt.genericArg.data : "", lt.genericArg.len > 0u ? ">" : "",
+                        (i32) rt.name.len, rt.name.data,
+                        rt.genericArg.len > 0u ? "<" : "", (i32) rt.genericArg.len, rt.genericArg.len > 0u ? rt.genericArg.data : "", rt.genericArg.len > 0u ? ">" : "");
+                (*sc).hadError = true;
+            }
+            return;
+        }
+        bool lNum = !lt.isSlice && (VexCheck_isNumericType(lt.name) || VexCheck_isPrimWrapperType(sc, lt.name) || lScalarParam);
+        bool rNum = !rt.isSlice && (VexCheck_isNumericType(rt.name) || VexCheck_isPrimWrapperType(sc, rt.name) || rScalarParam);
         if (!lNum || !rNum) {
             vex_err_op_arithmetic_operator_requires_numeric_operands((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts(lt.name.data, (bytes)((i32) lt.name.len)), lt.isSlice ? "[]" : "", VexStr_fromParts(rt.name.data, (bytes)((i32) rt.name.len)), rt.isSlice ? "[]" : "");
             (*sc).hadError = true;
@@ -3078,8 +3259,10 @@ fn VexCheck_checkBinaryOp(VexScope *sc, readonly VexExpr *e)
     }
 
     if (op == VEX_TOK_LT || op == VEX_TOK_LTE || op == VEX_TOK_GT || op == VEX_TOK_GTE) {
-        bool lNum = !lt.isSlice && (VexCheck_isNumericType(lt.name) || VexCheck_isPrimWrapperType(sc, lt.name));
-        bool rNum = !rt.isSlice && (VexCheck_isNumericType(rt.name) || VexCheck_isPrimWrapperType(sc, rt.name));
+        bool lScalarParam = !lt.isSlice && (*sc).currentFile && VexCheck_isClassGenericParam((*sc).currentFile, lt.name) && VexCheck_isScalarType(sc, lt.name, false);
+        bool rScalarParam = !rt.isSlice && (*sc).currentFile && VexCheck_isClassGenericParam((*sc).currentFile, rt.name) && VexCheck_isScalarType(sc, rt.name, false);
+        bool lNum = !lt.isSlice && (VexCheck_isNumericType(lt.name) || VexCheck_isPrimWrapperType(sc, lt.name) || lScalarParam);
+        bool rNum = !rt.isSlice && (VexCheck_isNumericType(rt.name) || VexCheck_isPrimWrapperType(sc, rt.name) || rScalarParam);
         if (!lNum || !rNum) {
             vex_err_op_relational_operator_requires_numeric_operands((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts(lt.name.data, (bytes)((i32) lt.name.len)), lt.isSlice ? "[]" : "", VexStr_fromParts(rt.name.data, (bytes)((i32) rt.name.len)), rt.isSlice ? "[]" : "");
             (*sc).hadError = true;

@@ -102,6 +102,7 @@ static fn VexCheck_checkPrintfCall(VexScope *sc, readonly VexExpr *e)
                                conv == 'x' || conv == 'X' || conv == 'b' || conv == 'B') {
                         badFmt = at.isSlice || (!VexCheck_isIntType(at.name) && !VexStr_equalsC(at.name, "int_lit") &&
                                                 !VexStr_equalsC(at.name, "bool") && !VexStr_equalsC(at.name, "utf8") &&
+                                                !vex_prim_is_bits(at.name) &&
                                                 !VexCheck_isEnumType(sc, at.name));
                     }
                     if (badFmt) {
@@ -318,7 +319,7 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                                     vex_err_vis_cannot_access_private_field((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*vcls).className.data, (bytes)((i32) (*vcls).className.len)), VexStr_fromParts((*vf).name.data, (bytes)((i32) (*vf).name.len)));
                                     (*sc).hadError = true;
                                 } else if ((*vf).isInternal && (*sc).currentFile &&
-                                           !VexStr_equals((*(*sc).currentFile).packageName, (*vcls).packageName)) {
+                                           !vex_overseer_internal_visible((*(*sc).currentFile).packageName, (*vcls).packageName)) {
                                     vex_err_vis_cannot_access_internal_field_another((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*vcls).className.data, (bytes)((i32) (*vcls).className.len)), VexStr_fromParts((*vf).name.data, (bytes)((i32) (*vf).name.len)));
                                     (*sc).hadError = true;
                                 }
@@ -357,9 +358,7 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
             bool isBlockAlloc = (*e).as.index.object &&
                                 (*(*e).as.index.object).kind == VEX_EXPR_IDENT &&
                                 VexCheck_isTypeName(sc, (*(*e).as.index.object).as.lit);
-            if (isBlockAlloc && (*sc).currentFile &&
-                !((*(*sc).currentFile).packageName.len >= 5u &&
-                  memcmp((*(*sc).currentFile).packageName.data, "core.", 5u) == 0)) {
+            if (isBlockAlloc) {
                 vex_err_array_raw_slice_allocation_forbidden_non((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*(*e).as.index.object).as.lit.data, (bytes)((i32) (*(*e).as.index.object).as.lit.len)), VexStr_fromParts((*(*e).as.index.object).as.lit.data, (bytes)((i32) (*(*e).as.index.object).as.lit.len)), VexStr_fromParts((*(*e).as.index.object).as.lit.data, (bytes)((i32) (*(*e).as.index.object).as.lit.len)));
                 (*sc).hadError = true;
             }
@@ -407,7 +406,8 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                 if (!canRangeIndex && ot.isKnown && !ot.isSlice &&
                     !VexStr_equalsC(ot.name, "string") && !vex_prim_is_varutf(ot.name, nullptr, nullptr) &&
                     !VexCheck_isVecType(ot.name) &&
-                    !VexCheck_isPrimWrapperType(sc, ot.name)) {
+                    !VexCheck_isPrimWrapperType(sc, ot.name) &&
+                    VexCheck_scalarBitLaneBits(ot.name) == 0u) {
                     vex_err_index_cannot_index_into_non_slice((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts(ot.name.data, (bytes)((i32) ot.name.len)));
                     (*sc).hadError = true;
                 }
@@ -430,6 +430,22 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                     if (slen == 0u || (hasIdxConst && idxConst >= 0 && (bytes) idxConst >= slen)) {
                         vex_err_str_empty_index_out_bounds_string_literal((*sc).filename, (u32)((*e).line), (u32)((*e).col), (bytes)(slen));
                         (*sc).hadError = true;
+                    }
+                }
+                if (!isBlockAlloc) {
+                    VexInferredType ot = VexCheck_inferType(sc, (*e).as.index.object);
+                    if (ot.isKnown && !ot.isSlice) {
+                        u32 baseBits = VexCheck_scalarBitLaneBits(ot.name);
+                        if (baseBits > 0u) {
+                            i64 cIdx = 0;
+                            if (VexCheck_evalConstIntWithLast((*e).as.index.index, (i64)(baseBits - 1u), &cIdx) &&
+                                (cIdx < 0 || cIdx >= (i64) baseBits)) {
+                                vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                                  "[BIT-VIEW] bit-lane index %lld out of bounds for %u-bit scalar divided into %u bit1 lanes (0..%u)",
+                                                  (long long) cIdx, baseBits, baseBits, baseBits - 1u);
+                                (*sc).hadError = true;
+                            }
+                        }
                     }
                 }
             }
@@ -520,7 +536,15 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                 vex_err_discard_fn_can_only_discard_function((*sc).filename, (u32)((*e).line), (u32)((*e).col));
                 (*sc).hadError = true;
             }
+            bool castOpIsRangeIdx = false;
+            if ((*e).as.cast.operand && (*(*e).as.cast.operand).kind == VEX_EXPR_INDEX) {
+                readonly VexExpr *cIdxE = (*(*e).as.cast.operand).as.index.index;
+                VexInferredType cIt = VexCheck_inferType(sc, cIdxE);
+                castOpIsRangeIdx = (cIdxE && (*cIdxE).kind == VEX_EXPR_VIEW_LIT && (*cIdxE).as.viewLit.itemCount == 2u) ||
+                                   (cIt.isKnown && !cIt.isSlice && VexStr_equalsC(cIt.name, "range"));
+            }
             if (!(*e).as.cast.isDiscard && !(*e).as.cast.isAtomicCast && !(*e).as.cast.isSlice &&
+                !castOpIsRangeIdx &&
                 vex_prim_is_bits((*e).as.cast.typeName) &&
                 (*e).as.cast.operand && (*(*e).as.cast.operand).kind == VEX_EXPR_INDEX) {
                 readonly VexExpr *idxE = (*e).as.cast.operand;
@@ -911,7 +935,7 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                                 vex_err_vis_cannot_call_private_constructor((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*instCls).className.data, (bytes)((i32) (*instCls).className.len)));
                                 (*sc).hadError = true;
                             } else if ((*ctor).isInternal &&
-                                       !VexStr_equals((*(*sc).currentFile).packageName, (*instCls).packageName)) {
+                                       !vex_overseer_internal_visible((*(*sc).currentFile).packageName, (*instCls).packageName)) {
                                 vex_err_vis_cannot_call_internal_constructor_another((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*instCls).className.data, (bytes)((i32) (*instCls).className.len)));
                                 (*sc).hadError = true;
                             }
@@ -1310,7 +1334,7 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                                 vex_err_vis_cannot_call_private_method((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*cls).className.data, (bytes)((i32) (*cls).className.len)), VexStr_fromParts((*m).name.data, (bytes)((i32) (*m).name.len)));
                                 (*sc).hadError = true;
                             } else if ((*m).isInternal && (*sc).currentFile &&
-                                       !VexStr_equals((*(*sc).currentFile).packageName, (*ownerCls).packageName)) {
+                                       !vex_overseer_internal_visible((*(*sc).currentFile).packageName, (*ownerCls).packageName)) {
                                 vex_err_vis_cannot_call_internal_method_another((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*cls).className.data, (bytes)((i32) (*cls).className.len)), VexStr_fromParts((*m).name.data, (bytes)((i32) (*m).name.len)));
                                 (*sc).hadError = true;
                             }
@@ -1574,6 +1598,21 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                     (*sc).hadError = true;
                 }
                 if (bl && br) {
+                    readonly VexExpr *nullOther = nullptr;
+                    if ((*bl).kind == VEX_EXPR_NULL && (*br).kind != VEX_EXPR_NULL) {
+                        nullOther = br;
+                    } else if ((*br).kind == VEX_EXPR_NULL && (*bl).kind != VEX_EXPR_NULL) {
+                        nullOther = bl;
+                    }
+                    if (nullOther) {
+                        VexInferredType ot = VexCheck_inferType(sc, nullOther);
+                        if (ot.isKnown && !ot.isSlice &&
+                            (VexCheck_isClassTypeName(sc, ot.name) || VexStr_equalsC(ot.name, "fn") ||
+                             VexStr_equalsC(ot.name, "any"))) {
+                            vex_err_null_redundant_null_comparison((*sc).filename, (u32)((*e).line), (u32)((*e).col), ot.name, bop == VEX_TOK_EQ ? "==" : "!=");
+                            (*sc).hadError = true;
+                        }
+                    }
                     if ((*br).kind == VEX_EXPR_BOOL && (*bl).kind != VEX_EXPR_BOOL) {
                         bool isPos = (bop == VEX_TOK_EQ) ? (*br).as.boolVal : !(*br).as.boolVal;
                         vex_hint_h_style_002_simplifiable_expression((*sc).filename, (u32)((*e).line), (u32)((*e).col), isPos ? "x" : "!x");

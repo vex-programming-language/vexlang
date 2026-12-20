@@ -82,6 +82,7 @@ bool vex_check_program(readonly VexOverseer *ov, VexCompilerArena *arena,
 
 typedef struct VexInferredType {
     VexStr name;
+    VexStr genericArg;
     bool   isSlice;
     bool   isLiteral;
     bool   isKnown;
