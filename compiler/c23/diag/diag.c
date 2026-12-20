@@ -1129,7 +1129,7 @@ const VexDiagMeta VEX_DIAG_TABLE[VEX_DIAG_COUNT] = {
         "COND",
         "condition error",
         "vex_check.c",
-        "%s condition must be 'bool' or a class handle, got '%.*s%s'",
+        "%s condition must be 'bool', a class handle, 'string', 'fn', or a slice, got '%.*s%s'",
         VEX_DIAG_ERR,
         VEX_DIAG_LOC_FILE_LINE_COL
     },
@@ -2630,6 +2630,16 @@ const VexDiagMeta VEX_DIAG_TABLE[VEX_DIAG_COUNT] = {
         "nullability error",
         "vex_check.c",
         "returning null from #notnull method '%.*s'",
+        VEX_DIAG_ERR,
+        VEX_DIAG_LOC_FILE_LINE_COL
+    },
+    {
+        VEX_DIAG_COMPILER_ERR_NULL_REDUNDANT_NULL_COMPARISON,
+        "compiler.err.null.redundant_null_comparison",
+        "NULL",
+        "nullability error",
+        "vex_check.c",
+        "do not compare '%.*s' with 'null' using '%s'; use 'if (x)' or 'if (!x)' directly",
         VEX_DIAG_ERR,
         VEX_DIAG_LOC_FILE_LINE_COL
     },
@@ -5313,6 +5323,11 @@ fn vex_err_null_passing_null_notnull_parameter(string file, u32 line, u32 col, V
 fn vex_err_null_returning_null_notnull_method(string file, u32 line, u32 col, VexStr a0)
 {
     vex_diag_emit(VEX_DIAG_COMPILER_ERR_NULL_RETURNING_NULL_NOTNULL_METHOD, file, line, col, (int) a0.len, a0.data);
+}
+
+fn vex_err_null_redundant_null_comparison(string file, u32 line, u32 col, VexStr a0, string a1)
+{
+    vex_diag_emit(VEX_DIAG_COMPILER_ERR_NULL_REDUNDANT_NULL_COMPARISON, file, line, col, (int) a0.len, a0.data, a1);
 }
 
 fn vex_err_null_prim_cannot_pass_null_non_nullable(string file, u32 line, u32 col, VexStr a0, VexStr a1)
