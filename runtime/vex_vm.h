@@ -653,6 +653,47 @@ bool vex_vm_exec_cap(VexVmThread *t, const VexVmInstr *ins,
                      const VexVmVal *args, u16 argc, VexVmVal *outDst);
 
 /**
+ * Cached dynamic library handle opened by the VM/JIT extern resolver.
+ * @field path   library install name or filesystem path
+ * @field handle opaque OS handle from dlopen or LoadLibraryA
+ */
+typedef struct VexVmDynLibEntry {
+    char  path[256];
+    void *handle;
+} VexVmDynLibEntry;
+
+/**
+ * Cached resolved C symbol address for a loaded unit and function name.
+ * @field unit    owning VexVmUnit pointer
+ * @field name    exact C symbol name
+ * @field symAddr resolved symbol address as u64
+ */
+typedef struct VexVmDynSymEntry {
+    const VexVmUnit *unit;
+    char             name[128];
+    u64              symAddr;
+} VexVmDynSymEntry;
+
+/**
+ * Resolves and invokes a dynamic-library #extern C function from the active
+ * unit's foreign dependencies via cached dlopen/dlsym (POSIX) or
+ * LoadLibraryA/GetProcAddress (Win32) with C-ABI argument marshalling.
+ * @param t           VM execution thread
+ * @param cm          enclosing method (may be nullptr from JIT)
+ * @param ins         CALL_EXTERN instruction (may be nullptr from JIT)
+ * @param argRegHints source register indices for each argument (may be nullptr)
+ * @param fnName      exact C symbol name to resolve
+ * @param strMask     bitmask of string arguments when cm is nullptr
+ * @param args        evaluated argument array
+ * @param argc        number of arguments
+ * @param outDst      receives return value
+ * @return true on success, false if symbol cannot be resolved
+ */
+bool vex_vm_exec_extern(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr *ins,
+                        const u16 *argRegHints, const char * fnName, u32 strMask,
+                        const VexVmVal *args, u16 argc, VexVmVal *outDst);
+
+/**
  * Converts a scalar VM value between the source and destination register types.
  * @param unit   loaded unit
  * @param cm     enclosing method

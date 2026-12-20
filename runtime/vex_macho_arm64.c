@@ -3348,6 +3348,21 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
 
             case VEX_OP_GET_FIELD_VAL:
                 if (dst < rc && a < rc) {
+                    if ((*m).regTypes &&
+                        vex_cstr_eq(vex_m_name(unit, (*m).regTypes[a].typeIdx), "any")) {
+                        const char * fnm = vex_m_name(unit, bOp);
+                        if (vex_cstr_eq(fnm, "ptr")) {
+                            u32 r = vex_m_load_sv(b, &st, st.vregToSvHi[a], 9u);
+                            vex_m_store_sv(b, &st, st.vregToSvLo[dst], r);
+                        } else if (vex_cstr_eq(fnm, "id")) {
+                            u32 r = vex_m_load_sv(b, &st, st.vregToSvLo[a], 9u);
+                            vex_m_store_sv(b, &st, st.vregToSvLo[dst], r);
+                        } else {
+                            vex_a64_movz(b, 9u, 0u, 0u);
+                            vex_m_store_sv(b, &st, st.vregToSvLo[dst], 9u);
+                        }
+                        break;
+                    }
                     u32 offset = (u32) imm;
                     u32 fsz = c > 0u ? (u32) c : 8u;
                     u32 mo = 0u;
@@ -3565,6 +3580,46 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                 break;
             }
 
+            case VEX_OP_CALL_INDIRECT_VAL: {
+                u32 nArgs = c <= callArgCount ? (u32) c : callArgCount;
+                u32 fnReg = (a < rc) ? vex_m_load_sv(b, &st, st.vregToSvLo[a], 9u) : 9u;
+                if (a >= rc) {
+                    vex_a64_movz(b, 9u, 0u, 0u);
+                } else if (fnReg != 9u) {
+                    vex_a64_mov_reg(b, 9u, fnReg);
+                }
+                vex_a64_movz(b, 0u, 0u, 0u);
+                vex_a64_movz(b, 1u, 0u, 0u);
+                u32 nullFnBr = vex_a64_pos(b);
+                vex_a64_cbz(b, 9u, 0);
+                u32 argGpr = 0u;
+                for (u32 ai = 0u; ai < nArgs; ai++) {
+                    u32 ar = callArgRegs[ai];
+                    bool isPair = (ar < rc && vex_m_is_pair_kind(st.kinds[ar]));
+                    if (isPair) {
+                        if (argGpr + 1u < 8u) {
+                            vex_a64_ldr_x_off(b, argGpr, 29u, st.argSlotsOff + ai * 16u, 17u);
+                            vex_a64_ldr_x_off(b, argGpr + 1u, 29u, st.argSlotsOff + ai * 16u + 8u, 17u);
+                            argGpr = argGpr + 2u;
+                        }
+                    } else if (argGpr < 8u) {
+                        vex_a64_ldr_x_off(b, argGpr, 29u, st.argSlotsOff + ai * 16u, 17u);
+                        argGpr = argGpr + 1u;
+                    }
+                }
+                vex_a64_blr(b, 9u);
+                vex_a64_patch_cbz(b, nullFnBr, vex_a64_pos(b));
+                if (dst < rc) {
+                    vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    if (vex_m_is_pair_kind(st.kinds[dst]) &&
+                        st.vregToSvHi[dst] != 0xFFFFFFFFu) {
+                        vex_m_store_sv(b, &st, st.vregToSvHi[dst], 1u);
+                    }
+                }
+                callArgCount = 0u;
+                break;
+            }
+
             case VEX_OP_CALL_BUILTIN_VAL: {
                 u32 nArgs = d <= callArgCount ? (u32) d : callArgCount;
                 const char * objN = vex_m_name(unit, a);
@@ -3649,6 +3704,46 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff + 8u, 17u);
                         vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
                     }
+                } else if (vex_cstr_eq(objN, "RawAbi") && vex_cstr_eq(mN, "bufferAddress") && nArgs >= 1u) {
+                    vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + 8u, 17u);
+                    u32 zeroBr = vex_a64_pos(b);
+                    vex_a64_cbz(b, 1u, 0);
+                    u32 doneBr = vex_a64_pos(b);
+                    vex_a64_b(b, 0);
+                    vex_a64_patch_cbz(b, zeroBr, vex_a64_pos(b));
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    vex_a64_patch_b(b, doneBr, vex_a64_pos(b));
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "RawAbi") && vex_cstr_eq(mN, "callPtr") && nArgs >= 1u) {
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    u32 nullFnBr = vex_a64_pos(b);
+                    vex_a64_cbz(b, 9u, 0);
+                    for (u32 ai = 0u; ai < 6u; ai++) {
+                        if (ai + 1u < nArgs) {
+                            vex_a64_ldr_x_off(b, ai, 31u, st.argSlotsOff + (ai + 1u) * 16u, 17u);
+                        } else {
+                            vex_a64_movz(b, ai, 0u, 0u);
+                        }
+                    }
+                    vex_a64_blr(b, 9u);
+                    vex_a64_patch_cbz(b, nullFnBr, vex_a64_pos(b));
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "RawAbi") && vex_cstr_eq(mN, "readI32") && nArgs >= 1u) {
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    u32 nullPtrBr = vex_a64_pos(b);
+                    vex_a64_cbz(b, 9u, 0);
+                    vex_a64_ldrsw(b, 0u, 9u, 0u);
+                    vex_a64_patch_cbz(b, nullPtrBr, vex_a64_pos(b));
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
                 } else {
                     fprintf(stderr, "error: [vex-macho]: builtin '%s.%s' requires full runtime; run with vexrun\n", objN, mN);
                     (*mc).failed = true;
@@ -3695,6 +3790,10 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         if (fprIdx < 8u) {
                             vex_a64_ldr_x_off(b, 9u, 29u, st.argSlotsOff + ai * 16u, 17u);
                             vex_a64_fmov_d_x(b, fprIdx, 9u);
+                            if ((*m).regTypes &&
+                                vex_cstr_eq(vex_m_name(unit, (*m).regTypes[ar].typeIdx), "f32")) {
+                                vex_a64_fcvt_s_d(b, fprIdx, fprIdx);
+                            }
                             fprIdx = fprIdx + 1u;
                         } else {
                             vex_a64_ldr_x_off(b, 16u, 29u, st.argSlotsOff + ai * 16u, 17u);
@@ -3727,6 +3826,10 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                 }
                 if (dst < rc) {
                     if (st.kinds[dst] == 3u) {
+                        if ((*m).regTypes &&
+                            vex_cstr_eq(vex_m_name(unit, (*m).regTypes[dst].typeIdx), "f32")) {
+                            vex_a64_fcvt_d_s(b, 0u, 0u);
+                        }
                         vex_a64_fmov_x_d(b, 0u, 0u);
                     } else if ((*m).regTypes) {
                         const char * rt = vex_m_name(unit, (*m).regTypes[dst].typeIdx);
@@ -4260,7 +4363,7 @@ bool vex_macho_emit_vexc_file_ex(const char *vexcPath, const char *outPath,
     for (u32 ui = 0u; ui < mc.unitCount; ui++) {
         const VexVmUnit *u = mc.units[ui];
         for (u32 mi = 0u; mi < (*u).modVarCount; mi++) {
-            u32 mvOff = 24u + (mc.unitModVarBase[ui] + mi) * 8u;
+            u32 mvOff = 24u + (mc.unitModVarBase[ui] + mi) * 16u;
             vex_wr_u64_le(img + dataFileOff + mvOff, (*u).modVars[mi].initImm);
         }
     }
@@ -4641,7 +4744,7 @@ bool vex_macho_emit_obj_file_ex(const char *vexcPath, const char *outPath,
         for (u32 ui = 0u; ui < mc.unitCount; ui++) {
             const VexVmUnit *u = mc.units[ui];
             for (u32 mi = 0u; mi < (*u).modVarCount; mi++) {
-                u32 mvOff = 24u + (mc.unitModVarBase[ui] + mi) * 8u;
+                u32 mvOff = 24u + (mc.unitModVarBase[ui] + mi) * 16u;
                 vex_wr_u64_le(img + dataFileOff + mvOff, (*u).modVars[mi].initImm);
             }
         }

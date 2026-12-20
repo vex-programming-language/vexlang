@@ -7,7 +7,6 @@
 
 #if defined(__APPLE__)
 #include "shim/metal.h"
-#include "shim/system_mac.h"
 #endif
 
 enum {
@@ -88,18 +87,19 @@ static VexCapGpuProbe vexrun_gpu_probe(void)
     probe.name = "none";
     probe.api = "none";
 #if defined(__APPLE__)
-    vex_sys_disc_bootstrap();
-    string gpuName = vex_sys_disc_gpu_name();
-    string gpuApi = vex_sys_disc_gpu_api();
-    probe.hasGpu = gpuName.ptr != nullptr && gpuName.len > 0u;
-    probe.hasCompute = vex_sys_disc_gpu_compute_shaders();
-    probe.hasMeshShaders = vex_sys_disc_gpu_mesh_shaders();
-    probe.hasRayTracing = vex_sys_disc_gpu_ray_tracing();
-    probe.unifiedMemory = vex_sys_disc_gpu_unified_memory();
-    i32 maxTex = vex_sys_disc_gpu_max_texture_size();
-    probe.maxTextureSize = maxTex > 0 ? (u32) maxTex : 0u;
-    probe.name = gpuName.ptr != nullptr ? gpuName.ptr : "none";
-    probe.api = gpuApi.ptr != nullptr ? gpuApi.ptr : "none";
+    if (metal_is_available()) {
+        u64 dev = metal_device_create();
+        if (dev != 0u) {
+            string gpuName = metal_device_name(dev);
+            probe.hasGpu = true;
+            probe.hasCompute = true;
+            probe.unifiedMemory = metal_device_has_unified_memory(dev);
+            probe.maxTextureSize = 16384u;
+            probe.name = gpuName.ptr != nullptr ? gpuName.ptr : "Apple GPU";
+            probe.api = "Metal";
+            metal_device_destroy(dev);
+        }
+    }
 #else
     bool avail = vulkan_is_available();
     probe.hasGpu = avail;

@@ -342,8 +342,10 @@ static bool vex_jit_rt_gpu_from_discrete(VexVmThread *t, u64 devHandle, u16 shad
     return true;
 }
 
-static bool vex_jit_rt_extern(VexVmThread *t, const char * fnName,
-                              const VexVmVal *args, u16 argc, VexVmVal *outDst)
+static bool vex_jit_rt_extern(VexVmThread *t, const VexVmMethod *cm,
+                              const VexVmInstr *ins, const u16 *argRegHints,
+                              const char * fnName, const VexVmVal *args,
+                              u16 argc, VexVmVal *outDst)
 {
     memset(outDst, 0, sizeof(VexVmVal));
     if (t) {
@@ -360,14 +362,19 @@ static bool vex_jit_rt_extern(VexVmThread *t, const char * fnName,
                 return (*ctx).hostFns[i].callback(t, args, argc, outDst);
             }
         }
-        const VexJitMethod *jm = vex_jit_find(ctx, nullptr, fnName);
-        if (jm) {
-            VexVmUnit *savedUnit = (*t).unit;
-            (*t).unit = (VexVmUnit *) (*jm).unit;
-            bool ok = vex_jit_call_method(ctx, t, jm, args, argc, outDst);
-            (*t).unit = savedUnit;
-            return ok;
+        if (!ins || (*ins).op != VEX_OP_CALL_EXTERN_VAL) {
+            const VexJitMethod *jm = vex_jit_find(ctx, nullptr, fnName);
+            if (jm) {
+                VexVmUnit *savedUnit = (*t).unit;
+                (*t).unit = (VexVmUnit *) (*jm).unit;
+                bool ok = vex_jit_call_method(ctx, t, jm, args, argc, outDst);
+                (*t).unit = savedUnit;
+                return ok;
+            }
         }
+    }
+    if (vex_vm_exec_extern(t, cm, ins, argRegHints, fnName, 0u, args, argc, outDst)) {
+        return true;
     }
     fprintf(stderr, "error: [VEX-JIT]: unresolved extern call '%s'\n", fnName ? fnName : "");
     (*t).trapped = true;
@@ -466,15 +473,6 @@ static fn vex_jit_add_call_patch(VexJitUnitPlan *plan, u32 instrIdx, u32 targetM
 static u32 vex_jit_find_method_idx(const VexJitContext *ctx, const VexVmUnit *preferUnit,
                                    const char * classOrPrefix, const char * methodName)
 {
-    if (preferUnit) {
-        for (u32 i = 0u; i < (*ctx).methodCount; i++) {
-            const VexJitMethod *jm = &(*ctx).methods[i];
-            if ((*jm).unit == preferUnit &&
-                vex_cstr_eq(vex_jit_name_str((*jm).unit, (*(*jm).method).nameIdx), methodName)) {
-                return i;
-            }
-        }
-    }
     if (classOrPrefix && classOrPrefix[0] != '\0') {
         for (u32 i = 0u; i < (*ctx).methodCount; i++) {
             const VexJitMethod *jm = &(*ctx).methods[i];
@@ -484,6 +482,15 @@ static u32 vex_jit_find_method_idx(const VexJitContext *ctx, const VexVmUnit *pr
                 if (vex_cstr_eq(vex_jit_name_str(u, (*(*jm).method).nameIdx), methodName)) {
                     return i;
                 }
+            }
+        }
+    }
+    if (preferUnit) {
+        for (u32 i = 0u; i < (*ctx).methodCount; i++) {
+            const VexJitMethod *jm = &(*ctx).methods[i];
+            if ((*jm).unit == preferUnit &&
+                vex_cstr_eq(vex_jit_name_str((*jm).unit, (*(*jm).method).nameIdx), methodName)) {
+                return i;
             }
         }
     }
@@ -755,6 +762,10 @@ static bool vex_jit_instr_calls_c(const VexVmUnit *unit, const VexVmMethod *cm, 
         return (fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u;
     }
     if (op == VEX_OP_GET_FIELD_VAL || op == VEX_OP_SET_FIELD_VAL) {
+        if (op == VEX_OP_GET_FIELD_VAL && (*ins).a < (*cm).regCount && (*cm).regTypes &&
+            vex_cstr_eq(vex_jit_name_str(unit, (*cm).regTypes[(*ins).a].typeIdx), "any")) {
+            return false;
+        }
         return (*ins).d == 1u && (fl & VEX_CIFLAG_PROVED_LIVE) == 0u;
     }
     if ((op == VEX_OP_CMP_EQ_VAL || op == VEX_OP_CMP_NEQ_VAL) &&
@@ -2301,6 +2312,8 @@ static fn vex_jit_compile_method(VexJitContext *ctx, VexJitUnitPlan *plan,
     }
 
     u32 callArgCount = 0u;
+    u16 callArgRegs[VEX_JIT_MAX_ARGS];
+    memset(callArgRegs, 0, sizeof(callArgRegs));
     u32 n = (*m).instrCount;
     for (u32 pc = 0u; pc < n; pc++) {
         const VexVmInstr *ins = &(*m).instrs[pc];
@@ -3611,6 +3624,21 @@ static fn vex_jit_compile_method(VexJitContext *ctx, VexJitUnitPlan *plan,
 
             case VEX_OP_GET_FIELD_VAL:
                 if (dst < st.regCount && a < st.regCount) {
+                    if (st.kinds[a] == (u8) VEX_JK_WIDE && (*m).regTypes &&
+                        vex_cstr_eq(vex_jit_name_str(unit, (*m).regTypes[a].typeIdx), "any")) {
+                        const char * fnm = vex_jit_name_str(unit, bOp);
+                        u32 fieldOff = 0u;
+                        if (vex_cstr_eq(fnm, "ptr")) {
+                            fieldOff = 8u;
+                        } else if (vex_cstr_eq(fnm, "id")) {
+                            fieldOff = 16u;
+                        }
+                        u32 off = st.vregWideOff[a] + fieldOff;
+                        u32 dr = vex_jit_dst_sv_gpr(&st, st.vregToSvLo[dst], 9u);
+                        vex_a64_ldr_x_off(b, dr, 31u, off, 17u);
+                        vex_jit_store_sv_gpr(b, &st, st.vregToSvLo[dst], dr);
+                        break;
+                    }
                     u32 offset = (u32) imm;
                     u32 fsz = c > 0u ? (u32) c : 8u;
                     u32 metaOff = 0u;
@@ -4088,6 +4116,7 @@ static fn vex_jit_compile_method(VexJitContext *ctx, VexJitUnitPlan *plan,
                     vex_a64_add_reg(b, 16u, 31u, 16u);
                     vex_a64_movz(b, 9u, a, 0u);
                     vex_a64_strh(b, 9u, 16u, 0u);
+                    callArgRegs[dst] = a;
                     if ((u32) (dst + 1u) > callArgCount) {
                         callArgCount = (u32) (dst + 1u);
                     }
@@ -4105,22 +4134,36 @@ static fn vex_jit_compile_method(VexJitContext *ctx, VexJitUnitPlan *plan,
                 }
                 u32 targetIdx = vex_jit_find_method_idx(ctx, unit, clsName, fnName);
                 if (targetIdx == 0xFFFFFFFFu) {
+                    const VexVmInstr *origIns = &(*origM).instrs[pc];
+                    u64 cmAddr = 0u;
+                    memcpy(&cmAddr, &origM, sizeof(cmAddr));
+                    u64 insAddr = 0u;
+                    memcpy(&insAddr, &origIns, sizeof(insAddr));
                     u64 fnAddr = 0u;
-                    bool (*fnPtr)(VexVmThread *, const char *, const VexVmVal *, u16, VexVmVal *) = vex_jit_rt_extern;
+                    bool (*fnPtr)(VexVmThread *, const VexVmMethod *, const VexVmInstr *,
+                                  const u16 *, const char *, const VexVmVal *, u16,
+                                  VexVmVal *) = vex_jit_rt_extern;
                     memcpy(&fnAddr, &fnPtr, sizeof(fnAddr));
                     u64 nameAddr = 0u;
                     memcpy(&nameAddr, &fnName, sizeof(nameAddr));
-                    vex_a64_mov_imm64(b, 16u, (u64) st.callArgsOff);
-                    vex_a64_add_reg(b, 16u, 31u, 16u);
-                    vex_a64_mov_imm64(b, 17u, (u64) st.tmpValOff);
-                    vex_a64_add_reg(b, 17u, 31u, 17u);
                     vex_a64_mov_reg(b, 0u, 19u);
-                    vex_a64_mov_imm64(b, 1u, nameAddr);
-                    vex_a64_mov_reg(b, 2u, 16u);
-                    vex_a64_movz(b, 3u, (u16) nArgs, 0u);
-                    vex_a64_mov_reg(b, 4u, 17u);
+                    vex_a64_mov_imm64(b, 1u, cmAddr);
+                    vex_a64_mov_imm64(b, 2u, insAddr);
+                    vex_a64_mov_imm64(b, 9u, (u64) st.argHintsOff);
+                    vex_a64_add_reg(b, 3u, 31u, 9u);
+                    vex_a64_mov_imm64(b, 4u, nameAddr);
+                    vex_a64_mov_imm64(b, 9u, (u64) st.callArgsOff);
+                    vex_a64_add_reg(b, 5u, 31u, 9u);
+                    vex_a64_movz(b, 6u, (u16) nArgs, 0u);
+                    vex_a64_mov_imm64(b, 9u, (u64) st.tmpValOff);
+                    vex_a64_add_reg(b, 7u, 31u, 9u);
                     vex_jit_emit_call_c(b, fnAddr);
                     vex_jit_emit_check_err_to_epilogue(b, &st);
+                    if (dst < st.regCount) {
+                        vex_a64_mov_imm64(b, 16u, (u64) st.tmpValOff);
+                        vex_a64_add_reg(b, 16u, 31u, 16u);
+                        vex_jit_unpack_val_to_vreg(b, &st, dst, 16u);
+                    }
                     callArgCount = 0u;
                     break;
                 }
@@ -4422,20 +4465,32 @@ static fn vex_jit_compile_method(VexJitContext *ctx, VexJitUnitPlan *plan,
             }
 
             case VEX_OP_CALL_EXTERN_VAL: {
-                u32 nArgs = c <= callArgCount ? (u32) c : callArgCount;
+                u32 rawArgs = c > 0u ? (u32) c : (u32) d;
+                u32 nArgs = rawArgs <= callArgCount ? rawArgs : callArgCount;
+                const VexVmInstr *origIns = &(*origM).instrs[pc];
+                u64 cmAddr = 0u;
+                memcpy(&cmAddr, &origM, sizeof(cmAddr));
+                u64 insAddr = 0u;
+                memcpy(&insAddr, &origIns, sizeof(insAddr));
                 const char * fnName = vex_jit_name_str(unit, a);
                 u64 fnAddr = 0u;
-                bool (*fnPtr)(VexVmThread *, const char *, const VexVmVal *, u16, VexVmVal *) = vex_jit_rt_extern;
+                bool (*fnPtr)(VexVmThread *, const VexVmMethod *, const VexVmInstr *,
+                              const u16 *, const char *, const VexVmVal *, u16,
+                              VexVmVal *) = vex_jit_rt_extern;
                 memcpy(&fnAddr, &fnPtr, sizeof(fnAddr));
                 u64 nameAddr = 0u;
                 memcpy(&nameAddr, &fnName, sizeof(nameAddr));
-                vex_a64_mov_imm64(b, 9u, (u64) st.callArgsOff);
-                vex_a64_add_reg(b, 2u, 31u, 9u);
-                vex_a64_mov_imm64(b, 9u, (u64) st.tmpValOff);
-                vex_a64_add_reg(b, 4u, 31u, 9u);
                 vex_a64_mov_reg(b, 0u, 19u);
-                vex_a64_mov_imm64(b, 1u, nameAddr);
-                vex_a64_movz(b, 3u, (u16) nArgs, 0u);
+                vex_a64_mov_imm64(b, 1u, cmAddr);
+                vex_a64_mov_imm64(b, 2u, insAddr);
+                vex_a64_mov_imm64(b, 9u, (u64) st.argHintsOff);
+                vex_a64_add_reg(b, 3u, 31u, 9u);
+                vex_a64_mov_imm64(b, 4u, nameAddr);
+                vex_a64_mov_imm64(b, 9u, (u64) st.callArgsOff);
+                vex_a64_add_reg(b, 5u, 31u, 9u);
+                vex_a64_movz(b, 6u, (u16) nArgs, 0u);
+                vex_a64_mov_imm64(b, 9u, (u64) st.tmpValOff);
+                vex_a64_add_reg(b, 7u, 31u, 9u);
                 vex_jit_emit_call_c(b, fnAddr);
                 vex_jit_emit_check_err_to_epilogue(b, &st);
                 if (dst < st.regCount) {

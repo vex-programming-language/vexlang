@@ -17,8 +17,12 @@
 #include <os/lock.h>
 #endif
 #if defined(__APPLE__) || defined(__unix__)
+#include <dlfcn.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+#if defined(_WIN32)
+#include <windows.h>
 #endif
 
 typedef int8_t              i8;
@@ -204,7 +208,10 @@ typedef fix64 vec4q __attribute__((ext_vector_type(4)));
  * @field col column vectors
  */
 typedef struct mat2f {
-    vec2f col[2];
+    union {
+        vec2f col[2];
+        struct { vec2f c0; vec2f c1; };
+    };
 } mat2f;
 
 /**
@@ -212,7 +219,10 @@ typedef struct mat2f {
  * @field col column vectors
  */
 typedef struct mat3f {
-    vec3f col[3];
+    union {
+        vec3f col[3];
+        struct { vec3f c0; vec3f c1; vec3f c2; };
+    };
 } mat3f;
 
 /**
@@ -220,7 +230,10 @@ typedef struct mat3f {
  * @field col column vectors
  */
 typedef struct mat4f {
-    vec4f col[4];
+    union {
+        vec4f col[4];
+        struct { vec4f c0; vec4f c1; vec4f c2; vec4f c3; };
+    };
 } mat4f;
 
 /**
@@ -228,7 +241,10 @@ typedef struct mat4f {
  * @field col column vectors
  */
 typedef struct mat2d {
-    vec2d col[2];
+    union {
+        vec2d col[2];
+        struct { vec2d c0; vec2d c1; };
+    };
 } mat2d;
 
 /**
@@ -236,7 +252,10 @@ typedef struct mat2d {
  * @field col column vectors
  */
 typedef struct mat3d {
-    vec3d col[3];
+    union {
+        vec3d col[3];
+        struct { vec3d c0; vec3d c1; vec3d c2; };
+    };
 } mat3d;
 
 /**
@@ -244,8 +263,81 @@ typedef struct mat3d {
  * @field col column vectors
  */
 typedef struct mat4d {
-    vec4d col[4];
+    union {
+        vec4d col[4];
+        struct { vec4d c0; vec4d c1; vec4d c2; vec4d c3; };
+    };
 } mat4d;
+
+/**
+ * Axis-aligned 2D rectangle with f32 components.
+ * @field x origin x
+ * @field y origin y
+ * @field w width
+ * @field h height
+ */
+typedef struct rectf {
+    f32 x;
+    f32 y;
+    f32 w;
+    f32 h;
+} rectf;
+
+/**
+ * Axis-aligned 2D rectangle with f64 components.
+ * @field x origin x
+ * @field y origin y
+ * @field w width
+ * @field h height
+ */
+typedef struct rectd {
+    f64 x;
+    f64 y;
+    f64 w;
+    f64 h;
+} rectd;
+
+/**
+ * Axis-aligned 2D rectangle with i32 components.
+ * @field x origin x
+ * @field y origin y
+ * @field w width
+ * @field h height
+ */
+typedef struct recti {
+    i32 x;
+    i32 y;
+    i32 w;
+    i32 h;
+} recti;
+
+/**
+ * Axis-aligned 2D rectangle with u32 components.
+ * @field x origin x
+ * @field y origin y
+ * @field w width
+ * @field h height
+ */
+typedef struct rectu {
+    u32 x;
+    u32 y;
+    u32 w;
+    u32 h;
+} rectu;
+
+/**
+ * Axis-aligned 2D rectangle with fix64 components.
+ * @field x origin x
+ * @field y origin y
+ * @field w width
+ * @field h height
+ */
+typedef struct rectq {
+    fix64 x;
+    fix64 y;
+    fix64 w;
+    fix64 h;
+} rectq;
 
 typedef struct VexField VexField;
 
@@ -384,6 +476,11 @@ VEX_SLICE_TYPEDEF(const VexField*, VexSlice_Field);
 [[maybe_unused]] static const VexType VEX_TYPE_vec2q   = { 55u, VEX_STR_INIT("vec2q"),   sizeof(vec2q),         false, true,  nullptr };
 [[maybe_unused]] static const VexType VEX_TYPE_vec3q   = { 56u, VEX_STR_INIT("vec3q"),   sizeof(vec3q),         false, true,  nullptr };
 [[maybe_unused]] static const VexType VEX_TYPE_vec4q   = { 57u, VEX_STR_INIT("vec4q"),   sizeof(vec4q),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_rectf   = { 58u, VEX_STR_INIT("rectf"),   sizeof(rectf),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_rectd   = { 59u, VEX_STR_INIT("rectd"),   sizeof(rectd),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_recti   = { 60u, VEX_STR_INIT("recti"),   sizeof(recti),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_rectu   = { 61u, VEX_STR_INIT("rectu"),   sizeof(rectu),         false, true,  nullptr };
+[[maybe_unused]] static const VexType VEX_TYPE_rectq   = { 62u, VEX_STR_INIT("rectq"),   sizeof(rectq),         false, true,  nullptr };
 
 static inline string VexType_name(const VexType *t)
 {
@@ -2678,6 +2775,75 @@ u32 vex_parallel_cpu_lanes(void);
  * @param ud    opaque user context
  */
 void vex_parallel_dispatch(u32 total, VexParallelChunkFn fnPtr, void *ud);
+
+/**
+ * Invokes a dynamically resolved C function pointer with up to six `u64` args.
+ * Returns 0 when `fnAddr` is 0.
+ * @param fnAddr resolved function address
+ * @param a0     argument 0
+ * @param a1     argument 1
+ * @param a2     argument 2
+ * @param a3     argument 3
+ * @param a4     argument 4
+ * @param a5     argument 5
+ * @return 64-bit return value, or 0 if `fnAddr == 0`
+ */
+static inline u64 vex_raw_abi_call_ptr(u64 fnAddr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
+{
+    if (fnAddr == 0u) {
+        return 0u;
+    }
+    typedef u64 (*VexRawFn6)(u64, u64, u64, u64, u64, u64);
+    VexRawFn6 fnPtr = (VexRawFn6) (uintptr_t) fnAddr;
+    return fnPtr(a0, a1, a2, a3, a4, a5);
+}
+
+/**
+ * Reads one signed 32-bit integer from a raw readable address.
+ * Returns 0 when `addr` is 0.
+ * @param addr raw readable memory address
+ * @return signed 32-bit integer value, or 0 if `addr == 0`
+ */
+static inline i32 vex_raw_abi_read_i32(u64 addr)
+{
+    if (addr == 0u) {
+        return 0;
+    }
+    i32 val = 0;
+    memcpy(&val, (const void *) (uintptr_t) addr, sizeof(val));
+    return val;
+}
+
+/**
+ * Resolves an exported symbol from a dynamic library by name, falling back to
+ * `libc.so.6` when `libc.so` cannot be opened and `RTLD_DEFAULT` on POSIX.
+ * @param libName dynamic library install name or path
+ * @param symName exact C symbol name
+ * @return resolved symbol address, or nullptr when unavailable
+ */
+static inline void *vex_dyn_resolve(const char *libName, const char *symName)
+{
+    if (!libName || !symName) {
+        return nullptr;
+    }
+#if defined(_WIN32)
+    HMODULE mod = LoadLibraryA(libName);
+    if (!mod) {
+        return nullptr;
+    }
+    return (void *) GetProcAddress(mod, symName);
+#else
+    void *h = dlopen(libName, RTLD_LAZY);
+    if (!h && strcmp(libName, "libc.so") == 0) {
+        h = dlopen("libc.so.6", RTLD_LAZY);
+    }
+    void *sym = h ? dlsym(h, symName) : nullptr;
+    if (!sym) {
+        sym = dlsym(RTLD_DEFAULT, symName);
+    }
+    return sym;
+#endif
+}
 
 #include "vex_relational.h"
 

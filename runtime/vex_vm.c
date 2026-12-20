@@ -2,8 +2,17 @@
 #include "vex_vm_host.h"
 #include "vex_jit_arm64.h"
 #include "vex_crypto.h"
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 static VexVmCompileSourceFn s_compileSourceFn = nullptr;
+static VexVmDynLibEntry s_dynLibs[64];
+static u32 s_dynLibCount = 0u;
+static VexVmDynSymEntry s_dynSyms[256];
+static u32 s_dynSymCount = 0u;
 static VexVmCompileFileFn   s_compileFileFn   = nullptr;
 static VexVmFreeBytesFn     s_freeBytesFn     = nullptr;
 
@@ -500,7 +509,7 @@ static bool vex_vm_validate_method(VexVmUnit *unit, VexVmMethod *cm, const char 
         fprintf(stderr, "error: [VEX-VM]: invalid method name/type index in '%s'\n", source);
         return false;
     }
-    if ((*cm).paramCount > (*cm).regCount || (*cm).paramCount > VEX_VM_MAX_ARGS) {
+    if (((*cm).instrCount > 0u && (*cm).paramCount > (*cm).regCount) || (*cm).paramCount > VEX_VM_MAX_ARGS) {
         fprintf(stderr, "error: [VEX-VM]: invalid param count %u (regs=%u) in '%s'\n",
                 (u32) (*cm).paramCount, (u32) (*cm).regCount, source);
         return false;
@@ -621,7 +630,8 @@ static bool vex_vm_validate_method(VexVmUnit *unit, VexVmMethod *cm, const char 
 
             case VEX_OP_GET_FIELD_VAL:
                 if (!vex_vm_reg_ok(cm, (*ins).dst) || !vex_vm_reg_ok(cm, (*ins).a) ||
-                    vex_vm_verify_kind(unit, cm, (*ins).a) != 5u) {
+                    (vex_vm_verify_kind(unit, cm, (*ins).a) != 5u &&
+                     !vex_cstr_eq(vex_vm_reg_type_name(unit, cm, (*ins).a), "any"))) {
                     fprintf(stderr, "error: [VEX-VM]: invalid GET_FIELD operand at pc=%u in '%s'\n", k, source);
                     return false;
                 }
@@ -1477,6 +1487,260 @@ fn vex_vm_exec_print_val(const VexVmUnit *unit, const VexVmMethod *cm, u16 reg, 
     }
 }
 
+static bool vex_vm_cstr_ends_with(const char * s, const char * suffix)
+{
+    if (!s || !suffix) {
+        return false;
+    }
+    bytes slen = strlen(s);
+    bytes suflen = strlen(suffix);
+    if (slen < suflen) {
+        return false;
+    }
+    return memcmp(s + (slen - suflen), suffix, suflen) == 0;
+}
+
+static bool vex_vm_is_dynlib_path(const char * p)
+{
+    if (!p || p[0] == '\0') {
+        return false;
+    }
+    if (vex_vm_cstr_ends_with(p, ".dylib") || vex_vm_cstr_ends_with(p, ".so") ||
+        vex_vm_cstr_ends_with(p, ".dll") || vex_vm_cstr_ends_with(p, ".framework")) {
+        return true;
+    }
+    bytes plen = strlen(p);
+    for (bytes i = 0u; i + 4u <= plen; i++) {
+        if (p[i] == '.' && p[i + 1u] == 's' && p[i + 2u] == 'o' && p[i + 3u] == '.') {
+            bool ok = (i + 4u < plen);
+            for (bytes j = i + 4u; j < plen; j++) {
+                if (!((p[j] >= '0' && p[j] <= '9') || p[j] == '.')) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                return true;
+            }
+        }
+    }
+    for (bytes i = 0u; i + 11u < plen; i++) {
+        if (memcmp(p + i, ".framework/", 11u) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void *vex_vm_dlopen_cached(const char * path)
+{
+    if (!path || path[0] == '\0') {
+        return nullptr;
+    }
+    for (u32 i = 0u; i < s_dynLibCount; i++) {
+        if (vex_cstr_eq(s_dynLibs[i].path, path)) {
+            return s_dynLibs[i].handle;
+        }
+    }
+    void *h = nullptr;
+#if defined(_WIN32)
+    h = (void *) LoadLibraryA(path);
+#else
+    h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+    if (!h && strstr(path, ".framework/") != nullptr && path[0] != '/') {
+        char fwPath[512];
+        snprintf(fwPath, sizeof(fwPath), "/System/Library/Frameworks/%s", path);
+        h = dlopen(fwPath, RTLD_LAZY | RTLD_LOCAL);
+    }
+#endif
+    if (h && s_dynLibCount < 64u) {
+        snprintf(s_dynLibs[s_dynLibCount].path, sizeof(s_dynLibs[s_dynLibCount].path), "%s", path);
+        s_dynLibs[s_dynLibCount].handle = h;
+        s_dynLibCount = s_dynLibCount + 1u;
+    }
+    return h;
+}
+
+static u64 vex_vm_dlsym_cached(const VexVmUnit *unit, const char * fnName)
+{
+    if (!unit || !fnName || fnName[0] == '\0') {
+        return 0u;
+    }
+    for (u32 i = 0u; i < s_dynSymCount; i++) {
+        if (s_dynSyms[i].unit == unit && vex_cstr_eq(s_dynSyms[i].name, fnName)) {
+            return s_dynSyms[i].symAddr;
+        }
+    }
+    u64 addr = 0u;
+    bool hasDynDep = false;
+    for (u32 di = 0u; di < (*unit).depCount; di++) {
+        const VexVmDep *dep = &(*unit).deps[di];
+        if ((*dep).kind != 1u || !(*dep).path) {
+            continue;
+        }
+        if (!vex_vm_is_dynlib_path((*dep).path)) {
+            continue;
+        }
+        hasDynDep = true;
+        void *lib = vex_vm_dlopen_cached((*dep).path);
+        void *sym = nullptr;
+#if defined(_WIN32)
+        if (lib) {
+            FARPROC fp = GetProcAddress((HMODULE) lib, fnName);
+            if (fp) {
+                uintptr_t pval = (uintptr_t) fp;
+                addr = (u64) pval;
+            }
+        }
+#else
+        if (lib) {
+            sym = dlsym(lib, fnName);
+        }
+        if (sym) {
+            addr = (u64) (uintptr_t) sym;
+        }
+#endif
+        if (addr != 0u) {
+            break;
+        }
+    }
+#if !defined(_WIN32)
+    if (addr == 0u && hasDynDep) {
+        void *sym = dlsym(RTLD_DEFAULT, fnName);
+        if (sym) {
+            addr = (u64) (uintptr_t) sym;
+        }
+    }
+#else
+    (void) hasDynDep;
+#endif
+    if (addr != 0u && s_dynSymCount < 256u) {
+        s_dynSyms[s_dynSymCount].unit = unit;
+        snprintf(s_dynSyms[s_dynSymCount].name, sizeof(s_dynSyms[s_dynSymCount].name), "%s", fnName);
+        s_dynSyms[s_dynSymCount].symAddr = addr;
+        s_dynSymCount = s_dynSymCount + 1u;
+    }
+    return addr;
+}
+
+bool vex_vm_exec_extern(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr *ins,
+                        const u16 *argRegHints, const char * fnName, u32 strMask,
+                        const VexVmVal *args, u16 argc, VexVmVal *outDst)
+{
+    memset(outDst, 0, sizeof(VexVmVal));
+    if (!t || !(*t).unit || !fnName) {
+        return false;
+    }
+    u64 symAddr = vex_vm_dlsym_cached((*t).unit, fnName);
+    if (symAddr == 0u) {
+        return false;
+    }
+    u64 gpr[8];
+    memset(gpr, 0, sizeof(gpr));
+    f64 fpr[4];
+    memset(fpr, 0, sizeof(fpr));
+    f32 fpr32[4];
+    memset(fpr32, 0, sizeof(fpr32));
+    u32 fprCount = 0u;
+    u32 gprCount = 0u;
+    for (u16 i = 0u; i < argc && i < 8u; i++) {
+        const char * at = nullptr;
+        if (cm && argRegHints && (*cm).regTypes && argRegHints[i] < (*cm).regCount) {
+            at = vex_vm_name_str((*t).unit, (*cm).regTypes[argRegHints[i]].typeIdx);
+        }
+        bool isStr = (at && vex_cstr_eq(at, "string")) || ((strMask & (1u << i)) != 0u);
+        if (isStr) {
+            const char * cs = vex_vm_cstr((*t).arena, args[i].str);
+            if (gprCount < 8u) {
+                gpr[gprCount++] = (u64) (uintptr_t) cs;
+            }
+        } else if (at && vex_cstr_eq(at, "f64")) {
+            if (fprCount < 4u) {
+                fpr[fprCount] = args[i].f;
+                fpr32[fprCount] = (f32) args[i].f;
+                fprCount++;
+            }
+        } else if (at && vex_cstr_eq(at, "f32")) {
+            if (fprCount < 4u) {
+                fpr32[fprCount] = (f32) args[i].f;
+                fpr[fprCount] = args[i].f;
+                fprCount++;
+            }
+        } else {
+            if (gprCount < 8u) {
+                gpr[gprCount++] = args[i].u;
+            }
+        }
+    }
+    const char * retTy = nullptr;
+    if (cm && ins && (*cm).regTypes && (*ins).dst < (*cm).regCount) {
+        retTy = vex_vm_name_str((*t).unit, (*cm).regTypes[(*ins).dst].typeIdx);
+    }
+    if (retTy && (vex_cstr_eq(retTy, "f64") || vex_cstr_eq(retTy, "f32"))) {
+        if (gprCount == 0u && vex_cstr_eq(retTy, "f32")) {
+            if (fprCount == 1u) {
+                f32 (*fp)(f32) = nullptr;
+                memcpy(&fp, &symAddr, sizeof(fp));
+                (*outDst).f = (f64) fp(fpr32[0]);
+                return true;
+            }
+            if (fprCount == 2u) {
+                f32 (*fp)(f32, f32) = nullptr;
+                memcpy(&fp, &symAddr, sizeof(fp));
+                (*outDst).f = (f64) fp(fpr32[0], fpr32[1]);
+                return true;
+            }
+        }
+        if (gprCount == 0u && vex_cstr_eq(retTy, "f64")) {
+            if (fprCount == 1u) {
+                f64 (*fp)(f64) = nullptr;
+                memcpy(&fp, &symAddr, sizeof(fp));
+                (*outDst).f = fp(fpr[0]);
+                return true;
+            }
+            if (fprCount == 2u) {
+                f64 (*fp)(f64, f64) = nullptr;
+                memcpy(&fp, &symAddr, sizeof(fp));
+                (*outDst).f = fp(fpr[0], fpr[1]);
+                return true;
+            }
+        }
+        f64 (*fp)(u64, u64, u64, u64, u64, u64, u64, u64) = nullptr;
+        memcpy(&fp, &symAddr, sizeof(fp));
+        f64 r = fp(gpr[0], gpr[1], gpr[2], gpr[3], gpr[4], gpr[5], gpr[6], gpr[7]);
+        if (vex_cstr_eq(retTy, "f32")) {
+            (*outDst).f = (f64) ((f32) r);
+        } else {
+            (*outDst).f = r;
+        }
+        return true;
+    }
+    u64 (*fp)(u64, u64, u64, u64, u64, u64, u64, u64) = nullptr;
+    memcpy(&fp, &symAddr, sizeof(fp));
+    u64 rawRet = fp(gpr[0], gpr[1], gpr[2], gpr[3], gpr[4], gpr[5], gpr[6], gpr[7]);
+    if (retTy && vex_cstr_eq(retTy, "i32")) {
+        (*outDst).i = (i64) (i32) (u32) rawRet;
+    } else if (retTy && vex_cstr_eq(retTy, "i16")) {
+        (*outDst).i = (i64) (i16) (u16) rawRet;
+    } else if (retTy && vex_cstr_eq(retTy, "i8")) {
+        (*outDst).i = (i64) (i8) (u8) rawRet;
+    } else if (retTy && vex_cstr_eq(retTy, "bool")) {
+        (*outDst).b = (rawRet != 0u);
+    } else if (retTy && vex_cstr_eq(retTy, "string")) {
+        const char * cs = (const char *) (uintptr_t) rawRet;
+        if (cs) {
+            (*outDst).str.ptr = cs;
+            (*outDst).str.len = strlen(cs);
+        } else {
+            (*outDst).str.ptr = "";
+            (*outDst).str.len = 0u;
+        }
+    } else {
+        (*outDst).u = rawRet;
+    }
+    return true;
+}
+
 bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr *ins,
                          const VexVmVal *regs, const u16 *argRegHints,
                          const VexVmVal *args, u16 argc, VexVmVal *outDst)
@@ -1484,6 +1748,40 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
     const char * objName = vex_vm_name_str((*t).unit, (*ins).a);
     const char * methName = vex_vm_name_str((*t).unit, (*ins).b);
     memset(outDst, 0, sizeof(VexVmVal));
+
+    if (vex_cstr_eq(objName, "RawAbi")) {
+        if (vex_cstr_eq(methName, "bufferAddress") && argc >= 1u) {
+            if (!args[0].slice.ptr || args[0].slice.len == 0u) {
+                (*outDst).u = 0u;
+            } else {
+                (*outDst).u = (u64) (uintptr_t) args[0].slice.ptr;
+            }
+            return true;
+        }
+        if (vex_cstr_eq(methName, "callPtr") && argc >= 7u) {
+            u64 fnAddr = args[0].u;
+            if (fnAddr == 0u) {
+                (*outDst).u = 0u;
+                return true;
+            }
+            u64 (*fp)(u64, u64, u64, u64, u64, u64) = nullptr;
+            memcpy(&fp, &fnAddr, sizeof(fp));
+            (*outDst).u = fp(args[1].u, args[2].u, args[3].u, args[4].u, args[5].u, args[6].u);
+            return true;
+        }
+        if (vex_cstr_eq(methName, "readI32") && argc >= 1u) {
+            u64 addr = args[0].u;
+            if (addr == 0u) {
+                (*outDst).i = 0;
+                return true;
+            }
+            i32 val = 0;
+            memcpy(&val, (const void *) (uintptr_t) addr, sizeof(i32));
+            (*outDst).i = (i64) val;
+            return true;
+        }
+        return true;
+    }
 
     if (vex_cstr_eq(objName, "Relational")) {
         if (vex_cstr_eq(methName, "define") && argc >= 2u) {
@@ -3529,6 +3827,18 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
 
             case VEX_OP_GET_FIELD_VAL:
                 if (dst < regCount && a < regCount) {
+                    if (vex_cstr_eq(vex_vm_reg_type_name(unit, method, a), "any")) {
+                        const char * fnm = vex_vm_name_str(unit, b);
+                        memset(&regs[dst], 0, sizeof(VexVmVal));
+                        if (vex_cstr_eq(fnm, "cls")) {
+                            regs[dst].u = (u64) (uintptr_t) regs[a].anyVal.cls;
+                        } else if (vex_cstr_eq(fnm, "ptr")) {
+                            regs[dst].u = (u64) (uintptr_t) regs[a].anyVal.ptr;
+                        } else if (vex_cstr_eq(fnm, "id")) {
+                            regs[dst].u = regs[a].anyVal.id;
+                        }
+                        break;
+                    }
                     u32 offset = (u32) imm;
                     u32 fsz = c > 0u ? (u32) c : 8u;
                     u32 metaOff = 0u;
@@ -3845,7 +4155,13 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                 const char * objName = vex_vm_name_str(unit, a);
                 const char * methName = vex_vm_name_str(unit, b);
                 VexVmUnit *targetUnit = (*t).unit;
-                const VexVmMethod *callee = vex_vm_find_method(unit, methName);
+                const VexVmMethod *callee = nullptr;
+                bool unitMatchesObj = (objName[0] == '\0') ||
+                                      ((*unit).className && vex_cstr_eq((*unit).className, objName)) ||
+                                      ((*unit).symbolPrefix && vex_cstr_eq((*unit).symbolPrefix, objName));
+                if (unitMatchesObj) {
+                    callee = vex_vm_find_method(unit, methName);
+                }
                 if (!callee && (*t).extraUnits) {
                     for (u32 ui = 0u; ui < (*t).extraUnitCount; ui++) {
                         VexVmUnit *cand = (*t).extraUnits[ui];
@@ -3966,7 +4282,8 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
 
             case VEX_OP_CALL_EXTERN_VAL: {
                 const char * fnName = vex_vm_name_str(unit, a);
-                u16 nArgs = (d <= callArgCount) ? d : callArgCount;
+                u16 rawArgs = (c > 0u) ? c : d;
+                u16 nArgs = (rawArgs <= callArgCount) ? rawArgs : callArgCount;
                 for (u32 hi = 0u; hi < (*t).hostFnCount; hi++) {
                     if (vex_cstr_eq((*t).hostFns[hi].name, fnName)) {
                         VexVmVal res;
@@ -3981,6 +4298,14 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                         callArgCount = 0u;
                         goto extern_done;
                     }
+                }
+                VexVmVal extRes;
+                if (vex_vm_exec_extern(t, method, ins, argRegHints, fnName, 0u, callArgs, nArgs, &extRes)) {
+                    if (dst < regCount) {
+                        regs[dst] = extRes;
+                    }
+                    callArgCount = 0u;
+                    goto extern_done;
                 }
                 fprintf(stderr, "error: [VEX-VM]: extern call '%s' is not available in bytecode VM\n", fnName);
                 ok = false;
