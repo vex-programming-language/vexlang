@@ -1,0 +1,586 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.cli
+
+#import compiler.vex.cli.CliOptions
+#import vex.io.Directory
+#import vex.io.File
+#import vex.lang.System
+#import vex.re.StringBuilder
+#import vex.structures.ArrayList
+#import vex.sys.Linux
+#import vex.sys.MacOS
+#import vex.sys.Windows
+
+/**
+ * Subprocess invocation, shell-quoting, incremental timestamp checks, and
+ * native C23/Objective-C toolchain orchestration for the self-hosted `vexc`
+ * driver.
+ *
+ * Use `CliProcess` whenever the compiler driver needs to invoke external build
+ * tools (`cc`, `ar`, `rustc`) or execute a freshly built binary. Keeping
+ * process-spawning isolated in one stateless helper class guarantees every
+ * argument is safely single-quote escaped before reaching the host shell.
+ *
+ * How it works: `buildShellCommand(argv)` wraps every argument in POSIX single
+ * quotes (replacing embedded `'` with `'\''`) and joins them with spaces, then
+ * `runArgv(argv)` executes the command via `vex.sys.{MacOS,Linux,Windows}.runShell`
+ * and extracts the normalized exit status. `needsRebuild(src, hdr, obj)` compares
+ * modification timestamps via `File.mtimeMs` to skip redundant `cc -c` steps.
+ *
+ * Memory, Ownership & `#hotcode`: allocates temporary `StringBuilder` and
+ * `ArrayList<string>` buffers in the active arena and deconstructs them before
+ * returning; performs blocking subprocess and filesystem I/O (not `#hotcode`-safe).
+ *
+ * Scope and Limitations:
+ * - Dispatches to `vex.sys.{MacOS,Linux,Windows}.runShell` via direct dylib bindings.
+ * - Uses POSIX single-quote escaping (`sh -c` semantics via `system`); Windows
+ *   `cmd.exe` quoting is not handled here.
+ * - Subprocess stdout/stderr inherit the parent terminal directly rather than
+ *   being captured into memory.
+ *
+ * Example:
+ * ```vex
+ * ArrayList<string> argv = ArrayList();
+ * ArrayList.add(argv, "cc");
+ * ArrayList.add(argv, "--version");
+ * i32 rc = CliProcess.runArgv(argv);
+ * deconstruct(argv);
+ * ```
+ *
+ * @see compiler.vex.cli.CliOptions
+ * @see compiler.vex.cli.CompilerDriver
+ */
+class CliProcess {
+
+    /**
+     * Appends `arg` to `out` wrapped in POSIX single quotes with internal
+     * single quotes safely escaped as `'\''`.
+     *
+     * Prevents shell metacharacter interpretation (`$`, `` ` ``, `;`, `|`, `&`,
+     * spaces, globs) on every argument forwarded to `system`.
+     *
+     * @param out destination command builder
+     * @param arg raw argument string
+     */
+    fn appendShellQuoted(StringBuilder out, string arg) {
+        StringBuilder.appendChar(out, (utf8) '\'');
+        for (bytes i = 0; i < arg.len; i++) {
+            utf8 ch = arg[i];
+            if (ch == (utf8) '\'') {
+                StringBuilder.append(out, "'\\''");
+            } else {
+                StringBuilder.appendChar(out, ch);
+            }
+        }
+        StringBuilder.appendChar(out, (utf8) '\'');
+    }
+
+    /**
+     * Builds a shell-safe command line string from an argument list.
+     *
+     * Every element in `argv` is individually quoted with `appendShellQuoted`
+     * and separated by a single ASCII space.
+     *
+     * @param argv non-empty list of command and arguments
+     * @return quoted shell command string
+     */
+    string buildShellCommand(ArrayList<string> argv) {
+        StringBuilder sb = StringBuilder(256);
+        bytes n = ArrayList.len(argv);
+        for (bytes i = 0; i < n; i++) {
+            if (i > 0) {
+                StringBuilder.appendChar(sb, (utf8) ' ');
+            }
+            string a = (string) ArrayList.get(argv, i);
+            CliProcess.appendShellQuoted(sb, a);
+        }
+        string out = StringBuilder.toString(sb);
+        deconstruct(sb);
+        return out;
+    }
+
+    /**
+     * Executes `argv` as a subprocess and returns its exit code.
+     *
+     * Returns `1` when `argv` is empty or `system` returns `-1`. Normalizes
+     * POSIX `waitpid` status words (`status >> 8`) to an 8-bit exit code.
+     *
+     * @param argv argument vector starting with the executable name
+     * @return process exit code (0 on success)
+     */
+    i32 runArgv(ArrayList<string> argv) {
+        if (ArrayList.len(argv) == 0) {
+            return 1;
+        }
+        string cmd = CliProcess.buildShellCommand(argv);
+        i32 raw = -1;
+        #platform_macos {
+            raw = MacOS.runShell(cmd);
+        }
+        #platform_linux {
+            raw = Linux.runShell(cmd);
+        }
+        #platform_windows {
+            raw = Windows.runShell(cmd);
+        }
+        if (raw < 0) {
+            return 1;
+        }
+        if (raw >= 256) {
+            return (raw >> 8) & 255;
+        }
+        return raw;
+    }
+
+    /**
+     * Extracts the parent directory prefix of `path`, or empty string when
+     * `path` contains no `/`.
+     *
+     * @param path filesystem path
+     * @return parent directory slice without trailing slash, or `""`
+     */
+    string parentDir(string path) {
+        i64 lastSlash = -1;
+        for (bytes i = 0; i < path.len; i++) {
+            if (path[i] == (utf8) '/') {
+                lastSlash = (i64) i;
+            }
+        }
+        if (lastSlash <= 0) {
+            return "";
+        }
+        StringBuilder sb = StringBuilder((bytes) lastSlash);
+        for (bytes i = 0; i < (bytes) lastSlash && i < path.len; i++) {
+            StringBuilder.appendChar(sb, path[i]);
+        }
+        string out = StringBuilder.toString(sb);
+        deconstruct(sb);
+        return out;
+    }
+
+    /**
+     * Extracts the final filename component of `path` after the last `/`.
+     *
+     * @param path filesystem path
+     * @return basename component
+     */
+    string baseName(string path) {
+        i64 lastSlash = -1;
+        for (bytes i = 0; i < path.len; i++) {
+            if (path[i] == (utf8) '/') {
+                lastSlash = (i64) i;
+            }
+        }
+        if (lastSlash < 0) {
+            return path;
+        }
+        bytes start = (bytes) (lastSlash + 1);
+        if (start >= path.len) {
+            return "";
+        }
+        StringBuilder sb = StringBuilder(path.len - start);
+        for (bytes i = start; i < path.len; i++) {
+            StringBuilder.appendChar(sb, path[i]);
+        }
+        string out = StringBuilder.toString(sb);
+        deconstruct(sb);
+        return out;
+    }
+
+    /**
+     * Strips the trailing extension (from the last `.` after any `/`) from
+     * `path`.
+     *
+     * @param path filename or path
+     * @return path without its final `.ext` suffix
+     */
+    string stripExt(string path) {
+        i64 lastSlash = -1;
+        i64 lastDot = -1;
+        for (bytes i = 0; i < path.len; i++) {
+            if (path[i] == (utf8) '/') {
+                lastSlash = (i64) i;
+            } else if (path[i] == (utf8) '.') {
+                lastDot = (i64) i;
+            }
+        }
+        if (lastDot < 0 || lastDot < lastSlash) {
+            return path;
+        }
+        StringBuilder sb = StringBuilder((bytes) lastDot);
+        for (bytes i = 0; i < (bytes) lastDot && i < path.len; i++) {
+            StringBuilder.appendChar(sb, path[i]);
+        }
+        string out = StringBuilder.toString(sb);
+        deconstruct(sb);
+        return out;
+    }
+
+    /**
+     * Ensures the parent directory of `filePath` exists on disk.
+     *
+     * Creates intermediate directories recursively when `filePath` contains a
+     * directory component.
+     *
+     * @param filePath target file path
+     * @return true when parent exists or was created
+     */
+    bool ensureParentDir(string filePath) {
+        string dir = CliProcess.parentDir(filePath);
+        if (dir.len == 0) {
+            return true;
+        }
+        if (Directory.exists(dir)) {
+            return true;
+        }
+        return Directory.createDirs(dir);
+    }
+
+    /**
+     * Reports whether object file `objPath` must be recompiled from `srcPath`
+     * and optional companion header `hdrPath`.
+     *
+     * Returns true when `objPath` does not exist or when either `srcPath` or
+     * `hdrPath` has a modification timestamp strictly newer than `objPath`.
+     *
+     * @param srcPath source `.c` or `.m` file path
+     * @param hdrPath optional header `.h` file path (may be empty)
+     * @param objPath target `.o` object file path
+     * @return true when recompilation is needed
+     */
+    bool needsRebuild(string srcPath, string hdrPath, string objPath) {
+        if (!File.exists(objPath)) {
+            return true;
+        }
+        i64 objMt = File.mtimeMs(objPath);
+        if (File.exists(srcPath)) {
+            if (File.mtimeMs(srcPath) > objMt) {
+                return true;
+            }
+        }
+        if (hdrPath.len > 0 && File.exists(hdrPath)) {
+            if (File.mtimeMs(hdrPath) > objMt) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Compiles one C23 or Objective-C23 source file to an object file using
+     * the host `cc` toolchain, skipping compilation when up to date.
+     *
+     * Selects `-std=gnu23` for `.m` sources and `-std=c23` for `.c` sources,
+     * forwards optimization, LTO, PIC, sanitizer, backend macro, and include
+     * flags matching `compiler/c23/cli/cli.c`.
+     *
+     * @param srcPath        source `.c` or `.m` path
+     * @param hdrPath        optional companion `.h` path for timestamp checks
+     * @param objPath        output `.o` path
+     * @param runtimeDir     C runtime include directory
+     * @param genDir         generated C23 include directory
+     * @param incDirs        extra `-I` include directories
+     * @param isDebug        true for `-O0 -g -DVEX_DEBUG`
+     * @param isSanitize     true for ASan/UBSan flags
+     * @param isSoftwareOnly true for `-DVEX_SOFTWARE_ONLY`
+     * @param isForceVulkan  true for `-DVEX_FORCE_VULKAN`
+     * @param isForceMetal   true for `-DVEX_FORCE_METAL`
+     * @param useLto         true for `-flto=thin`
+     * @param isPic          true for `-fPIC`
+     * @return true when object file is ready, false when `cc` fails
+     */
+    bool compileObject(string srcPath, string hdrPath, string objPath, string runtimeDir, string genDir, ArrayList<string> incDirs, bool isDebug, bool isSanitize, bool isSoftwareOnly, bool isForceVulkan, bool isForceMetal, bool useLto, bool isPic) {
+        if (!CliProcess.needsRebuild(srcPath, hdrPath, objPath)) {
+            return true;
+        }
+        ArrayList<string> args = ArrayList();
+        ArrayList.add(args, "cc");
+        if (CliOptions.endsWith(srcPath, ".m")) {
+            ArrayList.add(args, "-std=gnu23");
+        } else {
+            ArrayList.add(args, "-std=c23");
+        }
+        if (isDebug) {
+            ArrayList.add(args, "-O0");
+            ArrayList.add(args, "-g");
+            ArrayList.add(args, "-DVEX_DEBUG");
+        } else {
+            ArrayList.add(args, "-O2");
+            ArrayList.add(args, "-fno-math-errno");
+            ArrayList.add(args, "-fno-trapping-math");
+        }
+        if (useLto) {
+            ArrayList.add(args, "-flto=thin");
+        }
+        if (isPic) {
+            ArrayList.add(args, "-fPIC");
+        }
+        if (isSoftwareOnly) {
+            ArrayList.add(args, "-DVEX_SOFTWARE_ONLY");
+        }
+        if (isForceVulkan) {
+            ArrayList.add(args, "-DVEX_FORCE_VULKAN");
+        }
+        if (isForceMetal) {
+            ArrayList.add(args, "-DVEX_FORCE_METAL");
+        }
+        if (isSanitize) {
+            ArrayList.add(args, "-fsanitize=address,undefined");
+            ArrayList.add(args, "-fno-omit-frame-pointer");
+        }
+        ArrayList.add(args, "-I");
+        ArrayList.add(args, runtimeDir);
+        ArrayList.add(args, "-I");
+        ArrayList.add(args, genDir);
+        bytes incN = ArrayList.len(incDirs);
+        for (bytes i = 0; i < incN; i++) {
+            ArrayList.add(args, "-I");
+            ArrayList.add(args, (string) ArrayList.get(incDirs, i));
+        }
+        ArrayList.add(args, "-c");
+        ArrayList.add(args, CliOptions.safePathArg(srcPath));
+        ArrayList.add(args, "-o");
+        ArrayList.add(args, CliOptions.safePathArg(objPath));
+
+        i32 rc = CliProcess.runArgv(args);
+        deconstruct(args);
+        return rc == 0;
+    }
+
+    /**
+     * Archives `objFiles` into a static library at `archivePath` via `ar rcs`.
+     *
+     * @param archivePath destination `.a` path
+     * @param objFiles    compiled `.o` file paths
+     * @return true when `ar` exits with status 0
+     */
+    bool archiveStaticLib(string archivePath, ArrayList<string> objFiles) {
+        CliProcess.ensureParentDir(archivePath);
+        ArrayList<string> args = ArrayList();
+        ArrayList.add(args, "ar");
+        ArrayList.add(args, "rcs");
+        ArrayList.add(args, CliOptions.safePathArg(archivePath));
+        bytes n = ArrayList.len(objFiles);
+        for (bytes i = 0; i < n; i++) {
+            ArrayList.add(args, CliOptions.safePathArg((string) ArrayList.get(objFiles, i)));
+        }
+        i32 rc = CliProcess.runArgv(args);
+        deconstruct(args);
+        return rc == 0;
+    }
+
+    /**
+     * Links `objFiles` into a dynamic library (`.dylib` on macOS, `.so` on
+     * Linux/other POSIX hosts).
+     *
+     * @param outPath    destination dynamic library path
+     * @param objFiles   compiled `.o` file paths
+     * @param linkLibs   validated `-l` library names
+     * @param frameworks validated Apple `-framework` names
+     * @param isSanitize true when sanitizer runtimes must be linked
+     * @return link exit code (0 on success)
+     */
+    i32 linkDylib(string outPath, ArrayList<string> objFiles, ArrayList<string> linkLibs, ArrayList<string> frameworks, bool isSanitize) {
+        CliProcess.ensureParentDir(outPath);
+        ArrayList<string> args = ArrayList();
+        ArrayList.add(args, "cc");
+        string os = System.osName();
+        if (os == "macos" || os == "darwin") {
+            string bname = CliProcess.baseName(outPath);
+            StringBuilder inst = StringBuilder(bname.len + 28);
+            StringBuilder.append(inst, "-Wl,-install_name,@rpath/");
+            StringBuilder.append(inst, bname);
+            ArrayList.add(args, "-dynamiclib");
+            ArrayList.add(args, "-undefined");
+            ArrayList.add(args, "dynamic_lookup");
+            ArrayList.add(args, StringBuilder.toString(inst));
+            deconstruct(inst);
+        } else {
+            ArrayList.add(args, "-shared");
+        }
+        if (isSanitize) {
+            ArrayList.add(args, "-fsanitize=address,undefined");
+        }
+        ArrayList.add(args, "-o");
+        ArrayList.add(args, CliOptions.safePathArg(outPath));
+        bytes objN = ArrayList.len(objFiles);
+        for (bytes i = 0; i < objN; i++) {
+            ArrayList.add(args, CliOptions.safePathArg((string) ArrayList.get(objFiles, i)));
+        }
+        ArrayList.add(args, "-lm");
+        bytes libN = ArrayList.len(linkLibs);
+        for (bytes i = 0; i < libN; i++) {
+            string lib = (string) ArrayList.get(linkLibs, i);
+            StringBuilder lb = StringBuilder(lib.len + 2);
+            StringBuilder.append(lb, "-l");
+            StringBuilder.append(lb, lib);
+            ArrayList.add(args, StringBuilder.toString(lb));
+            deconstruct(lb);
+        }
+        bytes fwN = ArrayList.len(frameworks);
+        for (bytes i = 0; i < fwN; i++) {
+            ArrayList.add(args, "-framework");
+            ArrayList.add(args, (string) ArrayList.get(frameworks, i));
+        }
+        i32 rc = CliProcess.runArgv(args);
+        deconstruct(args);
+        return rc;
+    }
+
+    /**
+     * Links `objFiles` and optional dynamic libraries into a native executable.
+     *
+     * @param outPath    destination executable path
+     * @param objFiles   compiled `.o` file paths
+     * @param dynLibs    dynamic library paths to link directly
+     * @param dynDirs    extra runtime rpath directories
+     * @param linkLibs   validated `-l` library names
+     * @param frameworks validated Apple `-framework` names
+     * @param useLto     true for `-flto=thin`
+     * @param isSanitize true for ASan/UBSan linking
+     * @return link exit code (0 on success)
+     */
+    i32 linkExecutable(string outPath, ArrayList<string> objFiles, ArrayList<string> dynLibs, ArrayList<string> dynDirs, ArrayList<string> linkLibs, ArrayList<string> frameworks, bool useLto, bool isSanitize) {
+        CliProcess.ensureParentDir(outPath);
+        ArrayList<string> args = ArrayList();
+        ArrayList.add(args, "cc");
+        if (useLto) {
+            ArrayList.add(args, "-flto=thin");
+        }
+        string os = System.osName();
+        bool isApple = (os == "macos" || os == "darwin");
+        if (ArrayList.len(dynLibs) == 0) {
+            if (isApple) {
+                ArrayList.add(args, "-Wl,-dead_strip");
+            } else {
+                ArrayList.add(args, "-Wl,--gc-sections");
+            }
+        } else if (!isApple) {
+            ArrayList.add(args, "-Wl,-export-dynamic");
+        }
+        if (isSanitize) {
+            ArrayList.add(args, "-fsanitize=address,undefined");
+        }
+        ArrayList.add(args, "-o");
+        ArrayList.add(args, CliOptions.safePathArg(outPath));
+        bytes objN = ArrayList.len(objFiles);
+        for (bytes i = 0; i < objN; i++) {
+            ArrayList.add(args, CliOptions.safePathArg((string) ArrayList.get(objFiles, i)));
+        }
+        bytes dynN = ArrayList.len(dynLibs);
+        for (bytes i = 0; i < dynN; i++) {
+            ArrayList.add(args, CliOptions.safePathArg((string) ArrayList.get(dynLibs, i)));
+        }
+        if (dynN > 0) {
+            if (isApple) {
+                ArrayList.add(args, "-Wl,-rpath,@executable_path");
+                ArrayList.add(args, "-Wl,-rpath,@executable_path/../Frameworks");
+            } else {
+                ArrayList.add(args, "-Wl,-rpath,$ORIGIN");
+            }
+            bytes ddN = ArrayList.len(dynDirs);
+            for (bytes i = 0; i < ddN; i++) {
+                string d = (string) ArrayList.get(dynDirs, i);
+                StringBuilder rp = StringBuilder(d.len + 12);
+                StringBuilder.append(rp, "-Wl,-rpath,");
+                StringBuilder.append(rp, d);
+                ArrayList.add(args, StringBuilder.toString(rp));
+                deconstruct(rp);
+            }
+        }
+        ArrayList.add(args, "-lm");
+        bytes libN = ArrayList.len(linkLibs);
+        for (bytes i = 0; i < libN; i++) {
+            string lib = (string) ArrayList.get(linkLibs, i);
+            StringBuilder lb = StringBuilder(lib.len + 2);
+            StringBuilder.append(lb, "-l");
+            StringBuilder.append(lb, lib);
+            ArrayList.add(args, StringBuilder.toString(lb));
+            deconstruct(lb);
+        }
+        bytes fwN = ArrayList.len(frameworks);
+        for (bytes i = 0; i < fwN; i++) {
+            ArrayList.add(args, "-framework");
+            ArrayList.add(args, (string) ArrayList.get(frameworks, i));
+        }
+        i32 rc = CliProcess.runArgv(args);
+        deconstruct(args);
+        return rc;
+    }
+
+    /**
+     * Compiles a Rust `.rs` extern source into a cdylib using `rustc`.
+     *
+     * @param rsPath  resolved `.rs` source path
+     * @param outPath destination cdylib path
+     * @return `rustc` exit code (0 on success)
+     */
+    i32 compileRustCdylib(string rsPath, string outPath) {
+        string rustcBin = "rustc";
+        if (File.exists("/opt/homebrew/bin/rustc")) {
+            rustcBin = "/opt/homebrew/bin/rustc";
+        } else if (File.exists("/usr/local/bin/rustc")) {
+            rustcBin = "/usr/local/bin/rustc";
+        }
+        ArrayList<string> args = ArrayList();
+        ArrayList.add(args, rustcBin);
+        ArrayList.add(args, "--crate-type=cdylib");
+        ArrayList.add(args, "-C");
+        ArrayList.add(args, "opt-level=2");
+        ArrayList.add(args, CliOptions.safePathArg(rsPath));
+        ArrayList.add(args, "-o");
+        ArrayList.add(args, CliOptions.safePathArg(outPath));
+        i32 rc = CliProcess.runArgv(args);
+        deconstruct(args);
+        return rc;
+    }
+
+    /**
+     * Executes a built native binary at `binPath` and returns its exit code.
+     *
+     * Prepends `./` when `binPath` contains no `/` so POSIX shells resolve the
+     * executable from the working directory rather than `PATH`.
+     *
+     * @param binPath path to executable binary
+     * @return executable exit code
+     */
+    i32 runBinary(string binPath) {
+        bool hasSlash = false;
+        for (bytes i = 0; i < binPath.len; i++) {
+            if (binPath[i] == (utf8) '/') {
+                hasSlash = true;
+                break;
+            }
+        }
+        string runPath = binPath;
+        if (!hasSlash) {
+            StringBuilder sb = StringBuilder(binPath.len + 2);
+            StringBuilder.append(sb, "./");
+            StringBuilder.append(sb, binPath);
+            runPath = StringBuilder.toString(sb);
+            deconstruct(sb);
+        }
+        ArrayList<string> args = ArrayList();
+        ArrayList.add(args, runPath);
+        i32 rc = CliProcess.runArgv(args);
+        deconstruct(args);
+        return rc;
+    }
+}

@@ -1,0 +1,735 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.cli
+
+#import compiler.vex.Doctor
+#import compiler.vex.ast.AstFile
+#import compiler.vex.ast.AstManifest
+#import compiler.vex.check.Checker
+#import compiler.vex.cli.CliOptions
+#import compiler.vex.cli.CliProcess
+#import compiler.vex.cli.ImportLoader
+#import compiler.vex.compactor.Arm64Emitter
+#import compiler.vex.compactor.CompEmitC
+#import compiler.vex.compactor.CompReader
+#import compiler.vex.compactor.CompUnit
+#import compiler.vex.compactor.CompWriter
+#import compiler.vex.compactor.VexcFormat
+#import compiler.vex.diag.DiagBag
+#import compiler.vex.doctor.DoctorAnalyzer
+#import compiler.vex.emit.CEmitter
+#import compiler.vex.emit.GpuEmitter
+#import compiler.vex.instance.AnnotTable
+#import compiler.vex.lex.Lexer
+#import compiler.vex.lex.Token
+#import compiler.vex.mir.MirProgram
+#import compiler.vex.overseer.Overseer
+#import compiler.vex.parse.AstDumper
+#import compiler.vex.parse.Parser
+#import compiler.vex.substrate.Substrate
+#import compiler.vex.substrate.SubstrateReport
+#import vex.io.Directory
+#import vex.io.File
+#import vex.lang.Console
+#import vex.re.StringBuilder
+#import vex.structures.ArrayList
+
+/**
+ * Self-hosted Vex compiler driver orchestrating every compiler phase from
+ * lexing and parsing through Overseer, Doctor MIR proof checking, semantic
+ * checking, Substrate footprint analysis, `.vexc` compaction, C23/GPU/ARM64
+ * emission, and native toolchain compilation/linking.
+ *
+ * Use `CompilerDriver.run(args)` as the top-level entry point for `vexc` or
+ * invoke individual command runners programmatically in tests.
+ *
+ * How it works: parses raw command-line arguments via `CliOptions`, handles
+ * single-file utility commands (`lex`, `parse`, `dump`, `doc`, `asm`, `doctor`)
+ * directly, and executes the full multi-unit compiler pipeline for `check`,
+ * `footprint`, `compile`, `emit`, `build`, and `run`. Every phase reports
+ * structured diagnostics into a shared `DiagBag` and releases all owned
+ * compiler structures cleanly before returning a process exit code.
+ *
+ * Memory, Ownership & `#hotcode`: allocates compiler graphs (`AstFile`,
+ * `Overseer`, `MirProgram`, `CompUnit`) in the active arena and closes +
+ * deconstructs them before returning (not `#hotcode`-safe).
+ *
+ * Scope and Limitations:
+ * - Single-threaded compilation driver.
+ * - `build` and `run` delegate C23/Objective-C compilation, archiving, and
+ *   linking to the host `cc` / `ar` toolchain through `CliProcess`.
+ * - Ed25519 signing/verification (`keygen`, `sign`, `verify`) and VM execution
+ *   (`vm`, `macho`, `obj`) remain in Stage 0 tooling until their native Vex
+ *   crypto and Mach-O modules are ported.
+ *
+ * Example:
+ * ```vex
+ * i32 rc = CompilerDriver.run(args);
+ * ```
+ *
+ * @see compiler.vex.cli.CliOptions
+ * @see compiler.vex.cli.ImportLoader
+ * @see compiler.vex.cli.CliProcess
+ * @see compiler.vex.cli.VexcMain
+ */
+class CompilerDriver {
+    /**
+     * Prints a formatted manifest summary for `vexc doc <manifest.vex>`.
+     *
+     * @param af parsed manifest `AstFile`
+     */
+    private fn printManifestDoc(AstFile af) {
+        AstManifest m = af.manifest;
+        StringBuilder sb = StringBuilder(256);
+        StringBuilder.append(sb, "manifest ");
+        StringBuilder.append(sb, m.name);
+        Console.print(StringBuilder.toString(sb));
+        deconstruct(sb);
+
+        if (m.package.len > 0) {
+            Console.print("  package: ", m.package);
+        }
+        if (m.mount.len > 0) {
+            Console.print("  mount: ", m.mount);
+        }
+        if (m.tier.len > 0) {
+            Console.print("  tier: ", m.tier);
+        }
+        if (m.version.len > 0) {
+            Console.print("  version: ", m.version);
+        }
+        if (m.minVexc.len > 0) {
+            Console.print("  min_vexc: ", m.minVexc);
+        }
+        if (m.hasPrivileged) {
+            Console.print("  privileged: ", m.privileged ? "true" : "false");
+        }
+        bytes depN = ArrayList.len(m.deps);
+        if (depN > 0) {
+            StringBuilder dsb = StringBuilder(128);
+            StringBuilder.append(dsb, "  deps: ");
+            for (bytes di = 0; di < depN; di++) {
+                if (di > 0) {
+                    StringBuilder.append(dsb, ", ");
+                }
+                StringBuilder.append(dsb, (string) ArrayList.get(m.deps, di));
+            }
+            Console.print(StringBuilder.toString(dsb));
+            deconstruct(dsb);
+        }
+        if (af.packageDoc.len > 0) {
+            Console.print("");
+            Console.print("  ", af.packageDoc);
+        }
+    }
+
+    /**
+     * Runs `vexc lex <file.vex>` and prints the token stream.
+     *
+     * @param path  source file path
+     * @param diags diagnostic sink
+     * @return 0 on success, 1 on error
+     */
+    i32 runLex(string path, DiagBag diags) {
+        if (!File.exists(path)) {
+            Console.error("vexc: cannot open '", path, "'");
+            return 1;
+        }
+        string src = File.readAllText(path);
+        ArrayList<Token> toks = Lexer.lexAll(src, path, diags);
+        bytes n = ArrayList.len(toks);
+        for (bytes i = 0; i < n; i++) {
+            Token t = (Token) ArrayList.get(toks, i);
+            StringBuilder sb = StringBuilder(64);
+            StringBuilder.appendU64(sb, (u64) t.line);
+            StringBuilder.appendChar(sb, (utf8) ':');
+            StringBuilder.appendU64(sb, (u64) t.col);
+            StringBuilder.appendChar(sb, (utf8) ' ');
+            StringBuilder.append(sb, Lexer.tokenKindName(t.kind));
+            StringBuilder.append(sb, " '");
+            StringBuilder.append(sb, Token.text(t));
+            StringBuilder.appendChar(sb, (utf8) '\'');
+            Console.print(StringBuilder.toString(sb));
+            deconstruct(sb);
+            deconstruct(t);
+        }
+        deconstruct(toks);
+        return DiagBag.hasErrors(diags) ? 1 : 0;
+    }
+
+    /**
+     * Runs `vexc parse <file.vex>` and prints the formatted AST dump.
+     *
+     * @param path  source file path
+     * @param diags diagnostic sink
+     * @return 0 on success, 1 on error
+     */
+    i32 runParse(string path, DiagBag diags) {
+        if (!File.exists(path)) {
+            Console.error("vexc: cannot open '", path, "'");
+            return 1;
+        }
+        string src = File.readAllText(path);
+        ArrayList<Token> toks = Lexer.lexAll(src, path, diags);
+        bool ok = !DiagBag.hasErrors(diags);
+        AstFile af = AstFile(path, src);
+        if (ok) {
+            ok = Parser.parseFile(toks, path, src, af, diags);
+        }
+        if (ok) {
+            AstDumper.dump(af);
+        }
+        AstFile.close(af);
+        deconstruct(af);
+        bytes n = ArrayList.len(toks);
+        for (bytes i = 0; i < n; i++) {
+            Token t = (Token) ArrayList.get(toks, i);
+            deconstruct(t);
+        }
+        deconstruct(toks);
+        return ok ? 0 : 1;
+    }
+
+    /**
+     * Runs `vexc dump <file.vexc>` and prints the disassembled `.vexc` unit.
+     *
+     * @param path  `.vexc` file path
+     * @param diags diagnostic sink
+     * @return 0 on success, 1 on error
+     */
+    i32 runDump(string path, DiagBag diags) {
+        CompUnit unit = CompUnit();
+        bool ok = CompReader.readFile(path, unit, diags);
+        if (ok) {
+            CompReader.dumpToConsole(unit);
+        }
+        CompUnit.close(unit);
+        deconstruct(unit);
+        return ok ? 0 : 1;
+    }
+
+    /**
+     * Runs `vexc doc <file.vex|file.vexc>` and prints extracted documentation.
+     *
+     * @param opts  parsed CLI options
+     * @param diags diagnostic sink
+     * @return 0 on success, 1 on error
+     */
+    i32 runDoc(CliOptions opts, DiagBag diags) {
+        string path = (string) ArrayList.get(opts.inputPaths, 0);
+        if (CliOptions.endsWith(path, ".vexc")) {
+            CompUnit unit = CompUnit();
+            bool ok = CompReader.readFile(path, unit, diags);
+            if (ok) {
+                CompReader.printDocsToConsole(unit);
+            }
+            CompUnit.close(unit);
+            deconstruct(unit);
+            return ok ? 0 : 1;
+        }
+
+        if (!File.exists(path)) {
+            Console.error("vexc: cannot open '", path, "'");
+            return 1;
+        }
+        string src = File.readAllText(path);
+        ArrayList<Token> toks = Lexer.lexAll(src, path, diags);
+        bool ok = !DiagBag.hasErrors(diags);
+        AstFile af = AstFile(path, src);
+        if (ok) {
+            ok = Parser.parseFile(toks, path, src, af, diags);
+        }
+        bytes tn = ArrayList.len(toks);
+        for (bytes ti = 0; ti < tn; ti++) {
+            Token t = (Token) ArrayList.get(toks, ti);
+            deconstruct(t);
+        }
+        deconstruct(toks);
+
+        if (!ok) {
+            AstFile.close(af);
+            deconstruct(af);
+            return 1;
+        }
+        if (af.isManifest) {
+            printManifestDoc(af);
+            AstFile.close(af);
+            deconstruct(af);
+            return 0;
+        }
+
+        ArrayList<AstFile> oneFile = ArrayList();
+        ArrayList.add(oneFile, af);
+        Overseer ov = Overseer();
+        MirProgram mir = MirProgram();
+        CompUnit unit = CompUnit();
+        Overseer.run(ov, oneFile, true, diags);
+        bool packed = CompWriter.packFile(ov, mir, false, 0, unit);
+        if (packed) {
+            CompReader.printDocsToConsole(unit);
+        }
+        CompUnit.close(unit);
+        deconstruct(unit);
+        MirProgram.close(mir);
+        deconstruct(mir);
+        Overseer.close(ov);
+        deconstruct(ov);
+        deconstruct(oneFile);
+        AstFile.close(af);
+        deconstruct(af);
+        return packed ? 0 : 1;
+    }
+
+    /**
+     * Runs `vexc asm <file.vexc> [-o out.s]` to emit ARM64 macOS assembly.
+     *
+     * @param opts  parsed CLI options
+     * @param diags diagnostic sink
+     * @return 0 on success, 1 on error
+     */
+    i32 runAsm(CliOptions opts, DiagBag diags) {
+        string path = (string) ArrayList.get(opts.inputPaths, 0);
+        CompUnit unit = CompUnit();
+        bool ok = CompReader.readFile(path, unit, diags);
+        if (ok) {
+            if (opts.outArg.len > 0) {
+                ok = Arm64Emitter.emitArm64MacosToFile(unit, opts.outArg, true, diags);
+            } else {
+                StringBuilder out = StringBuilder(4096);
+                ok = Arm64Emitter.emitArm64Macos(unit, out, true, diags);
+                if (ok) {
+                    Console.print(StringBuilder.toString(out));
+                }
+                deconstruct(out);
+            }
+        }
+        CompUnit.close(unit);
+        deconstruct(unit);
+        return ok ? 0 : 1;
+    }
+
+    /**
+     * Runs `vexc doctor <file.vexc>` using the self-hosted `.vexc` bytecode
+     * verifier in `compiler.vex.Doctor`.
+     *
+     * @param path `.vexc` file path
+     * @return 0 when verified healthy, 1 on verification error
+     */
+    i32 runDoctorVerify(string path) {
+        i64 rc = Doctor.verifyFile(path);
+        return rc == 0 ? 0 : 1;
+    }
+
+    /**
+     * Computes the default `.vexc` stem for `vexc compile` from the primary
+     * translation unit.
+     *
+     * @param primary first loaded `AstFile`
+     * @return output filename stem without `.vexc`
+     */
+    private string defaultCompileStem(AstFile primary) {
+        if (primary.className.len > 0) {
+            return primary.className;
+        }
+        if (primary.packageName.len > 0) {
+            i64 lastDot = -1;
+            for (bytes i = 0; i < primary.packageName.len; i++) {
+                if (primary.packageName[i] == (utf8) '.') {
+                    lastDot = (i64) i;
+                }
+            }
+            if (lastDot < 0) {
+                return primary.packageName;
+            }
+            bytes start = (bytes) (lastDot + 1);
+            if (start < primary.packageName.len) {
+                StringBuilder sb = StringBuilder(primary.packageName.len - start);
+                for (bytes i = start; i < primary.packageName.len; i++) {
+                    StringBuilder.appendChar(sb, primary.packageName[i]);
+                }
+                string out = StringBuilder.toString(sb);
+                deconstruct(sb);
+                return out;
+            }
+        }
+        return "document";
+    }
+
+    /**
+     * Emits GPU shaders, C23 translation units, and `.vexc` C/header units into
+     * `genDir`.
+     *
+     * @param ov     resolved `Overseer`
+     * @param mir    populated `MirProgram`
+     * @param loader loaded files and `.vexc` table
+     * @param opts   CLI options
+     * @param genDir output directory
+     * @param diags  diagnostic sink
+     * @return true when all files emitted cleanly
+     */
+    private bool emitAllToDir(Overseer ov, MirProgram mir, ImportLoader loader, CliOptions opts, string genDir, DiagBag diags) {
+        Directory.createDirs(genDir);
+        bool ok = GpuEmitter.emitGpuProgram(ov, genDir, opts.isSoftwareOnly, diags);
+        if (ok) {
+            ok = CEmitter.emitProgram(ov, mir, genDir, opts.isDebug, opts.isLib || opts.isDylib, diags);
+        }
+        bool primaryFromVexc = false;
+        if (ArrayList.len(loader.files) > 0) {
+            AstFile f0 = (AstFile) ArrayList.get(loader.files, 0);
+            primaryFromVexc = f0.isFromVexc;
+        }
+        bytes vn = ArrayList.len(loader.vexcUnits);
+        for (bytes vi = 0; vi < vn && ok; vi++) {
+            CompUnit cu = (CompUnit) ArrayList.get(loader.vexcUnits, vi);
+            bool isDyn = (bool) ArrayList.get(loader.vexcDynamic, vi);
+            if (isDyn) {
+                ok = CompEmitC.emitCHeader(cu, genDir, diags);
+            } else {
+                ok = CompEmitC.emitC(cu, genDir, primaryFromVexc && vi == 0, diags);
+            }
+        }
+        return ok;
+    }
+
+    /**
+     * Runs the C23/Objective-C compilation, archiving, linking, and optional
+     * execution stage for `vexc build` and `vexc run`.
+     *
+     * @param ov     resolved `Overseer`
+     * @param mir    populated `MirProgram`
+     * @param loader loaded files and `.vexc` table
+     * @param opts   CLI options
+     * @param diags  diagnostic sink
+     * @return 0 on success, non-zero on build or execution failure
+     */
+    private i32 runBuildOrExec(Overseer ov, MirProgram mir, ImportLoader loader, CliOptions opts, DiagBag diags) {
+        string defaultBin = opts.isDylib ? "build/libvex.dylib" : (opts.isLib ? "build/libvex.a" : "build/vex_out");
+        string bin = opts.outArg.len > 0 ? opts.outArg : defaultBin;
+        string genDir = opts.emitDir.len > 0 ? opts.emitDir : "build/gen";
+        bool useLto = !opts.isDebug && !opts.isLib && !opts.isDylib && ArrayList.len(loader.dynLibs) == 0;
+
+        string baseProfile = useLto ? "rel_lto" : "rel";
+        if (opts.isDebug && opts.isSanitize) {
+            baseProfile = "dbg_san";
+        } else if (opts.isDebug) {
+            baseProfile = "dbg";
+        } else if (opts.isSanitize) {
+            baseProfile = useLto ? "rel_lto_san" : "rel_san";
+        }
+        string backendTag = opts.isSoftwareOnly ? "_sw" : (opts.isForceVulkan ? "_vk" : (opts.isForceMetal ? "_mtl" : ""));
+        StringBuilder odSb = StringBuilder(64);
+        StringBuilder.append(odSb, "build/obj/");
+        StringBuilder.append(odSb, baseProfile);
+        StringBuilder.append(odSb, backendTag);
+        if (opts.isDylib) {
+            StringBuilder.append(odSb, "_pic");
+        }
+        string defaultODir = StringBuilder.toString(odSb);
+        deconstruct(odSb);
+        string oDir = opts.objDir.len > 0 ? opts.objDir : defaultODir;
+
+        Directory.createDirs(genDir);
+        Directory.createDirs(oDir);
+
+        if (!emitAllToDir(ov, mir, loader, opts, genDir, diags)) {
+            return 1;
+        }
+
+        loader.discoverAutoShims(opts);
+
+        ArrayList<string> objFiles = ArrayList();
+        StringBuilder rtSrcSb = StringBuilder(opts.runtimeDir.len + 16);
+        StringBuilder.append(rtSrcSb, opts.runtimeDir);
+        StringBuilder.append(rtSrcSb, "/vex_runtime.c");
+        string rtSrc = StringBuilder.toString(rtSrcSb);
+        deconstruct(rtSrcSb);
+
+        StringBuilder rtHdrSb = StringBuilder(opts.runtimeDir.len + 16);
+        StringBuilder.append(rtHdrSb, opts.runtimeDir);
+        StringBuilder.append(rtHdrSb, "/vex_runtime.h");
+        string rtHdr = StringBuilder.toString(rtHdrSb);
+        deconstruct(rtHdrSb);
+
+        StringBuilder rtObjSb = StringBuilder(oDir.len + 16);
+        StringBuilder.append(rtObjSb, oDir);
+        StringBuilder.append(rtObjSb, "/vex_runtime.o");
+        string rtObj = StringBuilder.toString(rtObjSb);
+        deconstruct(rtObjSb);
+
+        if (!opts.isDylib) {
+            if (!CliProcess.compileObject(rtSrc, rtHdr, rtObj, opts.runtimeDir, genDir, opts.incDirs, opts.isDebug, opts.isSanitize, opts.isSoftwareOnly, opts.isForceVulkan, opts.isForceMetal, useLto, false)) {
+                deconstruct(objFiles);
+                return 1;
+            }
+            ArrayList.add(objFiles, rtObj);
+        }
+
+        bytes fnCount = ArrayList.len(loader.files);
+        for (bytes fi = 0; fi < fnCount; fi++) {
+            AstFile af = (AstFile) ArrayList.get(loader.files, fi);
+            if (ImportLoader.isBuiltinSkip(af.className) || af.isManifest || (af.isDocument && af.className.len == 0)) {
+                continue;
+            }
+            string genName = af.vexcSymbolPrefix.len > 0 ? af.vexcSymbolPrefix : af.className;
+            if (loader.isDynamicPrefix(genName)) {
+                continue;
+            }
+            StringBuilder cSb = StringBuilder(genDir.len + genName.len + 16);
+            StringBuilder.append(cSb, genDir);
+            StringBuilder.append(cSb, "/vex_gen_");
+            StringBuilder.append(cSb, genName);
+            StringBuilder.append(cSb, ".c");
+            string cPath = StringBuilder.toString(cSb);
+            deconstruct(cSb);
+
+            StringBuilder hSb = StringBuilder(genDir.len + genName.len + 16);
+            StringBuilder.append(hSb, genDir);
+            StringBuilder.append(hSb, "/vex_gen_");
+            StringBuilder.append(hSb, genName);
+            StringBuilder.append(hSb, ".h");
+            string hPath = StringBuilder.toString(hSb);
+            deconstruct(hSb);
+
+            StringBuilder oSb = StringBuilder(oDir.len + genName.len + 16);
+            StringBuilder.append(oSb, oDir);
+            StringBuilder.append(oSb, "/vex_gen_");
+            StringBuilder.append(oSb, genName);
+            StringBuilder.append(oSb, ".o");
+            string oPath = StringBuilder.toString(oSb);
+            deconstruct(oSb);
+
+            if (!CliProcess.compileObject(cPath, hPath, oPath, opts.runtimeDir, genDir, opts.incDirs, opts.isDebug, opts.isSanitize, opts.isSoftwareOnly, opts.isForceVulkan, opts.isForceMetal, useLto, opts.isDylib)) {
+                deconstruct(objFiles);
+                return 1;
+            }
+            ArrayList.add(objFiles, oPath);
+        }
+
+        bytes ccN = ArrayList.len(opts.ccFiles);
+        for (bytes ci = 0; ci < ccN; ci++) {
+            string extSrc = (string) ArrayList.get(opts.ccFiles, ci);
+            string extStem = CliProcess.stripExt(CliProcess.baseName(extSrc));
+            StringBuilder eoSb = StringBuilder(oDir.len + extStem.len + 12);
+            StringBuilder.append(eoSb, oDir);
+            StringBuilder.append(eoSb, "/ext_");
+            StringBuilder.append(eoSb, extStem);
+            StringBuilder.append(eoSb, ".o");
+            string eoPath = StringBuilder.toString(eoSb);
+            deconstruct(eoSb);
+            if (!CliProcess.compileObject(extSrc, rtHdr, eoPath, opts.runtimeDir, genDir, opts.incDirs, opts.isDebug, opts.isSanitize, opts.isSoftwareOnly, opts.isForceVulkan, opts.isForceMetal, useLto, opts.isDylib)) {
+                deconstruct(objFiles);
+                return 1;
+            }
+            ArrayList.add(objFiles, eoPath);
+        }
+
+        i32 rc = 0;
+        if (opts.isLib) {
+            if (!CliProcess.archiveStaticLib(bin, objFiles)) {
+                Console.error("vexc: ar archive failed");
+                rc = 1;
+            } else {
+                Console.print("vexc: built archive '", bin, "'");
+            }
+        } else if (opts.isDylib) {
+            rc = CliProcess.linkDylib(bin, objFiles, opts.linkLibs, opts.frameworks, opts.isSanitize);
+            if (rc != 0) {
+                Console.error("vexc: link failed");
+            } else {
+                string compStem = CliProcess.stripExt(bin);
+                StringBuilder coSb = StringBuilder(compStem.len + 6);
+                StringBuilder.append(coSb, compStem);
+                StringBuilder.append(coSb, ".vexc");
+                string compOut = StringBuilder.toString(coSb);
+                deconstruct(coSb);
+                if (ArrayList.len(loader.files) > 0) {
+                    AstFile f0 = (AstFile) ArrayList.get(loader.files, 0);
+                    if (!f0.isFromVexc) {
+                        CompUnit cu = CompUnit();
+                        bool ok = CompWriter.packFile(ov, mir, true, 0, cu) && CompWriter.writeFile(cu, compOut, diags);
+                        CompUnit.close(cu);
+                        deconstruct(cu);
+                        if (!ok) {
+                            rc = 1;
+                        }
+                    }
+                }
+                if (rc == 0) {
+                    Console.print("vexc: built dylib '", bin, "' (+ '", compOut, "')");
+                }
+            }
+        } else {
+            rc = CliProcess.linkExecutable(bin, objFiles, loader.dynLibs, loader.dynDirs, opts.linkLibs, opts.frameworks, useLto, opts.isSanitize);
+            if (rc != 0) {
+                Console.error("vexc: link failed");
+            } else if (opts.command == "run") {
+                rc = CliProcess.runBinary(bin);
+            } else {
+                Console.print("vexc: built '", bin, "'");
+            }
+        }
+        deconstruct(objFiles);
+        return rc;
+    }
+
+    /**
+     * Runs the full multi-unit compiler pipeline for `check`, `footprint`,
+     * `compile`, `emit`, `build`, and `run`.
+     *
+     * @param opts  validated CLI options with defaults populated
+     * @param diags diagnostic sink
+     * @return process exit code (0 on success)
+     */
+    i32 runPipeline(CliOptions opts, DiagBag diags) {
+        ImportLoader loader = ImportLoader();
+        bool ok = loader.loadInputs(opts, diags);
+
+        Overseer ov = Overseer();
+        if (ok) {
+            ok = Overseer.run(ov, loader.files, opts.isLib || opts.isDylib, diags);
+        }
+
+        MirProgram mir = MirProgram();
+        bool overseerOk = ok;
+        if (ok) {
+            bool docOk = DoctorAnalyzer.checkProgram(ov, mir, diags);
+            bool chkOk = Checker.checkProgram(ov, opts.isStrict, diags);
+            ok = docOk && chkOk && !DiagBag.hasErrors(diags);
+        }
+
+        if ((ok || (overseerOk && opts.command == "footprint")) && opts.showSubstrate) {
+            SubstrateReport rep = Substrate.analyze(ov);
+            Substrate.printReport(rep);
+            SubstrateReport.close(rep);
+            deconstruct(rep);
+        }
+
+        i32 rc = ok ? 0 : 1;
+        if (ok && opts.command == "footprint") {
+            rc = 0;
+        } else if (ok && opts.command == "check") {
+            StringBuilder sb = StringBuilder(48);
+            StringBuilder.append(sb, "vexc: checked ");
+            StringBuilder.appendU64(sb, (u64) ArrayList.len(loader.files));
+            StringBuilder.append(sb, " file(s) -- OK");
+            Console.print(StringBuilder.toString(sb));
+            deconstruct(sb);
+            rc = 0;
+        } else if (ok && opts.command == "compile") {
+            CompUnit unit = CompUnit();
+            bool packed = CompWriter.packFile(ov, mir, true, 0, unit);
+            if (packed) {
+                if (opts.stripDocs) {
+                    unit.flags = unit.flags & (~VexcFormat.CUNIT_HAS_DOCS);
+                }
+                AstFile f0 = (AstFile) ArrayList.get(loader.files, 0);
+                string stem = defaultCompileStem(f0);
+                string dst = opts.outArg;
+                if (dst.len == 0) {
+                    StringBuilder dsb = StringBuilder(stem.len + 6);
+                    StringBuilder.append(dsb, stem);
+                    StringBuilder.append(dsb, ".vexc");
+                    dst = StringBuilder.toString(dsb);
+                    deconstruct(dsb);
+                }
+                packed = CompWriter.writeFile(unit, dst, diags);
+                if (packed) {
+                    string disp = unit.className.len > 0 ? unit.className : stem;
+                    Console.print("vexc: compacted '", disp, "' to '", dst, "'");
+                }
+            }
+            CompUnit.close(unit);
+            deconstruct(unit);
+            rc = packed ? 0 : 1;
+        } else if (ok && opts.command == "emit") {
+            string genDir = opts.outArg.len > 0 ? opts.outArg : (opts.emitDir.len > 0 ? opts.emitDir : "build/gen");
+            bool emitted = emitAllToDir(ov, mir, loader, opts, genDir, diags);
+            if (emitted) {
+                StringBuilder sb = StringBuilder(64);
+                StringBuilder.append(sb, "vexc: emitted C23 for ");
+                StringBuilder.appendU64(sb, (u64) ArrayList.len(loader.files));
+                StringBuilder.append(sb, " file(s) into '");
+                StringBuilder.append(sb, genDir);
+                StringBuilder.appendChar(sb, (utf8) '\'');
+                Console.print(StringBuilder.toString(sb));
+                deconstruct(sb);
+            }
+            rc = emitted ? 0 : 1;
+        } else if (ok && (opts.command == "build" || opts.command == "run")) {
+            rc = runBuildOrExec(ov, mir, loader, opts, diags);
+        }
+
+        MirProgram.close(mir);
+        deconstruct(mir);
+        Overseer.close(ov);
+        deconstruct(ov);
+        loader.close();
+        deconstruct(loader);
+        return rc;
+    }
+
+    /**
+     * Entry point for the self-hosted `vexc` command-line driver.
+     *
+     * Parses `args`, dispatches to the requested subcommand, and returns the
+     * exit status code (0 on success, non-zero on error).
+     *
+     * @param args command-line argument slice
+     * @return process exit code
+     */
+    i32 run(string[] args) {
+        CliOptions opts = CliOptions();
+        if (!opts.parse(args)) {
+            if (opts.parseError.len > 0) {
+                Console.error("vexc: ", opts.parseError);
+            }
+            CliOptions.printUsage();
+            opts.close();
+            deconstruct(opts);
+            return 1;
+        }
+        AnnotTable.setTarget(opts.targetId);
+        opts.populateDefaults();
+        DiagBag diags = DiagBag(opts.isStrict, true);
+
+        i32 rc = 1;
+        string primary = (string) ArrayList.get(opts.inputPaths, 0);
+        if (opts.command == "lex") {
+            rc = CompilerDriver.runLex(primary, diags);
+        } else if (opts.command == "parse") {
+            rc = CompilerDriver.runParse(primary, diags);
+        } else if (opts.command == "dump") {
+            rc = CompilerDriver.runDump(primary, diags);
+        } else if (opts.command == "doc") {
+            rc = CompilerDriver.runDoc(opts, diags);
+        } else if (opts.command == "asm") {
+            rc = CompilerDriver.runAsm(opts, diags);
+        } else if (opts.command == "doctor") {
+            rc = CompilerDriver.runDoctorVerify(primary);
+        } else {
+            rc = CompilerDriver.runPipeline(opts, diags);
+        }
+
+        DiagBag.close(diags);
+        deconstruct(diags);
+        opts.close();
+        deconstruct(opts);
+        return rc;
+    }
+}
