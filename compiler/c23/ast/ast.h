@@ -452,11 +452,13 @@ typedef struct VexModuleVar {
  * Single extern function entry inside an extern "header.h" { ... } block.
  */
 typedef struct VexExternFn {
-    VexStr returnType;
-    bool   returnIsSlice;
-    VexStr name;
-    bool   hasParams;
-    u32    line;
+    VexStr    returnType;
+    bool      returnIsSlice;
+    VexStr    name;
+    VexParam *params;
+    bytes     paramCount;
+    bool      hasParams;
+    u32       line;
 } VexExternFn;
 
 /**
