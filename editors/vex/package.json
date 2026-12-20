@@ -2,7 +2,7 @@
   "name": "vex-lang",
   "displayName": "vex lang",
   "description": "Syntax highlighting and editor configuration for vex lang (.vex, .main)",
-  "version": "0.1.2",
+  "version": "0.1.5",
   "publisher": "vex-lib",
   "engines": {
     "vscode": "^1.60.0"
