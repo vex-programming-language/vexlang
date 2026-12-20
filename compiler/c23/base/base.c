@@ -189,27 +189,6 @@ readonly VexPrimMeta *vex_prim_find(VexStr name)
         { "range",  VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                                     0u,   nullptr,  nullptr  },
         { "any",    VEX_PRIM_RESERVED,                                                             0u,   nullptr,  nullptr  },
         { "enum",   VEX_PRIM_RESERVED,                                                             0u,   nullptr,  nullptr  },
-        { "vec2f",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float2",   "vec2"    },
-        { "vec3f",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float3",   "vec3"    },
-        { "vec4f",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float4",   "vec4"    },
-        { "vec2d",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float2",   "dvec2"   },
-        { "vec3d",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float3",   "dvec3"   },
-        { "vec4d",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float4",   "dvec4"   },
-        { "vec2i",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "int2",     "ivec2"   },
-        { "vec3i",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "int3",     "ivec3"   },
-        { "vec4i",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "int4",     "ivec4"   },
-        { "vec2u",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "uint2",    "uvec2"   },
-        { "vec3u",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "uint3",    "uvec3"   },
-        { "vec4u",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "uint4",    "uvec4"   },
-        { "vec2q",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "long2",    "i64vec2" },
-        { "vec3q",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "long3",    "i64vec3" },
-        { "vec4q",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "long4",    "i64vec4" },
-        { "mat2f",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float2x2", "mat2"    },
-        { "mat3f",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float3x3", "mat3"    },
-        { "mat4f",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float4x4", "mat4"    },
-        { "mat2d",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float2x2", "dmat2"   },
-        { "mat3d",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float3x3", "dmat3"   },
-        { "mat4d",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                      0u,   "float4x4", "dmat4"   },
         { "fix64",  VEX_PRIM_FIXED | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                    64u,  "long",     "int64_t" },
         { "fix128", VEX_PRIM_FIXED | VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                    128u, "long2",    "i64vec2" },
         { "range",  VEX_PRIM_NON_NULLABLE | VEX_PRIM_RESERVED,                                     128u, "long2",    "i64vec2" }
@@ -323,6 +302,89 @@ bool vex_prim_is_varutf(VexStr name, u32 *outCap, bool *outIs16)
         return true;
     }
     return false;
+}
+
+bool vex_prim_is_rect(VexStr name)
+{
+    return vex_prim_has_flag(name, VEX_PRIM_RECT);
+}
+
+bool vex_prim_is_numeric_scalar(VexStr name)
+{
+    readonly VexPrimMeta *m = vex_prim_find(name);
+    if (!m) {
+        return false;
+    }
+    u32 mask = VEX_PRIM_INT | VEX_PRIM_FLOAT | VEX_PRIM_FIXED;
+    return ((*m).flags & mask) != 0u;
+}
+
+bool vex_prim_decode_math_type(VexStr name, VexStr genericArg,
+                               char *outKind, u32 *outDim, VexStr *outElem)
+{
+    char kind = 0;
+    u32 dim = 0u;
+    VexStr elem;
+    elem.data = nullptr;
+    elem.len = 0u;
+    if (VexStr_equalsC(name, "vec2") || VexStr_equalsC(name, "Vec2")) {
+        kind = 'v';
+        dim = 2u;
+        elem = genericArg;
+    } else if (VexStr_equalsC(name, "vec3") || VexStr_equalsC(name, "Vec3")) {
+        kind = 'v';
+        dim = 3u;
+        elem = genericArg;
+    } else if (VexStr_equalsC(name, "vec4") || VexStr_equalsC(name, "Vec4")) {
+        kind = 'v';
+        dim = 4u;
+        elem = genericArg;
+    } else if (VexStr_equalsC(name, "mat2") || VexStr_equalsC(name, "Mat2")) {
+        kind = 'm';
+        dim = 2u;
+        elem = genericArg;
+    } else if (VexStr_equalsC(name, "mat3") || VexStr_equalsC(name, "Mat3")) {
+        kind = 'm';
+        dim = 3u;
+        elem = genericArg;
+    } else if (VexStr_equalsC(name, "mat4") || VexStr_equalsC(name, "Mat4")) {
+        kind = 'm';
+        dim = 4u;
+        elem = genericArg;
+    } else if (VexStr_equalsC(name, "rect") || VexStr_equalsC(name, "Rect")) {
+        kind = 'r';
+        dim = 4u;
+        elem = genericArg;
+    } else if (name.len > 5u && memcmp(name.data, "Vec", 3u) == 0 &&
+               (name.data[3] == '2' || name.data[3] == '3' || name.data[3] == '4') &&
+               name.data[4] == '_') {
+        kind = 'v';
+        dim = (u32)(name.data[3] - '0');
+        elem = VexStr_fromParts(name.data + 5u, name.len - 5u);
+    } else if (name.len > 5u && memcmp(name.data, "Mat", 3u) == 0 &&
+               (name.data[3] == '2' || name.data[3] == '3' || name.data[3] == '4') &&
+               name.data[4] == '_') {
+        kind = 'm';
+        dim = (u32)(name.data[3] - '0');
+        elem = VexStr_fromParts(name.data + 5u, name.len - 5u);
+    } else if (name.len > 5u && memcmp(name.data, "Rect_", 5u) == 0) {
+        kind = 'r';
+        dim = 4u;
+        elem = VexStr_fromParts(name.data + 5u, name.len - 5u);
+    }
+    if (kind == 0) {
+        return false;
+    }
+    if (outKind) {
+        *outKind = kind;
+    }
+    if (outDim) {
+        *outDim = dim;
+    }
+    if (outElem) {
+        *outElem = elem;
+    }
+    return true;
 }
 
 u32 vex_prim_int_bit_width(VexStr name)
