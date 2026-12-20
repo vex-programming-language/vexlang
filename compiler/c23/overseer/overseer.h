@@ -272,6 +272,22 @@ readonly VexParamVariant *vex_overseer_find_param_variant_unqualified(readonly V
  */
 bool vex_overseer_param_fits_regpair(readonly VexOverseer *ov, readonly VexParamDecl *decl);
 
+/**
+ * Checks whether a caller in `callerPkg` may access an `internal` declaration
+ * owned by `targetPkg`.
+ *
+ * Access is granted when `callerPkg` equals `targetPkg` or when `targetPkg` is
+ * a child subpackage beneath `callerPkg` (i.e. `targetPkg` starts with
+ * `callerPkg` followed by `.`). This lets a public parent package (such as
+ * `vex.net`) consume `internal` native implementation classes placed in
+ * `vex.net.native` while blocking unrelated packages.
+ *
+ * @param callerPkg package name of the referencing file
+ * @param targetPkg package name of the `internal` declaration
+ * @return true when `internal` access is permitted, false otherwise
+ */
+bool vex_overseer_internal_visible(VexStr callerPkg, VexStr targetPkg);
+
 
 typedef struct VexOverseerReach {
     bool            **marked;

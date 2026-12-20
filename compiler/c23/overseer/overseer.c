@@ -36,6 +36,30 @@ static bool VexOverseer_isScalarAtomicType(VexStr ty, bool isSlice)
            VexStr_equalsC(ty, "bool") || VexStr_equalsC(ty, "utf8");
 }
 
+/**
+ * Checks whether `callerPkg` may access an `internal` symbol in `targetPkg`.
+ *
+ * @param callerPkg package name of the caller
+ * @param targetPkg package name of the target symbol
+ * @return true when same package or `targetPkg` is a child subpackage of `callerPkg`
+ */
+bool vex_overseer_internal_visible(VexStr callerPkg, VexStr targetPkg)
+{
+    if (VexStr_equals(callerPkg, targetPkg))
+        return true;
+
+    if (callerPkg.len == 0)
+        return false;
+
+    if (targetPkg.len <= callerPkg.len + 1)
+        return false;
+
+    if (targetPkg.data[callerPkg.len] != '.')
+        return false;
+
+    return memcmp(targetPkg.data, callerPkg.data, callerPkg.len) == 0;
+}
+
 bool vex_overseer_is_primitive_type(readonly VexOverseer *ov, VexStr name)
 {
     if (!ov || name.len == 0u) {
@@ -358,7 +382,37 @@ static fn VexOverseer_checkGenericHandleBounds(readonly VexOverseer *ov, readonl
                     *ok = false;
                 }
             } else if (bound == VEX_GBOUND_SCALAR) {
-                if (!VexOverseer_isScalarGenericArg(ov, ownerFile, genericArgs[ga])) {
+                bool isMathGeneric = VexStr_equalsC((*gc).className, "Vec2") ||
+                                     VexStr_equalsC((*gc).className, "Vec3") ||
+                                     VexStr_equalsC((*gc).className, "Vec4") ||
+                                     VexStr_equalsC((*gc).className, "Mat2") ||
+                                     VexStr_equalsC((*gc).className, "Mat3") ||
+                                     VexStr_equalsC((*gc).className, "Mat4") ||
+                                     VexStr_equalsC((*gc).className, "Rect");
+                if (isMathGeneric) {
+                    VexStr arg = genericArgs[ga];
+                    bool argIsSl = arg.len >= 2u && arg.data[arg.len - 2u] == '[' && arg.data[arg.len - 1u] == ']';
+                    bool okNum = !argIsSl && vex_prim_is_numeric_scalar(arg);
+                    if (!okNum && !argIsSl && ownerFile) {
+                        for (bytes og = 0u; og < (*ownerFile).genericParamCount; og++) {
+                            if (VexStr_equals((*ownerFile).genericParams[og], arg) &&
+                                (*ownerFile).genericParamBounds &&
+                                (*ownerFile).genericParamBounds[og] == VEX_GBOUND_SCALAR) {
+                                okNum = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!okNum) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*ownerFile).filename, (u32)(line), 1u,
+                                "%s:%u:1: error: [GENERIC-BOUND]: numeric #scalar generic parameter '%.*s' of '%.*s' requires a numeric scalar type (int, float, or fix), not '%.*s'\n",
+                                (*ownerFile).filename, (u32)(line),
+                                (i32) (*gc).genericParams[pidx].len, (*gc).genericParams[pidx].data,
+                                (i32) (*gc).className.len, (*gc).className.data,
+                                (i32) arg.len, arg.data);
+                        *ok = false;
+                    }
+                } else if (!VexOverseer_isScalarGenericArg(ov, ownerFile, genericArgs[ga])) {
                     vex_err_scalar_generic_parameter_requires_scalar_file_line((*ownerFile).filename, (u32)(line), VexStr_fromParts((*gc).genericParams[pidx].data, (bytes)((i32) (*gc).genericParams[pidx].len)), VexStr_fromParts((*gc).className.data, (bytes)((i32) (*gc).className.len)), VexStr_fromParts(genericArgs[ga].data, (bytes)((i32) genericArgs[ga].len)));
                     *ok = false;
                 }
@@ -721,6 +775,31 @@ static bool VexOverseer_packageMatchesPath(string path, VexStr pkg)
     if (dirLen >= 4u && memcmp(path + dirLen - 4u, "test", 4u) == 0) {
         return true;
     }
+    if (pkg.len > 4u && memcmp(pkg.data, "vex.", 4u) == 0) {
+        bytes restLen = pkg.len - 4u;
+        string prefixes[4] = {"library/core/", "library/others/", "core/", "others/"};
+        for (bytes pi = 0u; pi < 4u; pi++) {
+            bytes prefLen = strlen(prefixes[pi]);
+            bytes totalLen = prefLen + restLen;
+            if (dirLen >= totalLen) {
+                bytes start = dirLen - totalLen;
+                if ((start == 0u || path[start - 1u] == '/') &&
+                    memcmp(path + start, prefixes[pi], prefLen) == 0) {
+                    bool ok = true;
+                    for (bytes i = 0u; i < restLen; i++) {
+                        char expected = pkg.data[4u + i] == '.' ? '/' : pkg.data[4u + i];
+                        if (path[start + prefLen + i] != expected) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     if (dirLen < pkg.len) {
         return false;
     }
@@ -975,12 +1054,15 @@ static fn VexOverseer_checkAnnotUses(readonly VexOverseer *ov, readonly VexFile 
                     (declOwner && (*declOwner).className.data) ? (*declOwner).className.data : "");
             *ok = false;
         } else if ((*matchedItem).isInternal) {
-            bool samePkg = declOwner && VexStr_equals((*f).packageName, (*declOwner).packageName);
+            bool samePkg = declOwner && vex_overseer_internal_visible((*f).packageName, (*declOwner).packageName);
             bool isCoreBuiltin = declOwner &&
                                  VexStr_equalsC((*declOwner).className, "Annotation") &&
-                                 VexStr_equalsC((*declOwner).packageName, "core.primitive") &&
-                                 (*f).packageName.len >= 5u &&
-                                 memcmp((*f).packageName.data, "core.", 5u) == 0;
+                                 (VexStr_equalsC((*declOwner).packageName, "core.primitive") ||
+                                  VexStr_equalsC((*declOwner).packageName, "vex.primitive")) &&
+                                 (((*f).packageName.len >= 5u &&
+                                   memcmp((*f).packageName.data, "core.", 5u) == 0) ||
+                                  ((*f).packageName.len >= 4u &&
+                                   memcmp((*f).packageName.data, "vex.", 4u) == 0));
             if (!samePkg && !isCoreBuiltin) {
                 vex_err_annot_vis_internal_annotation_only_permitted_inside(
                     (*f).filename, (u32)(use.line),
@@ -1622,7 +1704,7 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
                 if ((*ic).isPrivate) {
                     vex_err_vis_cannot_import_private_class((*f).filename, (u32)((*f).imports[imp].line), VexStr_fromParts((*ic).className.data, (bytes)((i32) (*ic).className.len)));
                     ok = false;
-                } else if ((*ic).isInternal && !VexStr_equals((*f).packageName, (*ic).packageName)) {
+                } else if ((*ic).isInternal && !vex_overseer_internal_visible((*f).packageName, (*ic).packageName)) {
                     vex_err_vis_cannot_import_internal_class_another((*f).filename, (u32)((*f).imports[imp].line), VexStr_fromParts((*ic).className.data, (bytes)((i32) (*ic).className.len)));
                     ok = false;
                 }
@@ -1984,7 +2066,33 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
                                                      (*meth).returnGenericArgCount,
                                                      (*meth).line, &ok);
             }
-            if (!(*meth).isConstruct && !(*meth).isDeconstruct && (*meth).name.len > 0u) {
+            if (!(*meth).isConstruct && !(*meth).isDeconstruct && !(*meth).isExtern && (*meth).name.len > 0u) {
+                bool hasEarlierSameName = false;
+                for (bytes prev = 0u; prev < m; prev++) {
+                    readonly VexMethod *earlier = &(*f).methods[prev];
+                    if (!(*earlier).isConstruct && !(*earlier).isDeconstruct && !(*earlier).isExtern &&
+                        VexStr_equals((*earlier).name, (*meth).name)) {
+                        hasEarlierSameName = true;
+                        break;
+                    }
+                }
+                if (hasEarlierSameName) {
+                    bool hasOverloadAnnot = false;
+                    for (bytes a = 0u; a < (*meth).annotCount; a++) {
+                        if (VexStr_equalsC((*meth).annots[a].name, "overload")) {
+                            hasOverloadAnnot = true;
+                            break;
+                        }
+                    }
+                    if (!hasOverloadAnnot) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32) (*meth).line, 1u,
+                                "%s:%u:1: error: [OVERLOAD]: overloaded method '%.*s.%.*s' must be annotated with '#overload'\n",
+                                (*f).filename, (u32) (*meth).line,
+                                (i32) (*f).className.len, (*f).className.data,
+                                (i32) (*meth).name.len, (*meth).name.data);
+                        ok = false;
+                    }
+                }
                 for (bytes k = m + 1u; k < (*f).methodCount; k++) {
                     readonly VexMethod *other = &(*f).methods[k];
                     if (!(*other).isConstruct && !(*other).isDeconstruct &&
@@ -2079,6 +2187,25 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
                             (i32) (*f).className.len, (*f).className.data);
                     ok = false;
                 }
+            }
+        }
+
+        if ((*f).primitiveDeclCount == 1u && (*f).primitiveFieldCount > 0u) {
+            bool hasClassPrimAnnot = false;
+            for (bytes a = 0u; a < (*f).annotCount; a++) {
+                if (VexStr_equalsC((*f).annots[a].name, "primitive")) {
+                    hasClassPrimAnnot = true;
+                    break;
+                }
+            }
+            if (!hasClassPrimAnnot) {
+                vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, 1u, 1u,
+                        "%s:1:1: error: [PRIMITIVE]: class '%.*s' declares a '#primitive %.*s { ... }' layout and must be declared as '#primitive class %.*s'\n",
+                        (*f).filename,
+                        (i32) (*f).className.len, (*f).className.data,
+                        (i32) (*f).primitiveAlias.len, (*f).primitiveAlias.data,
+                        (i32) (*f).className.len, (*f).className.data);
+                ok = false;
             }
         }
 
