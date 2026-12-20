@@ -1,0 +1,156 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.compactor
+
+#import compiler.vex.compactor.CompInstr
+#import compiler.vex.compactor.CompParam
+#import compiler.vex.compactor.CompRegType
+#import compiler.vex.compactor.VexcFormat
+#import vex.structures.ArrayList
+
+/**
+ * Compacted method descriptor and register bytecode stream in a `.vexc` unit.
+ *
+ * How it works: mirrors `VexCompMethod` in
+ * `compiler/c23/compactor/compactor.h`. Holds signature metadata, capability
+ * bitmask, Doctor proof counts, parameter table, virtual register type table,
+ * bytecode instructions, parallel per-instruction source line/column arrays, and
+ * optional Javadoc comment text.
+ *
+ * Memory, Ownership & `#hotcode`: owns `params`, `regTypes`, `instrs` (plus all
+ * element handles), `instrLines`, and `instrCols`. `close(self)` releases every
+ * owned collection idempotently via `closed`.
+ *
+ * Scope and Limitations:
+ * - Parallel `instrLines` and `instrCols` are empty when debug line info is not
+ *   recorded.
+ *
+ * Example:
+ * ```vex
+ * CompMethod cm = CompMethod(0, 1, 0, 0);
+ * CompMethod.close(cm);
+ * deconstruct(cm);
+ * ```
+ *
+ * @field nameIdx         index of method name in `CompUnit.names`
+ * @field retTypeIdx      index of return type in `CompUnit.names`
+ * @field retFlags        `VexcFormat.CREG_*` return register flags
+ * @field retIsSlice      true when return type is a slice `T[]`
+ * @field flags           `VexcFormat.CFN_*` method flags bitmask
+ * @field requiredCaps    `VexcFormat.CAP_*` capability bitmask
+ * @field checkCount      total Doctor proof obligations in this method
+ * @field provedSafeCount Doctor obligations proved safe
+ * @field externAliasIdx  index of C extern symbol alias (`0xFFFF` if none)
+ * @field params          ordered parameter descriptors
+ * @field regTypes        virtual register type descriptors
+ * @field instrs          3-address bytecode instruction stream
+ * @field instrLines      parallel 1-based source line per instruction
+ * @field instrCols       parallel 1-based source column per instruction
+ * @field docComment      optional Javadoc comment text from `DOCS`
+ * @field closed          idempotency guard for `close(self)`
+ */
+class CompMethod {
+    struct {
+        u16 nameIdx,
+        u16 retTypeIdx,
+        u8 retFlags,
+        bool retIsSlice,
+        u32 flags,
+        u64 requiredCaps,
+        u16 checkCount,
+        u16 provedSafeCount,
+        u16 externAliasIdx,
+        ArrayList<CompParam> params,
+        ArrayList<CompRegType> regTypes,
+        ArrayList<CompInstr> instrs,
+        ArrayList<u32> instrLines,
+        ArrayList<u16> instrCols,
+        string docComment,
+        bool closed
+    }
+
+    /**
+     * Constructs an empty compacted method record.
+     *
+     * @param nameIdx    index of method name in `CompUnit.names`
+     * @param retTypeIdx index of return type in `CompUnit.names`
+     * @param retFlags   `VexcFormat.CREG_*` return flags byte
+     * @param flags      `VexcFormat.CFN_*` method flags bitmask
+     */
+    construct(u16 nameIdx, u16 retTypeIdx, u8 retFlags, u32 flags) {
+        self.nameIdx = nameIdx;
+        self.retTypeIdx = retTypeIdx;
+        self.retFlags = retFlags;
+        self.retIsSlice = (retFlags & VexcFormat.CREG_SLICE) != 0;
+        self.flags = flags;
+        self.requiredCaps = 0;
+        self.checkCount = 0;
+        self.provedSafeCount = 0;
+        self.externAliasIdx = 0;
+        ArrayList<CompParam> ps = ArrayList();
+        ArrayList<CompRegType> rts = ArrayList();
+        ArrayList<CompInstr> ins = ArrayList();
+        ArrayList<u32> lines = ArrayList();
+        ArrayList<u16> cols = ArrayList();
+        self.params = ps;
+        self.regTypes = rts;
+        self.instrs = ins;
+        self.instrLines = lines;
+        self.instrCols = cols;
+        self.docComment = "";
+        self.closed = false;
+    }
+
+    /**
+     * Releases all owned tables and child descriptors idempotently.
+     *
+     * @param self compacted method handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        bytes pc = ArrayList.len(self.params);
+        for (bytes i = 0; i < pc; i++) {
+            CompParam p = (CompParam) ArrayList.get(self.params, i);
+            deconstruct(p);
+        }
+        ArrayList.close(self.params);
+        deconstruct(self.params);
+        bytes rc = ArrayList.len(self.regTypes);
+        for (bytes i = 0; i < rc; i++) {
+            CompRegType rt = (CompRegType) ArrayList.get(self.regTypes, i);
+            deconstruct(rt);
+        }
+        ArrayList.close(self.regTypes);
+        deconstruct(self.regTypes);
+        bytes ic = ArrayList.len(self.instrs);
+        for (bytes i = 0; i < ic; i++) {
+            CompInstr ins = (CompInstr) ArrayList.get(self.instrs, i);
+            deconstruct(ins);
+        }
+        ArrayList.close(self.instrs);
+        deconstruct(self.instrs);
+        ArrayList.close(self.instrLines);
+        deconstruct(self.instrLines);
+        ArrayList.close(self.instrCols);
+        deconstruct(self.instrCols);
+    }
+}

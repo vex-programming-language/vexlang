@@ -1,0 +1,279 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.compactor
+
+#import compiler.vex.ast.AstFile
+#import compiler.vex.compactor.CompInstr
+#import compiler.vex.compactor.CompLocal
+#import compiler.vex.compactor.CompMethod
+#import compiler.vex.compactor.CompRegType
+#import compiler.vex.compactor.CompUnit
+#import compiler.vex.mir.MirProgram
+#import compiler.vex.overseer.Overseer
+#import vex.structures.ArrayList
+
+/**
+ * Per-method and per-unit lowering state for AST-to-bytecode compaction.
+ *
+ * How it works: mirrors `VexCompLowerer` in
+ * `compiler/c23/compactor/compactor.h`. Holds borrowed handles to the program
+ * `Overseer`, optional `MirProgram`, active `AstFile` (plus its index in
+ * `Overseer`), and target `CompUnit`, along with owned virtual-register,
+ * instruction, source-location, local-binding, and synthetic lambda tables.
+ * `takeMethodBuffers` transfers the lowered instruction and register tables
+ * directly into a `CompMethod` with zero copying and re-initializes fresh
+ * empty lists for the next method.
+ *
+ * Memory, Ownership & `#hotcode`: borrows `ov`, `mir`, `file`, and `unit`
+ * (never closed or deconstructed here). Owns `regTypes`, `instrs`,
+ * `instrLines`, `instrCols`, `locals`, `synthExprIds`, and `synthMethIdx`.
+ * `close(self)` releases owned collections idempotently via `closed`.
+ *
+ * Scope and Limitations:
+ * - Single-threaded transient lowering state owned by `CompWriter.packFile`.
+ * - `synthExprIds` stores 1-based `AstFile` expression pool IDs instead of raw
+ *   C AST pointers.
+ *
+ * Example:
+ * ```vex
+ * Overseer ov = Overseer();
+ * MirProgram mir = MirProgram();
+ * AstFile f = AstFile("Main.vex", "class Main {}");
+ * CompUnit u = CompUnit();
+ * CompLowerer lo = CompLowerer(ov, mir, false, f, 0, u);
+ * CompLowerer.close(lo);
+ * deconstruct(lo);
+ * ```
+ *
+ * @field ov                  borrowed program overseer
+ * @field mir                 borrowed Doctor MIR proof program (valid when `hasMir`)
+ * @field hasMir              true when `mir` holds Doctor proof results
+ * @field file                borrowed `AstFile` currently being compacted
+ * @field fileIdx             program file table index matching `file`
+ * @field unit                borrowed destination `CompUnit`
+ * @field regTypes            owned virtual register type table for active method
+ * @field instrs              owned bytecode instruction list for active method
+ * @field instrLines          owned parallel 1-based line numbers for `instrs`
+ * @field instrCols           owned parallel 1-based column numbers for `instrs`
+ * @field curLine             current 1-based source line during emission
+ * @field curCol              current 1-based source column during emission
+ * @field locals              owned scoped local-to-register binding stack
+ * @field nextLabel           monotonic label ID counter for active method
+ * @field breakLabel          active enclosing loop/switch `break` target label
+ * @field continueLabel       active enclosing loop `continue` target label
+ * @field breakLocalDepth     saved `locals` length for enclosing loop or switch
+ * @field continueLocalDepth  saved `locals` length for enclosing loop
+ * @field methodTouchesSecure true if active method references `secure`/`transient`
+ * @field methodCaps          accumulated `VexcFormat.CAP_*` bits for active method
+ * @field synthExprIds        1-based expression IDs for discovered lambdas/empty blocks
+ * @field synthMethIdx        assigned `CompUnit.methods` indices for `synthExprIds`
+ * @field tmpFldOffset        scratch byte offset populated by `CompLowerUtil.loadFieldInfo`
+ * @field tmpFldSize          scratch byte size populated by `CompLowerUtil.loadFieldInfo`
+ * @field tmpFldIsHandle      scratch handle flag populated by `CompLowerUtil.loadFieldInfo`
+ * @field tmpEnumVal          scratch enum value populated by `CompLowerUtil.findEnumVariant`
+ * @field closed              idempotency guard for `close(self)`
+ */
+class CompLowerer {
+    struct {
+        Overseer ov,
+        MirProgram mir,
+        bool hasMir,
+        AstFile file,
+        u32 fileIdx,
+        CompUnit unit,
+        ArrayList<CompRegType> regTypes,
+        ArrayList<CompInstr> instrs,
+        ArrayList<u32> instrLines,
+        ArrayList<u16> instrCols,
+        u32 curLine,
+        u32 curCol,
+        ArrayList<CompLocal> locals,
+        u16 nextLabel,
+        u16 breakLabel,
+        u16 continueLabel,
+        bytes breakLocalDepth,
+        bytes continueLocalDepth,
+        bool methodTouchesSecure,
+        u64 methodCaps,
+        ArrayList<u32> synthExprIds,
+        ArrayList<u32> synthMethIdx,
+        u32 tmpFldOffset,
+        u32 tmpFldSize,
+        bool tmpFldIsHandle,
+        i64 tmpEnumVal,
+        bool closed
+    }
+
+    /**
+     * Constructs lowering state for compacting `file` into `unit`.
+     *
+     * @param ov      borrowed program overseer
+     * @param mir     borrowed MIR program (ignored when `hasMir` is false)
+     * @param hasMir  true when `mir` carries Doctor proof verdicts
+     * @param file    borrowed source `AstFile`
+     * @param fileIdx program file table index of `file`
+     * @param unit    borrowed destination `CompUnit`
+     */
+    construct(Overseer ov, MirProgram mir, bool hasMir, AstFile file, u32 fileIdx, CompUnit unit) {
+        self.ov = ov;
+        self.mir = mir;
+        self.hasMir = hasMir;
+        self.file = file;
+        self.fileIdx = fileIdx;
+        self.unit = unit;
+        ArrayList<CompRegType> rts = ArrayList();
+        ArrayList<CompInstr> ins = ArrayList();
+        ArrayList<u32> lines = ArrayList();
+        ArrayList<u16> cols = ArrayList();
+        ArrayList<CompLocal> locs = ArrayList();
+        ArrayList<u32> sids = ArrayList();
+        ArrayList<u32> smids = ArrayList();
+        self.regTypes = rts;
+        self.instrs = ins;
+        self.instrLines = lines;
+        self.instrCols = cols;
+        self.curLine = 0;
+        self.curCol = 0;
+        self.locals = locs;
+        self.nextLabel = 1;
+        self.breakLabel = 0;
+        self.continueLabel = 0;
+        self.breakLocalDepth = 0;
+        self.continueLocalDepth = 0;
+        self.methodTouchesSecure = false;
+        self.methodCaps = 0;
+        self.synthExprIds = sids;
+        self.synthMethIdx = smids;
+        self.tmpFldOffset = 0;
+        self.tmpFldSize = 8;
+        self.tmpFldIsHandle = false;
+        self.tmpEnumVal = 0;
+        self.closed = false;
+    }
+
+    /**
+     * Clears per-method lowering buffers and resets cursors for the next method.
+     *
+     * @param self       lowerer handle
+     * @param touchesSec initial secure-touching flag from method signature
+     * @param mCaps      initial `VexcFormat.CAP_*` capability mask
+     */
+    fn resetMethod(self, bool touchesSec, u64 mCaps) {
+        bytes rc = ArrayList.len(self.regTypes);
+        for (bytes i = 0; i < rc; i++) {
+            CompRegType rt = (CompRegType) ArrayList.get(self.regTypes, i);
+            deconstruct(rt);
+        }
+        ArrayList.clear(self.regTypes);
+        bytes ic = ArrayList.len(self.instrs);
+        for (bytes i = 0; i < ic; i++) {
+            CompInstr ins = (CompInstr) ArrayList.get(self.instrs, i);
+            deconstruct(ins);
+        }
+        ArrayList.clear(self.instrs);
+        ArrayList.clear(self.instrLines);
+        ArrayList.clear(self.instrCols);
+        CompLowerer.truncateLocals(self, 0);
+        self.curLine = 0;
+        self.curCol = 0;
+        self.nextLabel = 1;
+        self.breakLabel = 0;
+        self.continueLabel = 0;
+        self.breakLocalDepth = 0;
+        self.continueLocalDepth = 0;
+        self.methodTouchesSecure = touchesSec;
+        self.methodCaps = mCaps;
+    }
+
+    /**
+     * Pops and deconstructs local bindings down to `savedCount`.
+     *
+     * @param self       lowerer handle
+     * @param savedCount target length of `locals`
+     */
+    fn truncateLocals(self, bytes savedCount) {
+        while (ArrayList.len(self.locals) > savedCount) {
+            CompLocal loc = (CompLocal) ArrayList.pop(self.locals);
+            deconstruct(loc);
+        }
+    }
+
+    /**
+     * Transfers ownership of the active method's register, instruction, and
+     * line/column lists into `cm` and installs fresh empty lists on `self`.
+     *
+     * @param self lowerer handle
+     * @param cm   target `CompMethod` receiving the lowered method buffers
+     */
+    fn takeMethodBuffers(self, CompMethod cm) {
+        ArrayList<CompRegType> oldRt = cm.regTypes;
+        ArrayList<CompInstr> oldIn = cm.instrs;
+        ArrayList<u32> oldLn = cm.instrLines;
+        ArrayList<u16> oldCl = cm.instrCols;
+        cm.regTypes = self.regTypes;
+        cm.instrs = self.instrs;
+        cm.instrLines = self.instrLines;
+        cm.instrCols = self.instrCols;
+        ArrayList.close(oldRt);
+        deconstruct(oldRt);
+        ArrayList.close(oldIn);
+        deconstruct(oldIn);
+        ArrayList.close(oldLn);
+        deconstruct(oldLn);
+        ArrayList.close(oldCl);
+        deconstruct(oldCl);
+        ArrayList<CompRegType> nextRt = ArrayList();
+        ArrayList<CompInstr> nextIn = ArrayList();
+        ArrayList<u32> nextLn = ArrayList();
+        ArrayList<u16> nextCl = ArrayList();
+        self.regTypes = nextRt;
+        self.instrs = nextIn;
+        self.instrLines = nextLn;
+        self.instrCols = nextCl;
+        CompLowerer.truncateLocals(self, 0);
+    }
+
+    /**
+     * Releases all owned scratch buffers idempotently without closing borrowed
+     * `ov`, `mir`, `file`, or `unit` handles.
+     *
+     * @param self lowerer handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        CompLowerer.resetMethod(self, false, 0);
+        ArrayList.close(self.regTypes);
+        deconstruct(self.regTypes);
+        ArrayList.close(self.instrs);
+        deconstruct(self.instrs);
+        ArrayList.close(self.instrLines);
+        deconstruct(self.instrLines);
+        ArrayList.close(self.instrCols);
+        deconstruct(self.instrCols);
+        ArrayList.close(self.locals);
+        deconstruct(self.locals);
+        ArrayList.close(self.synthExprIds);
+        deconstruct(self.synthExprIds);
+        ArrayList.close(self.synthMethIdx);
+        deconstruct(self.synthMethIdx);
+    }
+}

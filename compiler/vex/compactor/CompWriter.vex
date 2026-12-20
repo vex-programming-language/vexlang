@@ -1,0 +1,1224 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.compactor
+
+#import compiler.vex.ast.AstAnnotUse
+#import compiler.vex.ast.AstExpr
+#import compiler.vex.ast.AstExternBlock
+#import compiler.vex.ast.AstField
+#import compiler.vex.ast.AstFile
+#import compiler.vex.ast.AstImport
+#import compiler.vex.ast.AstKinds
+#import compiler.vex.ast.AstMethod
+#import compiler.vex.ast.AstModVar
+#import compiler.vex.ast.AstParam
+#import compiler.vex.ast.AstParamDecl
+#import compiler.vex.ast.AstParamVariant
+#import compiler.vex.compactor.CompAnnotEntry
+#import compiler.vex.compactor.CompDep
+#import compiler.vex.compactor.CompField
+#import compiler.vex.compactor.CompInstr
+#import compiler.vex.compactor.CompLocal
+#import compiler.vex.compactor.CompLowerStmt
+#import compiler.vex.compactor.CompLowerUtil
+#import compiler.vex.compactor.CompLowerer
+#import compiler.vex.compactor.CompMethod
+#import compiler.vex.compactor.CompModVar
+#import compiler.vex.compactor.CompNameEntry
+#import compiler.vex.compactor.CompParam
+#import compiler.vex.compactor.CompRegType
+#import compiler.vex.compactor.CompShader
+#import compiler.vex.compactor.CompUnit
+#import compiler.vex.compactor.VexcFormat
+#import compiler.vex.base.BinWriter
+#import compiler.vex.base.FnvHash
+#import compiler.vex.diag.DiagBag
+#import compiler.vex.diag.SourceSpan
+#import compiler.vex.mir.MirCheckOp
+#import compiler.vex.mir.MirKinds
+#import compiler.vex.mir.MirMethod
+#import compiler.vex.mir.MirProgram
+#import compiler.vex.overseer.AnnotPolicy
+#import compiler.vex.overseer.Overseer
+#import compiler.vex.substrate.FieldLayout
+#import compiler.vex.substrate.StructLayout
+#import compiler.vex.substrate.Substrate
+#import vex.io.File
+#import vex.lang.String
+#import vex.re.StringBuilder
+#import vex.structures.ArrayList
+
+/**
+ * Compacts checked `AstFile` units into `.vexc` v0.2 bytecode (`CompUnit`) and
+ * serializes them to binary buffers or disk files.
+ *
+ * How it works: mirrors `vex_compactor_pack_file`,
+ * `vex_compactor_write_bytes`, `vex_compactor_write_file`, and
+ * `vex_compactor_set_allow_gpu_shell_out` from
+ * `language/compiler/c23/compactor/compactor_write.c`. Collects dependencies,
+ * computes 64-bit struct/field layouts via `Substrate`, lowers all methods and
+ * synthetic lambdas/empty blocks through `CompLowerStmt`/`CompLowerExpr`,
+ * records Doctor proof counts via `MirProgram`, retains `VEXC`/`RUNTIME`
+ * annotations into `ANNT`, computes the exact FNV-1a 64-bit ABI hash, and
+ * emits header, deps, names, fields, modVars, shaders, methods, `DOCS`, RLE
+ * `LINE`, and `ANNT` sections via `BinWriter`.
+ *
+ * Memory, Ownership & `#hotcode`: stateless packer/serializer class (no
+ * `struct {}`). `packFile` transfers constructed entries into `out` and closes
+ * its internal `CompLowerer`. `writeFile` closes and deconstructs its temporary
+ * `BinWriter`.
+ *
+ * Scope and Limitations:
+ * - `core.*` lacks a subprocess-spawn primitive, so `setAllowGpuShellOut`
+ *   always returns `false` and `glslangValidator` SPIR-V compilation is not
+ *   executed (MSL and GLSL 450 shader sources are still emitted completely via
+ *   `GpuEmitter.emitShaderSource`).
+ * - `writeBytes` writes to a caller-owned `BinWriter` (zero raw out-pointers).
+ *
+ * Example:
+ * ```vex
+ * bool prev = CompWriter.setAllowGpuShellOut(false);
+ * CompUnit u = CompUnit();
+ * BinWriter bw = BinWriter(256);
+ * bool ok = CompWriter.writeBytes(u, bw);
+ * BinWriter.close(bw);
+ * deconstruct(bw);
+ * CompUnit.close(u);
+ * deconstruct(u);
+ * ```
+ *
+ * @see compiler.vex.compactor.CompReader
+ * @see compiler.vex.compactor.CompLowerStmt
+ * @see compiler.vex.compactor.CompLowerExpr
+ */
+class CompWriter {
+    /**
+     * Controls external GPU tool shell-out (`glslangValidator`).
+     *
+     * Because `core.*` has no subprocess-spawn primitive, external tool
+     * invocation is disabled in pure Vex and this method always returns `false`.
+     *
+     * @param allow requested shell-out flag (retained for C23 API parity)
+     * @return previous setting (`false`)
+     */
+    bool setAllowGpuShellOut(bool allow) {
+        if (allow) {
+            return false;
+        }
+        return false;
+    }
+
+    /**
+     * Folds a 16-bit unsigned integer into a 64-bit FNV-1a hash in little-endian order.
+     *
+     * @param h running hash state
+     * @param v 16-bit value to fold
+     * @return updated 64-bit hash state
+     */
+    private u64 fnvU16(u64 h, u16 v) {
+        u64 r = FnvHash.fnv1a64Update(h, (u8) (v & 0xFF));
+        return FnvHash.fnv1a64Update(r, (u8) ((v >> 8) & 0xFF));
+    }
+
+    /**
+     * Folds a 32-bit unsigned integer into a 64-bit FNV-1a hash in little-endian order.
+     *
+     * @param h running hash state
+     * @param v 32-bit value to fold
+     * @return updated 64-bit hash state
+     */
+    private u64 fnvU32(u64 h, u32 v) {
+        u64 r = FnvHash.fnv1a64Update(h, (u8) (v & 0xFF));
+        r = FnvHash.fnv1a64Update(r, (u8) ((v >> 8) & 0xFF));
+        r = FnvHash.fnv1a64Update(r, (u8) ((v >> 16) & 0xFF));
+        return FnvHash.fnv1a64Update(r, (u8) ((v >> 24) & 0xFF));
+    }
+
+    /**
+     * Folds a 64-bit unsigned integer into a 64-bit FNV-1a hash in little-endian order.
+     *
+     * @param h running hash state
+     * @param v 64-bit value to fold
+     * @return updated 64-bit hash state
+     */
+    private u64 fnvU64(u64 h, u64 v) {
+        u64 r = h;
+        for (u32 i = 0; i < 8; i++) {
+            u32 sh = i * 8;
+            r = FnvHash.fnv1a64Update(r, (u8) ((v >> sh) & 0xFF));
+        }
+        return r;
+    }
+
+    /**
+     * Folds a length-prefixed UTF-8 string into a 64-bit FNV-1a hash matching `VexComp_fnvStr`.
+     *
+     * @param h running hash state
+     * @param s string to fold
+     * @return updated 64-bit hash state
+     */
+    private u64 fnvStr(u64 h, string s) {
+        u64 r = fnvU32(h, (u32) (s.len & 0xFFFFFFFF));
+        for (bytes i = 0; i < s.len; i++) {
+            r = FnvHash.fnv1a64Update(r, (u8) s[i]);
+        }
+        return r;
+    }
+
+    /**
+     * Builds the C symbol prefix `<pkg_with_underscores>_<className>`.
+     *
+     * @param pkg     dotted package name
+     * @param clsName unqualified class name
+     * @return emitted C symbol prefix
+     */
+    private string buildSymbolPrefix(string pkg, string clsName) {
+        if (pkg.len == 0) {
+            return clsName;
+        }
+        StringBuilder sb = StringBuilder(pkg.len + clsName.len + 1);
+        for (bytes i = 0; i < pkg.len; i++) {
+            u8 b = (u8) pkg[i];
+            if (b == 46) {
+                StringBuilder.appendChar(sb, (utf8) '_');
+            } else {
+                StringBuilder.appendChar(sb, (utf8) b);
+            }
+        }
+        StringBuilder.appendChar(sb, (utf8) '_');
+        StringBuilder.append(sb, clsName);
+        string out = StringBuilder.toString(sb);
+        deconstruct(sb);
+        return out;
+    }
+
+    /**
+     * Stringifies an annotation argument expression for retention in `ANNT`.
+     *
+     * @param f     enclosing `AstFile`
+     * @param argId 1-based argument expression pool ID
+     * @return string representation (`""` if absent)
+     */
+    private string stringifyAnnotArg(AstFile f, u32 argId) {
+        if (!AstFile.hasExpr(f, argId)) {
+            return "";
+        }
+        AstExpr arg = AstFile.exprAt(f, argId);
+        if (arg.kind == AstKinds.EXPR_STRING) {
+            return CompLowerUtil.stripQuotes(arg.lit);
+        }
+        if (arg.kind == AstKinds.EXPR_BOOL) {
+            return arg.boolVal ? "true" : "false";
+        }
+        if (arg.kind == AstKinds.EXPR_NULL) {
+            return "null";
+        }
+        if (arg.lit.len > 0) {
+            return arg.lit;
+        }
+        return "";
+    }
+
+    /**
+     * Reports whether `unit.annots` already contains a matching class annotation.
+     *
+     * @param unit      compacted unit
+     * @param name      annotation identifier
+     * @param ownerName optional owner class name
+     * @return true when already present on target `(0, 0)`
+     */
+    private bool hasClassAnnot(CompUnit unit, string name, string ownerName) {
+        bytes n = ArrayList.len(unit.annots);
+        for (bytes i = 0; i < n; i++) {
+            CompAnnotEntry ae = (CompAnnotEntry) ArrayList.get(unit.annots, i);
+            if (ae.targetKind != 0 || ae.targetIdx != 0) {
+                continue;
+            }
+            if (!String.equals(CompUnit.nameText(unit, ae.nameIdx), name)) {
+                continue;
+            }
+            if (ownerName.len == 0 || ae.ownerNameIdx == 65535) {
+                return true;
+            }
+            if (String.equals(CompUnit.nameText(unit, ae.ownerNameIdx), ownerName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Resolves and appends a single retained annotation use into `lo.unit.annots`.
+     *
+     * @param lo            active lowerer state
+     * @param targetKind    target kind tag (`0`=class, `1`=field, `2`=method)
+     * @param targetIdx     target index within class
+     * @param ctxFileIdx    program file index of the file where `use` appears
+     * @param ctxFile       `AstFile` owning `use` argument expression pool
+     * @param use           annotation use AST record
+     * @param onlyInherited true when collecting inherited superclass annotations
+     */
+    private fn collectAnnotUse(CompLowerer lo, u8 targetKind, u16 targetIdx, i32 ctxFileIdx, AstFile ctxFile, AstAnnotUse use, bool onlyInherited) {
+        if (Overseer.isAnnotationAmbiguous(lo.ov, ctxFileIdx, use.owner, use.name)) {
+            return;
+        }
+        i32 declOwnerIdx = Overseer.findAnnotationOwnerIdx(lo.ov, ctxFileIdx, use.owner, use.name);
+        i32 itemIdx = Overseer.findAnnotationItemIdx(lo.ov, ctxFileIdx, use.owner, use.name);
+        if (declOwnerIdx < 0 || itemIdx < 0) {
+            return;
+        }
+        if (!Overseer.hasAnnotPolicy(lo.ov, (u32) declOwnerIdx, (u32) itemIdx)) {
+            return;
+        }
+        AnnotPolicy pol = Overseer.getAnnotPolicy(lo.ov, (u32) declOwnerIdx, (u32) itemIdx);
+        if (pol.retention < AstKinds.ANNOT_RET_VEXC) {
+            return;
+        }
+        if (onlyInherited && !pol.inherited) {
+            return;
+        }
+        string effOwner = use.owner;
+        if (effOwner.len == 0 && (bytes) declOwnerIdx < Overseer.fileCount(lo.ov)) {
+            AstFile dof = Overseer.fileAt(lo.ov, (bytes) declOwnerIdx);
+            effOwner = dof.className;
+        }
+        if (onlyInherited && hasClassAnnot(lo.unit, use.name, effOwner)) {
+            return;
+        }
+        u16 nameIdx = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, use.name, 0, 0, 0);
+        u16 ownerIdx = 65535;
+        if (effOwner.len > 0) {
+            ownerIdx = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, effOwner, 0, 0, 0);
+        }
+        CompAnnotEntry ae = CompAnnotEntry(targetKind, targetIdx, pol.retention, nameIdx, ownerIdx);
+        bytes argc = ArrayList.len(use.argExprIds);
+        for (bytes k = 0; k < argc; k++) {
+            u32 aid = (u32) ArrayList.get(use.argExprIds, k);
+            string s = stringifyAnnotArg(ctxFile, aid);
+            u16 sIdx = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, s, 0, 0, 0);
+            ArrayList.add(ae.argStrIdx, sIdx);
+        }
+        ArrayList.add(lo.unit.annots, ae);
+    }
+
+    /**
+     * Populates Doctor proof counts and `CFN_PROVED_SAFE` on `cm` from `mir`.
+     *
+     * @param mir     Doctor MIR program
+     * @param hasMir  true when `mir` holds proof results
+     * @param fileIdx program file index
+     * @param methIdx method index inside file
+     * @param cm      compacted method receiving counts and flag
+     */
+    private fn applyMethodProofs(MirProgram mir, bool hasMir, u32 fileIdx, u32 methIdx, CompMethod cm) {
+        cm.checkCount = 0;
+        cm.provedSafeCount = 0;
+        if (!hasMir) {
+            return;
+        }
+        bytes mc = MirProgram.methodCount(mir);
+        for (bytes i = 0; i < mc; i++) {
+            MirMethod mm = MirProgram.methodAt(mir, i);
+            if (mm.fileIdx == fileIdx && mm.methodIdx == methIdx) {
+                bytes cc = ArrayList.len(mm.checks);
+                u16 total = (cc > 65535) ? 65535 : (u16) (cc & 0xFFFF);
+                u16 safe = 0;
+                for (bytes c = 0; c < cc; c++) {
+                    MirCheckOp op = (MirCheckOp) ArrayList.get(mm.checks, c);
+                    if (op.proof == MirKinds.PROOF_SAFE && safe < 65535) {
+                        safe = safe + 1;
+                    }
+                }
+                cm.checkCount = total;
+                cm.provedSafeCount = safe;
+                if (safe == total) {
+                    cm.flags = cm.flags | VexcFormat.CFN_PROVED_SAFE;
+                }
+                return;
+            }
+        }
+    }
+
+    /**
+     * Counts run-length-encoded `(pc, line, col)` spans for a method body.
+     *
+     * @param cm compacted method record
+     * @return number of RLE line spans
+     */
+    private u32 countLineSpans(CompMethod cm) {
+        bytes ic = ArrayList.len(cm.instrs);
+        if (ic == 0 || ArrayList.len(cm.instrLines) < ic || ArrayList.len(cm.instrCols) < ic) {
+            return 0;
+        }
+        u32 prevL = (u32) ArrayList.get(cm.instrLines, 0);
+        u16 prevC = (u16) ArrayList.get(cm.instrCols, 0);
+        u32 spans = 1;
+        for (bytes pc = 1; pc < ic; pc++) {
+            u32 cl = (u32) ArrayList.get(cm.instrLines, pc);
+            u16 cc = (u16) ArrayList.get(cm.instrCols, pc);
+            if (cl != prevL || cc != prevC) {
+                prevL = cl;
+                prevC = cc;
+                spans = spans + 1;
+            }
+        }
+        return spans;
+    }
+
+    /**
+     * Packs a checked `AstFile` at `fileIdx` into `out` (header, deps, names,
+     * struct layout, fields, modVars, shaders, methods, synthetic lambdas,
+     * docs, line info, retained annotations, and 64-bit ABI hash).
+     *
+     * @param ov      populated program overseer
+     * @param mir     Doctor MIR proof program (ignored when `hasMir` is false)
+     * @param hasMir  true when `mir` carries Doctor proof verdicts
+     * @param fileIdx index of the target class inside `ov`
+     * @param out     destination `CompUnit` to populate
+     * @return true on success, false if `fileIdx` is out of range
+     */
+    bool packFile(Overseer ov, MirProgram mir, bool hasMir, u32 fileIdx, CompUnit out) {
+        if ((bytes) fileIdx >= Overseer.fileCount(ov)) {
+            return false;
+        }
+        AstFile f = Overseer.fileAt(ov, (bytes) fileIdx);
+        out.versionMajor = VexcFormat.COMP_VERSION_MAJOR;
+        out.versionMinor = VexcFormat.COMP_VERSION_MINOR;
+        out.className = f.className;
+        out.packageName = f.packageName;
+        out.symbolPrefix = buildSymbolPrefix(f.packageName, f.className);
+        out.sourceFilename = f.filename;
+
+        u32 uflags = 0;
+        if (f.hasStruct) {
+            uflags = uflags | VexcFormat.CUNIT_HAS_STRUCT;
+        }
+        if (f.isScalar) {
+            uflags = uflags | VexcFormat.CUNIT_IS_SCALAR;
+        }
+        if (f.isFinal) {
+            uflags = uflags | VexcFormat.CUNIT_IS_FINAL;
+        }
+        if (f.isAbstract) {
+            uflags = uflags | VexcFormat.CUNIT_IS_ABSTRACT;
+        }
+        if (f.isPrimitive) {
+            uflags = uflags | VexcFormat.CUNIT_IS_PRIMITIVE;
+        }
+        if (f.inheritsStruct) {
+            uflags = uflags | VexcFormat.CUNIT_INHERITS_STRUCT;
+        }
+        if (f.isCloseable) {
+            uflags = uflags | VexcFormat.CUNIT_IS_CLOSEABLE;
+        }
+        if (f.isDocument) {
+            uflags = uflags | VexcFormat.CUNIT_IS_DOCUMENT;
+        }
+        out.flags = uflags;
+        out.packageDoc = f.packageDoc;
+        out.classDoc = f.docComment;
+        bool hasAnyDoc = (f.packageDoc.len > 0 || f.docComment.len > 0);
+
+        CompLowerer lo = CompLowerer(ov, mir, hasMir, f, fileIdx, out);
+        if (f.parentName.len > 0) {
+            out.parentTypeIdx = CompLowerUtil.internType(lo, f.parentName);
+        }
+        u64 unitCaps = f.isDiscrete ? VexcFormat.CAP_GPU : VexcFormat.CAP_NONE;
+
+        bytes impCount = ArrayList.len(f.imports);
+        for (bytes i = 0; i < impCount; i++) {
+            AstImport imp = (AstImport) ArrayList.get(f.imports, i);
+            if (!imp.isExtern) {
+                continue;
+            }
+            u8 dk = imp.isVexc ? VexcFormat.CDEP_VEXC : VexcFormat.CDEP_FOREIGN;
+            string pref = "";
+            if (imp.isVexc) {
+                i32 icIdx = Overseer.findClassIdx(ov, imp.externAlias);
+                if (icIdx >= 0 && (bytes) icIdx < Overseer.fileCount(ov)) {
+                    AstFile ic = Overseer.fileAt(ov, (bytes) icIdx);
+                    pref = (ic.vexcSymbolPrefix.len > 0) ? ic.vexcSymbolPrefix : ic.className;
+                }
+            }
+            CompDep d = CompDep(dk, imp.path, imp.externAlias, pref);
+            ArrayList.add(out.deps, d);
+        }
+        bytes extCount = ArrayList.len(f.externs);
+        for (bytes i = 0; i < extCount; i++) {
+            AstExternBlock blk = (AstExternBlock) ArrayList.get(f.externs, i);
+            if (blk.header.len == 0) {
+                continue;
+            }
+            unitCaps = unitCaps | CompLowerUtil.capsForExternHeader(blk.header);
+            CompDep d = CompDep(VexcFormat.CDEP_FOREIGN, blk.header, "", "");
+            ArrayList.add(out.deps, d);
+        }
+
+        StructLayout lay = Substrate.computeClassLayout(ov, (i32) fileIdx);
+        out.structSize = (u32) (lay.sizeBytes & 0xFFFFFFFF);
+        out.structAlign = (u16) (lay.alignBytes & 0xFFFF);
+        out.structPadding = (u16) (lay.paddingBytes & 0xFFFF);
+
+        bytes fldCount = ArrayList.len(f.fields);
+        bytes layCount = ArrayList.len(lay.fields);
+        for (bytes i = 0; i < fldCount; i++) {
+            AstField af = (AstField) ArrayList.get(f.fields, i);
+            u16 tyIdx = CompLowerUtil.internType(lo, af.typeName);
+            u8 nf = af.isSlice ? 1 : 0;
+            u16 nmIdx = CompLowerUtil.internName(lo, VexcFormat.CNAME_FIELD, af.name, nf, tyIdx, 0);
+            u16 ff = 0;
+            if (af.isSlice) {
+                ff = ff | VexcFormat.CFLD_SLICE;
+            }
+            if (af.isPrivate) {
+                ff = ff | VexcFormat.CFLD_PRIVATE;
+            }
+            if (af.isFinal) {
+                ff = ff | VexcFormat.CFLD_FINAL;
+            }
+            if (af.isInternal) {
+                ff = ff | VexcFormat.CFLD_INTERNAL;
+            }
+            if (af.isAtomic) {
+                ff = ff | VexcFormat.CFLD_ATOMIC;
+            }
+            if (af.isFnField) {
+                ff = ff | VexcFormat.CFLD_FN;
+            }
+            u32 fOff = 0;
+            u32 fSz = CompLowerUtil.typeByteSize(ov, af.typeName);
+            u16 fAl = 0;
+            u32 fArr = 0;
+            if (i < layCount) {
+                FieldLayout fl = (FieldLayout) ArrayList.get(lay.fields, i);
+                fOff = (u32) (fl.offsetBytes & 0xFFFFFFFF);
+                fSz = (u32) (fl.sizeBytes & 0xFFFFFFFF);
+                fAl = (u16) (fl.alignBytes & 0xFFFF);
+                fArr = fl.arrayLen;
+            }
+            CompField cf = CompField(nmIdx, tyIdx, ff, fOff, fSz, fAl, fArr);
+            cf.isSlice = af.isSlice;
+            cf.isPrivate = af.isPrivate;
+            cf.isFinal = af.isFinal;
+            cf.docComment = af.docComment;
+            if (af.docComment.len > 0) {
+                hasAnyDoc = true;
+            }
+            ArrayList.add(out.fields, cf);
+        }
+        StructLayout.close(lay);
+        deconstruct(lay);
+
+        bytes mvCount = ArrayList.len(f.modVars);
+        for (bytes i = 0; i < mvCount; i++) {
+            AstModVar mv = (AstModVar) ArrayList.get(f.modVars, i);
+            u16 mflags = 0;
+            if (mv.isSlice) {
+                mflags = mflags | VexcFormat.CFLD_SLICE;
+            }
+            if (mv.isFinal) {
+                mflags = mflags | VexcFormat.CFLD_FINAL;
+            }
+            if (mv.isAtomic) {
+                mflags = mflags | VexcFormat.CFLD_ATOMIC;
+            }
+            u16 mvNm = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, mv.name, 0, 0, 0);
+            u16 mvTy = CompLowerUtil.internType(lo, mv.typeName);
+            i64 mvImm = CompLowerUtil.evalConstInit(f, mv.initExprId);
+            CompModVar cmv = CompModVar(mvNm, mvTy, mflags, mvImm);
+            ArrayList.add(out.modVars, cmv);
+        }
+
+        bytes methCount = ArrayList.len(f.methods);
+        for (bytes m = 0; m < methCount; m++) {
+            AstMethod am = (AstMethod) ArrayList.get(f.methods, m);
+            if (am.isExtern || am.isIntrinsic || am.isAbstract) {
+                continue;
+            }
+            bytes bc = ArrayList.len(am.bodyStmtIds);
+            for (bytes s = 0; s < bc; s++) {
+                u32 sid = (u32) ArrayList.get(am.bodyStmtIds, s);
+                CompLowerUtil.collectLambdasStmt(lo, sid, (u32) (methCount & 0xFFFFFFFF));
+            }
+        }
+
+        for (bytes m = 0; m < methCount; m++) {
+            AstMethod meth = (AstMethod) ArrayList.get(f.methods, m);
+            string retTyStr = CompLowerUtil.unwrapArrayTypeName(meth.returnType, meth.returnGenericArgs, meth.returnIsSlice);
+            bool retIsSlice = CompLowerUtil.unwrapArrayIsSlice(meth.returnType, meth.returnGenericArgs, meth.returnIsSlice);
+            u16 retTyIdx = CompLowerUtil.internType(lo, retTyStr);
+            string packedMethName = meth.name;
+            if (!meth.isExtern && ArrayList.len(meth.params) >= 1) {
+                AstParam p0 = (AstParam) ArrayList.get(meth.params, 0);
+                i32 mOwner = CompLowerUtil.resolveParamOwnerIdx(ov, fileIdx, p0);
+                i32 mDecl = CompLowerUtil.resolveParamDeclIdx(ov, fileIdx, p0);
+                i32 mVar = CompLowerUtil.resolveParamVariantIdx(ov, fileIdx, p0);
+                if (mOwner >= 0 && mDecl >= 0 && mVar >= 0 && (bytes) mOwner < Overseer.fileCount(ov)) {
+                    AstFile mof = Overseer.fileAt(ov, (bytes) mOwner);
+                    if ((bytes) mDecl < ArrayList.len(mof.paramDecls)) {
+                        AstParamDecl mpd = (AstParamDecl) ArrayList.get(mof.paramDecls, (bytes) mDecl);
+                        if ((bytes) mVar < ArrayList.len(mpd.variants)) {
+                            AstParamVariant mpv = (AstParamVariant) ArrayList.get(mpd.variants, (bytes) mVar);
+                            packedMethName = CompLowerUtil.mangleVariantMethod(meth.name, mpv.name);
+                        }
+                    }
+                }
+            }
+            u8 mnKind = meth.isExtern ? VexcFormat.CNAME_EXTERN_FN : VexcFormat.CNAME_FN;
+            u8 mnFlags = retIsSlice ? 1 : 0;
+            u16 pCnt16 = (u16) (ArrayList.len(meth.params) & 0xFFFF);
+            u16 nmIdx = CompLowerUtil.internName(lo, mnKind, packedMethName, mnFlags, retTyIdx, pCnt16);
+            u8 retFlags = retIsSlice ? VexcFormat.CREG_SLICE : 0;
+            u32 mflags = 0;
+            if (meth.isPrivate) {
+                mflags = mflags | VexcFormat.CFN_PRIVATE;
+            }
+            if (meth.isInternal) {
+                mflags = mflags | VexcFormat.CFN_INTERNAL;
+            }
+            if (meth.isExtern) {
+                mflags = mflags | VexcFormat.CFN_EXTERN;
+            }
+            if (meth.isConstruct) {
+                mflags = mflags | VexcFormat.CFN_CONSTRUCT;
+            }
+            if (meth.isDeconstruct) {
+                mflags = mflags | VexcFormat.CFN_DECONSTRUCT;
+            }
+            if (meth.isAbstract) {
+                mflags = mflags | VexcFormat.CFN_ABSTRACT;
+            }
+            if (meth.isVariadic) {
+                mflags = mflags | VexcFormat.CFN_VARIADIC;
+            }
+            if (meth.hasSelf) {
+                mflags = mflags | VexcFormat.CFN_HAS_SELF;
+            }
+            if (meth.isHotcode || meth.isDiscrete) {
+                mflags = mflags | VexcFormat.CFN_NO_ALLOC;
+            }
+            if (meth.isDiscrete) {
+                mflags = mflags | VexcFormat.CFN_DISCRETE;
+            }
+            if (meth.isIntrinsic) {
+                mflags = mflags | VexcFormat.CFN_INTRINSIC;
+            }
+            if (meth.isExport) {
+                mflags = mflags | VexcFormat.CFN_EXPORT;
+            }
+
+            CompMethod cm = CompMethod(nmIdx, retTyIdx, retFlags, mflags);
+            cm.docComment = meth.docComment;
+            if (meth.docComment.len > 0) {
+                hasAnyDoc = true;
+            }
+            applyMethodProofs(mir, hasMir, fileIdx, (u32) m, cm);
+            if (meth.externAlias.len > 0) {
+                cm.externAliasIdx = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, meth.externAlias, 0, 0, 0);
+            }
+
+            bool touchesSec = CompLowerUtil.typeTouchesSecure(meth.returnType);
+            bool needImplicitSelf = false;
+            if (meth.isConstruct && !f.isScalar && !f.isPrimitive) {
+                if (ArrayList.len(meth.params) == 0) {
+                    needImplicitSelf = true;
+                } else {
+                    AstParam firstP = (AstParam) ArrayList.get(meth.params, 0);
+                    needImplicitSelf = !firstP.isSelf;
+                }
+            }
+            if (needImplicitSelf) {
+                u16 sNm = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, "self", 0, 0, 0);
+                u16 sTy = CompLowerUtil.internType(lo, f.className);
+                CompParam sp = CompParam(sNm, sTy, VexcFormat.CPARAM_SELF);
+                ArrayList.add(cm.params, sp);
+            }
+            bytes pc = ArrayList.len(meth.params);
+            for (bytes p = 0; p < pc; p++) {
+                AstParam ap = (AstParam) ArrayList.get(meth.params, p);
+                bool isVar = ap.isVariadic;
+                bool isFnP = ap.isFnParam;
+                string pty = ap.typeName;
+                if (isFnP) {
+                    pty = "u64";
+                } else if (ap.isSelf) {
+                    pty = f.className;
+                } else if (isVar && ap.typeName.len == 0) {
+                    pty = "string";
+                }
+                bool pIsSlice = isFnP ? false : (ap.isSlice || isVar);
+                if (!isFnP && !ap.isSelf) {
+                    string unP = CompLowerUtil.unwrapArrayTypeName(pty, ap.genericArgs, pIsSlice);
+                    pIsSlice = CompLowerUtil.unwrapArrayIsSlice(pty, ap.genericArgs, pIsSlice);
+                    pty = unP;
+                }
+                u8 pflags = 0;
+                if (pIsSlice) {
+                    pflags = pflags | VexcFormat.CPARAM_SLICE;
+                }
+                if (ap.isSelf) {
+                    pflags = pflags | VexcFormat.CPARAM_SELF;
+                }
+                if (isVar) {
+                    pflags = pflags | VexcFormat.CPARAM_VARIADIC;
+                }
+                if (ap.isBounded) {
+                    pflags = pflags | VexcFormat.CPARAM_BOUNDED;
+                }
+                if (CompLowerUtil.isSecureType(pty)) {
+                    pflags = pflags | VexcFormat.CPARAM_SECURE;
+                    touchesSec = true;
+                }
+                if (CompLowerUtil.isTransientType(pty)) {
+                    pflags = pflags | VexcFormat.CPARAM_TRANSIENT;
+                    touchesSec = true;
+                }
+                u16 pNm = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, ap.name, 0, 0, 0);
+                u16 pTyIdx = CompLowerUtil.internType(lo, pty);
+                CompParam cp = CompParam(pNm, pTyIdx, pflags);
+                cp.isSlice = pIsSlice;
+                cp.isSelf = ap.isSelf;
+                ArrayList.add(cm.params, cp);
+            }
+
+            u64 mCaps = meth.isDiscrete ? VexcFormat.CAP_GPU : VexcFormat.CAP_NONE;
+            if (!meth.isExtern && !meth.isIntrinsic && !meth.isAbstract) {
+                CompLowerer.resetMethod(lo, touchesSec, mCaps);
+                bytes cpc = ArrayList.len(cm.params);
+                for (bytes p = 0; p < cpc; p++) {
+                    CompParam cp = (CompParam) ArrayList.get(cm.params, p);
+                    u8 rfl = 0;
+                    if ((cp.flags & VexcFormat.CPARAM_SECURE) != 0) {
+                        rfl = rfl | VexcFormat.CREG_SECURE;
+                    }
+                    if ((cp.flags & VexcFormat.CPARAM_TRANSIENT) != 0) {
+                        rfl = rfl | VexcFormat.CREG_TRANSIENT;
+                    }
+                    bool pSl = cp.isSlice || ((cp.flags & VexcFormat.CPARAM_VARIADIC) != 0);
+                    u16 elemTy = pSl ? cp.typeIdx : 0;
+                    u16 preg = CompLowerUtil.allocRegEx(lo, cp.typeIdx, elemTy, rfl, pSl);
+                    string pname = CompUnit.nameText(out, cp.nameIdx);
+                    CompLowerUtil.pushLocalEx(lo, pname, preg, cp.typeIdx, elemTy, rfl, pSl);
+                    bytes lc = ArrayList.len(lo.locals);
+                    bool isImpSelf = needImplicitSelf && p == 0;
+                    if (!isImpSelf && lc > 0) {
+                        bytes astIdx = needImplicitSelf ? (p - 1) : p;
+                        if (astIdx < pc) {
+                            AstParam ap = (AstParam) ArrayList.get(meth.params, astIdx);
+                            CompLocal loc = (CompLocal) ArrayList.get(lo.locals, lc - 1);
+                            if (ap.isFnParam) {
+                                loc.isFnVar = true;
+                                loc.fnRetTypeIdx = (ap.fnReturnType.len > 0) ? CompLowerUtil.internType(lo, ap.fnReturnType) : CompLowerUtil.internType(lo, "void");
+                            } else {
+                                i32 ppO = CompLowerUtil.resolveParamOwnerIdx(ov, fileIdx, ap);
+                                i32 ppD = CompLowerUtil.resolveParamDeclIdx(ov, fileIdx, ap);
+                                i32 ppV = CompLowerUtil.resolveParamVariantIdx(ov, fileIdx, ap);
+                                if (ppO >= 0 && ppD >= 0 && ppV >= 0 && (bytes) ppO < Overseer.fileCount(ov)) {
+                                    AstFile pof = Overseer.fileAt(ov, (bytes) ppO);
+                                    if ((bytes) ppD < ArrayList.len(pof.paramDecls)) {
+                                        AstParamDecl ppd = (AstParamDecl) ArrayList.get(pof.paramDecls, (bytes) ppD);
+                                        if ((bytes) ppV < ArrayList.len(ppd.variants)) {
+                                            AstParamVariant ppv = (AstParamVariant) ArrayList.get(ppd.variants, (bytes) ppV);
+                                            loc.paramDeclName = ppd.name;
+                                            loc.paramVariant = ppv.name;
+                                        }
+                                    }
+                                } else if (!ap.isSlice && Overseer.findParamDeclIdx(ov, (i32) fileIdx, ap.typeName) >= 0) {
+                                    loc.paramDeclName = ap.typeName;
+                                }
+                            }
+                        }
+                    }
+                }
+                CompLowerStmt.lowerStmts(lo, meth.bodyStmtIds, retTyIdx);
+                bytes ic = ArrayList.len(lo.instrs);
+                bool needRetVoid = (ic == 0);
+                if (!needRetVoid) {
+                    CompInstr lastIns = (CompInstr) ArrayList.get(lo.instrs, ic - 1);
+                    if (lastIns.op != VexcFormat.OP_RET && lastIns.op != VexcFormat.OP_RET_VOID && lastIns.op != VexcFormat.OP_TRAP) {
+                        needRetVoid = true;
+                    }
+                }
+                if (needRetVoid) {
+                    CompInstr rv = CompInstr(VexcFormat.OP_RET_VOID, 0, 0, 0, 0, 0, 0, 0);
+                    CompLowerUtil.emit(lo, rv);
+                }
+                touchesSec = lo.methodTouchesSecure;
+                mCaps = lo.methodCaps;
+                CompLowerer.takeMethodBuffers(lo, cm);
+                if (ArrayList.len(cm.instrs) > 0) {
+                    out.flags = out.flags | VexcFormat.CUNIT_HAS_LINES;
+                }
+            }
+            if (touchesSec) {
+                cm.flags = cm.flags | VexcFormat.CFN_SCRUB_FRAME;
+            }
+            cm.requiredCaps = mCaps;
+            unitCaps = unitCaps | mCaps;
+            ArrayList.add(out.methods, cm);
+        }
+
+        bytes synthCount = ArrayList.len(lo.synthExprIds);
+        for (bytes si = 0; si < synthCount; si++) {
+            u32 seId = (u32) ArrayList.get(lo.synthExprIds, si);
+            if (!AstFile.hasExpr(f, seId)) {
+                continue;
+            }
+            AstExpr se = AstFile.exprAt(f, seId);
+            StringBuilder nSb = StringBuilder(24);
+            if (se.kind == AstKinds.EXPR_EMPTY_BLOCK) {
+                StringBuilder.append(nSb, "__empty_");
+                StringBuilder.appendU64(nSb, (u64) si);
+            } else {
+                StringBuilder.append(nSb, "__lambda_");
+                StringBuilder.appendU64(nSb, (u64) se.lambdaId);
+            }
+            string sName = StringBuilder.toString(nSb);
+            deconstruct(nSb);
+            string sRet = (se.kind == AstKinds.EXPR_LAMBDA && se.returnType.len > 0) ? se.returnType : "void";
+            bool sRetSlice = (se.kind == AstKinds.EXPR_LAMBDA) ? se.returnIsSlice : false;
+            u16 sRetTyIdx = CompLowerUtil.internType(lo, sRet);
+            u16 sParamCount = (se.kind == AstKinds.EXPR_LAMBDA) ? (u16) (ArrayList.len(se.params) & 0xFFFF) : 0;
+            u8 snFlags = sRetSlice ? 1 : 0;
+            u16 sNmIdx = CompLowerUtil.internName(lo, VexcFormat.CNAME_FN, sName, snFlags, sRetTyIdx, sParamCount);
+            u8 sRetFlags = sRetSlice ? VexcFormat.CREG_SLICE : 0;
+            CompMethod cm = CompMethod(sNmIdx, sRetTyIdx, sRetFlags, VexcFormat.CFN_LAMBDA);
+
+            CompLowerer.resetMethod(lo, false, VexcFormat.CAP_NONE);
+            if (se.kind == AstKinds.EXPR_LAMBDA) {
+                bytes lpc = ArrayList.len(se.params);
+                for (bytes p = 0; p < lpc; p++) {
+                    AstParam lp = (AstParam) ArrayList.get(se.params, p);
+                    bool isFnP = lp.isFnParam;
+                    string pty = isFnP ? "u64" : lp.typeName;
+                    bool pIsSlice = isFnP ? false : lp.isSlice;
+                    if (!isFnP) {
+                        string unP = CompLowerUtil.unwrapArrayTypeName(pty, lp.genericArgs, pIsSlice);
+                        pIsSlice = CompLowerUtil.unwrapArrayIsSlice(pty, lp.genericArgs, pIsSlice);
+                        pty = unP;
+                    }
+                    u8 pflags = pIsSlice ? VexcFormat.CPARAM_SLICE : 0;
+                    u16 pNm = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, lp.name, 0, 0, 0);
+                    u16 pTy = CompLowerUtil.internType(lo, pty);
+                    CompParam cp = CompParam(pNm, pTy, pflags);
+                    cp.isSlice = pIsSlice;
+                    ArrayList.add(cm.params, cp);
+                    u16 elemTy = pIsSlice ? pTy : 0;
+                    u16 preg = CompLowerUtil.allocRegEx(lo, pTy, elemTy, 0, pIsSlice);
+                    CompLowerUtil.pushLocalEx(lo, lp.name, preg, pTy, elemTy, 0, pIsSlice);
+                    if (isFnP && ArrayList.len(lo.locals) > 0) {
+                        CompLocal loc = (CompLocal) ArrayList.get(lo.locals, ArrayList.len(lo.locals) - 1);
+                        loc.isFnVar = true;
+                        loc.fnRetTypeIdx = (lp.fnReturnType.len > 0) ? CompLowerUtil.internType(lo, lp.fnReturnType) : CompLowerUtil.internType(lo, "void");
+                    }
+                }
+                CompLowerStmt.lowerStmts(lo, se.bodyStmtIds, sRetTyIdx);
+            }
+            bytes ic = ArrayList.len(lo.instrs);
+            bool needRetVoid = (ic == 0);
+            if (!needRetVoid) {
+                CompInstr lastIns = (CompInstr) ArrayList.get(lo.instrs, ic - 1);
+                if (lastIns.op != VexcFormat.OP_RET && lastIns.op != VexcFormat.OP_RET_VOID && lastIns.op != VexcFormat.OP_TRAP) {
+                    needRetVoid = true;
+                }
+            }
+            if (needRetVoid) {
+                CompInstr rv = CompInstr(VexcFormat.OP_RET_VOID, 0, 0, 0, 0, 0, 0, 0);
+                CompLowerUtil.emit(lo, rv);
+            }
+            cm.requiredCaps = lo.methodCaps;
+            unitCaps = unitCaps | lo.methodCaps;
+            CompLowerer.takeMethodBuffers(lo, cm);
+            if (ArrayList.len(cm.instrs) > 0) {
+                out.flags = out.flags | VexcFormat.CUNIT_HAS_LINES;
+            }
+            ArrayList.add(out.methods, cm);
+        }
+
+        out.requiredCaps = unitCaps;
+        if (hasAnyDoc) {
+            out.flags = out.flags | VexcFormat.CUNIT_HAS_DOCS;
+        }
+
+        bytes ac = ArrayList.len(f.annots);
+        for (bytes a = 0; a < ac; a++) {
+            AstAnnotUse au = (AstAnnotUse) ArrayList.get(f.annots, a);
+            collectAnnotUse(lo, 0, 0, (i32) fileIdx, f, au, false);
+        }
+        if (f.parentName.len > 0) {
+            string pName = f.parentName;
+            u32 pDepth = 0;
+            while (pName.len > 0 && pDepth < 64) {
+                i32 pfIdx = Overseer.findClassIdx(ov, pName);
+                if (pfIdx < 0 || (bytes) pfIdx >= Overseer.fileCount(ov)) {
+                    break;
+                }
+                AstFile pf = Overseer.fileAt(ov, (bytes) pfIdx);
+                bytes pac = ArrayList.len(pf.annots);
+                for (bytes a = 0; a < pac; a++) {
+                    AstAnnotUse pau = (AstAnnotUse) ArrayList.get(pf.annots, a);
+                    collectAnnotUse(lo, 0, 0, pfIdx, pf, pau, true);
+                }
+                pName = pf.parentName;
+                pDepth = pDepth + 1;
+            }
+        }
+        for (bytes i = 0; i < fldCount; i++) {
+            AstField af = (AstField) ArrayList.get(f.fields, i);
+            bytes fac = ArrayList.len(af.annots);
+            for (bytes a = 0; a < fac; a++) {
+                AstAnnotUse fau = (AstAnnotUse) ArrayList.get(af.annots, a);
+                collectAnnotUse(lo, 1, (u16) (i & 0xFFFF), (i32) fileIdx, f, fau, false);
+            }
+        }
+        for (bytes m = 0; m < methCount; m++) {
+            AstMethod am = (AstMethod) ArrayList.get(f.methods, m);
+            bytes mac = ArrayList.len(am.annots);
+            for (bytes a = 0; a < mac; a++) {
+                AstAnnotUse mau = (AstAnnotUse) ArrayList.get(am.annots, a);
+                collectAnnotUse(lo, 2, (u16) (m & 0xFFFF), (i32) fileIdx, f, mau, false);
+            }
+        }
+        if (ArrayList.len(out.annots) > 0) {
+            out.flags = out.flags | VexcFormat.CUNIT_HAS_ANNT;
+        }
+
+        u64 h = 0xCBF29CE484222325;
+        h = fnvStr(h, out.className);
+        h = fnvStr(h, out.packageName);
+        h = fnvU64(h, out.requiredCaps);
+        h = fnvU32(h, out.structSize);
+        h = fnvU16(h, out.structAlign);
+        bytes outFc = ArrayList.len(out.fields);
+        for (bytes i = 0; i < outFc; i++) {
+            CompField cf = (CompField) ArrayList.get(out.fields, i);
+            h = fnvStr(h, CompUnit.nameText(out, cf.nameIdx));
+            h = fnvStr(h, CompUnit.nameText(out, cf.typeIdx));
+            h = fnvU32(h, cf.offsetBytes);
+            h = fnvU32(h, cf.sizeBytes);
+        }
+        bytes outMc = ArrayList.len(out.methods);
+        for (bytes m = 0; m < outMc; m++) {
+            CompMethod cm = (CompMethod) ArrayList.get(out.methods, m);
+            if ((cm.flags & VexcFormat.CFN_PRIVATE) != 0) {
+                continue;
+            }
+            h = fnvStr(h, CompUnit.nameText(out, cm.nameIdx));
+            h = fnvStr(h, CompUnit.nameText(out, cm.retTypeIdx));
+            bytes cpc = ArrayList.len(cm.params);
+            for (bytes p = 0; p < cpc; p++) {
+                CompParam cp = (CompParam) ArrayList.get(cm.params, p);
+                h = fnvStr(h, CompUnit.nameText(out, cp.typeIdx));
+            }
+        }
+        out.abiHash = h;
+        CompLowerer.close(lo);
+        deconstruct(lo);
+        return true;
+    }
+
+    /**
+     * Serializes `unit` into the little-endian `.vexc` v0.2 binary format
+     * inside `out`.
+     *
+     * @param unit compacted unit to serialize
+     * @param out  destination `BinWriter` buffer
+     * @return true on success
+     */
+    bool writeBytes(CompUnit unit, BinWriter out) {
+        BinWriter.writeU8(out, VexcFormat.COMP_MAGIC_0);
+        BinWriter.writeU8(out, VexcFormat.COMP_MAGIC_1);
+        BinWriter.writeU8(out, VexcFormat.COMP_MAGIC_2);
+        BinWriter.writeU8(out, VexcFormat.COMP_MAGIC_3);
+        BinWriter.writeU16(out, unit.versionMajor);
+        BinWriter.writeU16(out, unit.versionMinor);
+        BinWriter.writeU32(out, unit.flags);
+        BinWriter.writeU64(out, unit.abiHash);
+        BinWriter.writeU64(out, unit.requiredCaps);
+        BinWriter.writeU32(out, unit.structSize);
+        BinWriter.writeU16(out, unit.structAlign);
+        BinWriter.writeU16(out, unit.structPadding);
+        BinWriter.writeU16(out, unit.parentTypeIdx);
+        BinWriter.writeLenPrefixedStr(out, unit.className);
+        BinWriter.writeLenPrefixedStr(out, unit.packageName);
+        BinWriter.writeLenPrefixedStr(out, unit.symbolPrefix);
+
+        bytes dc = ArrayList.len(unit.deps);
+        BinWriter.writeU32(out, (u32) (dc & 0xFFFFFFFF));
+        for (bytes i = 0; i < dc; i++) {
+            CompDep d = (CompDep) ArrayList.get(unit.deps, i);
+            BinWriter.writeU8(out, d.kind);
+            BinWriter.writeLenPrefixedStr(out, d.path);
+            BinWriter.writeLenPrefixedStr(out, d.alias);
+            BinWriter.writeLenPrefixedStr(out, d.targetPrefix);
+        }
+
+        bytes nc = ArrayList.len(unit.names);
+        BinWriter.writeU32(out, (u32) (nc & 0xFFFFFFFF));
+        for (bytes i = 0; i < nc; i++) {
+            CompNameEntry ne = (CompNameEntry) ArrayList.get(unit.names, i);
+            BinWriter.writeU8(out, ne.kind);
+            BinWriter.writeU8(out, ne.flags);
+            BinWriter.writeU16(out, ne.auxA);
+            BinWriter.writeU16(out, ne.auxB);
+            BinWriter.writeLenPrefixedStr(out, ne.text);
+        }
+
+        bytes fc = ArrayList.len(unit.fields);
+        BinWriter.writeU32(out, (u32) (fc & 0xFFFFFFFF));
+        for (bytes i = 0; i < fc; i++) {
+            CompField cf = (CompField) ArrayList.get(unit.fields, i);
+            u16 ff = cf.flags;
+            if (cf.isSlice) {
+                ff = ff | VexcFormat.CFLD_SLICE;
+            }
+            if (cf.isPrivate) {
+                ff = ff | VexcFormat.CFLD_PRIVATE;
+            }
+            if (cf.isFinal) {
+                ff = ff | VexcFormat.CFLD_FINAL;
+            }
+            BinWriter.writeU16(out, cf.nameIdx);
+            BinWriter.writeU16(out, cf.typeIdx);
+            BinWriter.writeU16(out, ff);
+            BinWriter.writeU32(out, cf.offsetBytes);
+            BinWriter.writeU32(out, cf.sizeBytes);
+            BinWriter.writeU16(out, cf.alignBytes);
+            BinWriter.writeU32(out, cf.arrayLen);
+        }
+
+        bytes mvc = ArrayList.len(unit.modVars);
+        BinWriter.writeU32(out, (u32) (mvc & 0xFFFFFFFF));
+        for (bytes i = 0; i < mvc; i++) {
+            CompModVar mv = (CompModVar) ArrayList.get(unit.modVars, i);
+            BinWriter.writeU16(out, mv.nameIdx);
+            BinWriter.writeU16(out, mv.typeIdx);
+            BinWriter.writeU16(out, mv.flags);
+            BinWriter.writeI64(out, mv.initImm);
+        }
+
+        bytes shc = ArrayList.len(unit.shaders);
+        BinWriter.writeU32(out, (u32) (shc & 0xFFFFFFFF));
+        for (bytes i = 0; i < shc; i++) {
+            CompShader sh = (CompShader) ArrayList.get(unit.shaders, i);
+            BinWriter.writeU16(out, sh.symNameIdx);
+            BinWriter.writeU16(out, sh.mslEntryIdx);
+            BinWriter.writeU16(out, sh.vkEntryIdx);
+            BinWriter.writeU8(out, sh.sliceBufCount);
+            BinWriter.writeU8(out, sh.hasUniforms);
+            BinWriter.writeU16(out, sh.uniformSizeBytes);
+            BinWriter.writeU32(out, sh.localX);
+            BinWriter.writeU32(out, sh.localY);
+            BinWriter.writeU32(out, sh.localZ);
+            BinWriter.writeLenPrefixedStr(out, sh.mslSrc);
+            BinWriter.writeLenPrefixedStr(out, sh.glslSrc);
+            BinWriter.writeU32(out, (u32) (sh.spvBytes.len & 0xFFFFFFFF));
+            if (sh.spvBytes.len > 0) {
+                BinWriter.writeBytes(out, sh.spvBytes);
+            }
+        }
+
+        bytes mc = ArrayList.len(unit.methods);
+        BinWriter.writeU32(out, (u32) (mc & 0xFFFFFFFF));
+        for (bytes m = 0; m < mc; m++) {
+            CompMethod cm = (CompMethod) ArrayList.get(unit.methods, m);
+            u8 rf = cm.retFlags;
+            if (cm.retIsSlice) {
+                rf = rf | VexcFormat.CREG_SLICE;
+            }
+            BinWriter.writeU16(out, cm.nameIdx);
+            BinWriter.writeU16(out, cm.retTypeIdx);
+            BinWriter.writeU8(out, rf);
+            BinWriter.writeU32(out, cm.flags);
+            BinWriter.writeU64(out, cm.requiredCaps);
+            BinWriter.writeU16(out, cm.checkCount);
+            BinWriter.writeU16(out, cm.provedSafeCount);
+            BinWriter.writeU16(out, cm.externAliasIdx);
+
+            bytes pc = ArrayList.len(cm.params);
+            BinWriter.writeU16(out, (u16) (pc & 0xFFFF));
+            for (bytes p = 0; p < pc; p++) {
+                CompParam cp = (CompParam) ArrayList.get(cm.params, p);
+                u8 pflags = cp.flags;
+                if (cp.isSlice) {
+                    pflags = pflags | VexcFormat.CPARAM_SLICE;
+                }
+                if (cp.isSelf) {
+                    pflags = pflags | VexcFormat.CPARAM_SELF;
+                }
+                BinWriter.writeU16(out, cp.nameIdx);
+                BinWriter.writeU16(out, cp.typeIdx);
+                BinWriter.writeU8(out, pflags);
+            }
+
+            bytes rc = ArrayList.len(cm.regTypes);
+            BinWriter.writeU16(out, (u16) (rc & 0xFFFF));
+            for (bytes r = 0; r < rc; r++) {
+                CompRegType rt = (CompRegType) ArrayList.get(cm.regTypes, r);
+                u8 rflags = rt.regFlags;
+                if (rt.isSlice) {
+                    rflags = rflags | VexcFormat.CREG_SLICE;
+                }
+                BinWriter.writeU16(out, rt.typeIdx);
+                BinWriter.writeU16(out, rt.elemTypeIdx);
+                BinWriter.writeU8(out, rflags);
+            }
+
+            bytes ic = ArrayList.len(cm.instrs);
+            BinWriter.writeU32(out, (u32) (ic & 0xFFFFFFFF));
+            for (bytes k = 0; k < ic; k++) {
+                CompInstr ins = (CompInstr) ArrayList.get(cm.instrs, k);
+                BinWriter.writeU8(out, ins.op);
+                BinWriter.writeU8(out, ins.flags);
+                BinWriter.writeU16(out, ins.dst);
+                BinWriter.writeU16(out, ins.a);
+                BinWriter.writeU16(out, ins.b);
+                BinWriter.writeU16(out, ins.c);
+                BinWriter.writeU16(out, ins.d);
+                BinWriter.writeI64(out, ins.imm);
+            }
+        }
+
+        if ((unit.flags & VexcFormat.CUNIT_HAS_DOCS) != 0) {
+            BinWriter.writeU8(out, 68);
+            BinWriter.writeU8(out, 79);
+            BinWriter.writeU8(out, 67);
+            BinWriter.writeU8(out, 83);
+            BinWriter.writeLenPrefixedStr(out, unit.packageDoc);
+            BinWriter.writeLenPrefixedStr(out, unit.classDoc);
+            BinWriter.writeU32(out, (u32) (fc & 0xFFFFFFFF));
+            for (bytes i = 0; i < fc; i++) {
+                CompField cf = (CompField) ArrayList.get(unit.fields, i);
+                BinWriter.writeLenPrefixedStr(out, cf.docComment);
+            }
+            BinWriter.writeU32(out, (u32) (mc & 0xFFFFFFFF));
+            for (bytes m = 0; m < mc; m++) {
+                CompMethod cm = (CompMethod) ArrayList.get(unit.methods, m);
+                BinWriter.writeLenPrefixedStr(out, cm.docComment);
+            }
+        }
+
+        if ((unit.flags & VexcFormat.CUNIT_HAS_LINES) != 0) {
+            BinWriter.writeU8(out, 76);
+            BinWriter.writeU8(out, 73);
+            BinWriter.writeU8(out, 78);
+            BinWriter.writeU8(out, 69);
+            bytes secBytes = 4 + unit.sourceFilename.len + 4;
+            for (bytes m = 0; m < mc; m++) {
+                CompMethod cm = (CompMethod) ArrayList.get(unit.methods, m);
+                u32 sp = countLineSpans(cm);
+                secBytes = secBytes + 4 + (bytes) sp * 10;
+            }
+            BinWriter.writeU32(out, (u32) (secBytes & 0xFFFFFFFF));
+            BinWriter.writeLenPrefixedStr(out, unit.sourceFilename);
+            BinWriter.writeU32(out, (u32) (mc & 0xFFFFFFFF));
+            for (bytes m = 0; m < mc; m++) {
+                CompMethod cm = (CompMethod) ArrayList.get(unit.methods, m);
+                u32 sp = countLineSpans(cm);
+                BinWriter.writeU32(out, sp);
+                if (sp > 0) {
+                    bytes ic = ArrayList.len(cm.instrs);
+                    u32 prevL = (u32) ArrayList.get(cm.instrLines, 0);
+                    u16 prevC = (u16) ArrayList.get(cm.instrCols, 0);
+                    BinWriter.writeU32(out, 0);
+                    BinWriter.writeU32(out, prevL);
+                    BinWriter.writeU16(out, prevC);
+                    for (bytes pc = 1; pc < ic; pc++) {
+                        u32 cl = (u32) ArrayList.get(cm.instrLines, pc);
+                        u16 cc = (u16) ArrayList.get(cm.instrCols, pc);
+                        if (cl != prevL || cc != prevC) {
+                            prevL = cl;
+                            prevC = cc;
+                            BinWriter.writeU32(out, (u32) (pc & 0xFFFFFFFF));
+                            BinWriter.writeU32(out, prevL);
+                            BinWriter.writeU16(out, prevC);
+                        }
+                    }
+                }
+            }
+        }
+
+        if ((unit.flags & VexcFormat.CUNIT_HAS_ANNT) != 0) {
+            BinWriter.writeU8(out, 65);
+            BinWriter.writeU8(out, 78);
+            BinWriter.writeU8(out, 78);
+            BinWriter.writeU8(out, 84);
+            bytes ac = ArrayList.len(unit.annots);
+            bytes secBytes = 4;
+            for (bytes i = 0; i < ac; i++) {
+                CompAnnotEntry ae = (CompAnnotEntry) ArrayList.get(unit.annots, i);
+                secBytes = secBytes + 10 + ArrayList.len(ae.argStrIdx) * 2;
+            }
+            BinWriter.writeU32(out, (u32) (secBytes & 0xFFFFFFFF));
+            BinWriter.writeU32(out, (u32) (ac & 0xFFFFFFFF));
+            for (bytes i = 0; i < ac; i++) {
+                CompAnnotEntry ae = (CompAnnotEntry) ArrayList.get(unit.annots, i);
+                bytes argc = ArrayList.len(ae.argStrIdx);
+                BinWriter.writeU8(out, ae.targetKind);
+                BinWriter.writeU16(out, ae.targetIdx);
+                BinWriter.writeU8(out, ae.retention);
+                BinWriter.writeU16(out, ae.nameIdx);
+                BinWriter.writeU16(out, ae.ownerNameIdx);
+                BinWriter.writeU16(out, (u16) (argc & 0xFFFF));
+                for (bytes k = 0; k < argc; k++) {
+                    BinWriter.writeU16(out, (u16) ArrayList.get(ae.argStrIdx, k));
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Serializes `unit` into a binary `.vexc` v0.2 file at `outPath`.
+     *
+     * @param unit    compacted unit to serialize
+     * @param outPath destination `.vexc` file path
+     * @param diags   diagnostic collector for write failures
+     * @return true when serialized and written completely
+     */
+    bool writeFile(CompUnit unit, string outPath, DiagBag diags) {
+        BinWriter bw = BinWriter(1024);
+        bool okSer = writeBytes(unit, bw);
+        if (!okSer) {
+            BinWriter.close(bw);
+            deconstruct(bw);
+            SourceSpan sp = SourceSpan.none();
+            DiagBag.error(diags, "COMP-001", "COMPACTOR", sp, "failed to serialize unit");
+            deconstruct(sp);
+            return false;
+        }
+        u8[] data = BinWriter.asSlice(bw);
+        bool okWrite = File.writeAllBytes(outPath, data);
+        BinWriter.close(bw);
+        deconstruct(bw);
+        if (!okWrite) {
+            SourceSpan sp = SourceSpan.none();
+            StringBuilder msg = StringBuilder(outPath.len + 32);
+            StringBuilder.append(msg, "cannot write '");
+            StringBuilder.append(msg, outPath);
+            StringBuilder.appendChar(msg, (utf8) 39);
+            string m = StringBuilder.toString(msg);
+            deconstruct(msg);
+            DiagBag.error(diags, "COMP-002", "COMPACTOR", sp, m);
+            deconstruct(sp);
+            return false;
+        }
+        return true;
+    }
+}

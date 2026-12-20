@@ -1,0 +1,408 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.compactor
+
+#import compiler.vex.compactor.CompDep
+#import compiler.vex.compactor.CompNameEntry
+#import compiler.vex.compactor.CompUnit
+#import compiler.vex.compactor.VexcFormat
+#import vex.lang.String
+#import vex.re.StringBuilder
+#import vex.structures.ArrayList
+
+/**
+ * Cross-target dynamic-import table emitter for `#extern` shared libraries.
+ *
+ * Use `DynImportEmitter` when lowering a `CompUnit`'s `VEXC_DEP_FOREIGN`
+ * dynamic libraries (`*.dylib`, `*.so`, `*.so.<N>`, `*.dll`, `*.framework`,
+ * `*.framework/<Name>`) and `CNAME_EXTERN_FN` symbol imports into native
+ * executable dynamic-linking tables without emitting C `#include` directives.
+ *
+ * How it works: extracts dynamic-library dependencies and external C symbol
+ * names from `CompUnit`, then serializes target-native binary tables into a
+ * caller-owned `ArrayList<u8>` byte buffer:
+ * - macOS Mach-O (`emitMachOLoadCommands`, `emitMachODyldBindOpcodes`):
+ *   emits 8-byte-aligned `LC_LOAD_DYLIB` (`0x0000000C`) load commands with
+ *   canonical dyld install names (`/usr/lib/...`, `/System/Library/Frameworks/...`)
+ *   and dyld bind opcode streams (`SET_DYLIB_ORDINAL_IMM`,
+ *   `SET_SYMBOL_TRAILING_FLAGS_IMM`, `SET_TYPE_IMM`, `DO_BIND`, `DONE`).
+ * - Linux ELF64 (`emitElfDynamicTables`): emits `.dynstr` string table,
+ *   `DT_NEEDED` (`d_tag = 1`) `Elf64_Dyn` entries terminated by `DT_NULL`,
+ *   and `Elf64_Sym` undefined `STB_GLOBAL | STT_FUNC` entries for PLT/GOT
+ *   resolution.
+ * - Windows PE64 (`emitPeImportDirectory`): emits 20-byte
+ *   `IMAGE_IMPORT_DESCRIPTOR` records terminated by a zero sentinel plus
+ *   `IMAGE_IMPORT_BY_NAME` hint/name strings and 64-bit IAT thunk slots.
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`,
+ * never constructed). Each emitter returns a newly allocated `ArrayList<u8>`
+ * and closes/deconstructs all internal scratch lists before returning. Callers
+ * own the returned `ArrayList<u8>` and must call `ArrayList.close(...)` and
+ * `deconstruct(...)` when done. Not `#hotcode`-safe.
+ *
+ * Scope and Limitations:
+ * - Emits self-contained binary dynamic-import tables and load-command payloads
+ *   meant to be spliced into a Mach-O, ELF64, or PE64 image by the enclosing
+ *   object/executable writer; does not emit a standalone executable header by
+ *   itself.
+ * - `emitMachOLoadCommands` resolves bare `libSystem.B.dylib` and
+ *   `libobjc.A.dylib` to `/usr/lib/<name>` and bare `<Fw>.framework/<Fw>` to
+ *   `/System/Library/Frameworks/<Fw>.framework/<Fw>`.
+ * - PE64 import RVAs are computed relative to the caller-supplied `baseRva`
+ *   of the `.idata` section.
+ *
+ * Example:
+ * ```vex
+ * ArrayList<u8> loadCmds = DynImportEmitter.emitMachOLoadCommands(unit);
+ * ArrayList<u8> elfDyn = DynImportEmitter.emitElfDynamicTables(unit);
+ * ArrayList<u8> peIat = DynImportEmitter.emitPeImportDirectory(unit, 16384);
+ * ArrayList.close(loadCmds);
+ * deconstruct(loadCmds);
+ * ArrayList.close(elfDyn);
+ * deconstruct(elfDyn);
+ * ArrayList.close(peIat);
+ * deconstruct(peIat);
+ * ```
+ *
+ * @see compiler.vex.compactor.Arm64Emitter
+ * @see compiler.vex.compactor.CompUnit
+ */
+class DynImportEmitter {
+    #final u32 LC_LOAD_DYLIB = 12;
+    #final u32 DYLIB_CMD_HEADER_SIZE = 24;
+    #final u8 BIND_OPCODE_DONE = 0;
+    #final u8 BIND_OPCODE_SET_DYLIB_ORDINAL_IMM = 16;
+    #final u8 BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM = 64;
+    #final u8 BIND_OPCODE_SET_TYPE_IMM = 80;
+    #final u8 BIND_TYPE_POINTER = 1;
+    #final u8 BIND_OPCODE_DO_BIND = 144;
+    #final u64 ELF_DT_NULL = 0;
+    #final u64 ELF_DT_NEEDED = 1;
+    #final u8 ELF_ST_INFO_GLOBAL_FUNC = 18;
+
+    private fn appendU16Le(ArrayList<u8> out, u16 v) {
+        ArrayList.add(out, (u8) (v & 255));
+        ArrayList.add(out, (u8) ((v >> 8) & 255));
+    }
+
+    private fn appendU32Le(ArrayList<u8> out, u32 v) {
+        ArrayList.add(out, (u8) (v & 255));
+        ArrayList.add(out, (u8) ((v >> 8) & 255));
+        ArrayList.add(out, (u8) ((v >> 16) & 255));
+        ArrayList.add(out, (u8) ((v >> 24) & 255));
+    }
+
+    private fn appendU64Le(ArrayList<u8> out, u64 v) {
+        appendU32Le(out, (u32) (v & 4294967295));
+        appendU32Le(out, (u32) ((v >> 32) & 4294967295));
+    }
+
+    private fn appendCstr(ArrayList<u8> out, string s) {
+        for (bytes i = 0; i < s.len; i++) {
+            ArrayList.add(out, (u8) s[i]);
+        }
+        ArrayList.add(out, (u8) 0);
+    }
+
+    /**
+     * Reports whether `path` names a dynamic library target (`.dylib`, `.so`,
+     * `.so.<N>`, `.dll`, `.framework`, or `.framework/<Name>`).
+     *
+     * @param path `#extern` dependency path string
+     * @return true when `path` is a dynamic library rather than a C header
+     */
+    bool isDynamicLibPath(string path) {
+        if (path.len == 0) {
+            return false;
+        }
+        if (String.endsWith(path, ".dylib") || String.endsWith(path, ".so") ||
+            String.endsWith(path, ".dll") || String.endsWith(path, ".framework")) {
+            return true;
+        }
+        if (String.contains(path, ".framework/")) {
+            return true;
+        }
+        if (String.contains(path, ".so.")) {
+            for (bytes i = 0; i + 4 <= path.len; i++) {
+                if ((u8) path[i] == 46 && (u8) path[i + 1] == 115 &&
+                    (u8) path[i + 2] == 111 && (u8) path[i + 3] == 46) {
+                    bool ok = (i + 4 < path.len);
+                    for (bytes j = i + 4; j < path.len; j++) {
+                        u8 ch = (u8) path[j];
+                        if (!((ch >= 48 && ch <= 57) || ch == 46)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Canonicalizes a macOS `#extern` dylib or framework path into its Mach-O
+     * `LC_LOAD_DYLIB` install name.
+     *
+     * Maps bare `*.dylib` names to `/usr/lib/<name>` and bare
+     * `<Fw>.framework/<Fw>` names to `/System/Library/Frameworks/<Fw>.framework/<Fw>`.
+     *
+     * @param rawPath `#extern` dynamic library path from `CompDep`
+     * @return canonical Mach-O install name
+     */
+    string machOInstallName(string rawPath) {
+        if (String.contains(rawPath, ".framework/")) {
+            StringBuilder sb = StringBuilder(128);
+            StringBuilder.append(sb, "/System/Library/Frameworks/");
+            StringBuilder.append(sb, rawPath);
+            string res = StringBuilder.toString(sb);
+            deconstruct(sb);
+            return res;
+        }
+        if (String.endsWith(rawPath, ".dylib") && !String.contains(rawPath, "/")) {
+            StringBuilder sb = StringBuilder(128);
+            StringBuilder.append(sb, "/usr/lib/");
+            StringBuilder.append(sb, rawPath);
+            string res = StringBuilder.toString(sb);
+            deconstruct(sb);
+            return res;
+        }
+        return rawPath;
+    }
+
+    /**
+     * Emits Mach-O `LC_LOAD_DYLIB` load commands for every dynamic-library
+     * foreign dependency in `unit`.
+     *
+     * Each command is padded to an 8-byte boundary with `cmd = 0x0000000C`,
+     * `name.offset = 24`, `timestamp = 2`, `current_version = 0x00010000`,
+     * `compatibility_version = 0x00010000`, followed by the null-terminated
+     * canonical install name.
+     *
+     * @param unit compiled bytecode unit containing foreign library deps
+     * @return owned `ArrayList<u8>` payload of concatenated `LC_LOAD_DYLIB` commands
+     */
+    ArrayList<u8> emitMachOLoadCommands(CompUnit unit) {
+        ArrayList<u8> out = ArrayList<u8>();
+        bytes dc = ArrayList.len(unit.deps);
+        for (bytes i = 0; i < dc; i++) {
+            CompDep dep = (CompDep) ArrayList.get(unit.deps, i);
+            if (dep.kind != VexcFormat.DEP_FOREIGN || !isDynamicLibPath(dep.path)) {
+                continue;
+            }
+            string instName = machOInstallName(dep.path);
+            u32 rawLen = DYLIB_CMD_HEADER_SIZE + (u32) instName.len + 1;
+            u32 cmdSize = (rawLen + 7) & 4294967288;
+            appendU32Le(out, LC_LOAD_DYLIB);
+            appendU32Le(out, cmdSize);
+            appendU32Le(out, DYLIB_CMD_HEADER_SIZE);
+            appendU32Le(out, 2);
+            appendU32Le(out, 65536);
+            appendU32Le(out, 65536);
+            appendCstr(out, instName);
+            u32 pad = cmdSize - rawLen;
+            for (u32 p = 0; p < pad; p++) {
+                ArrayList.add(out, (u8) 0);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Emits a Mach-O dyld bind opcode stream for all `CNAME_EXTERN_FN` symbols
+     * in `unit`, binding each Mach-O `_<symbol>` entry as a pointer slot.
+     *
+     * @param unit         compiled bytecode unit containing extern symbol names
+     * @param dylibOrdinal 1-based `LC_LOAD_DYLIB` ordinal (`1..15`)
+     * @return owned `ArrayList<u8>` dyld bind bytecode stream terminated by `BIND_OPCODE_DONE`
+     */
+    ArrayList<u8> emitMachODyldBindOpcodes(CompUnit unit, u8 dylibOrdinal) {
+        ArrayList<u8> out = ArrayList<u8>();
+        u8 ord = (dylibOrdinal > 0 && dylibOrdinal < 16) ? dylibOrdinal : (u8) 1;
+        ArrayList.add(out, BIND_OPCODE_SET_DYLIB_ORDINAL_IMM | ord);
+        ArrayList.add(out, BIND_OPCODE_SET_TYPE_IMM | BIND_TYPE_POINTER);
+        bytes nc = ArrayList.len(unit.names);
+        for (bytes i = 0; i < nc; i++) {
+            CompNameEntry ne = (CompNameEntry) ArrayList.get(unit.names, i);
+            if (ne.kind != VexcFormat.CNAME_EXTERN_FN || ne.text.len == 0) {
+                continue;
+            }
+            ArrayList.add(out, BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM);
+            ArrayList.add(out, (u8) 95);
+            appendCstr(out, ne.text);
+            ArrayList.add(out, BIND_OPCODE_DO_BIND);
+        }
+        ArrayList.add(out, BIND_OPCODE_DONE);
+        return out;
+    }
+
+    /**
+     * Emits Linux ELF64 `.dynstr`, `.dynamic` (`DT_NEEDED` entries + `DT_NULL`),
+     * and `.dynsym` (`Elf64_Sym` undefined global function symbols) packed in
+     * deterministic order for PLT/GOT binding.
+     *
+     * @param unit compiled bytecode unit containing foreign SONAMEs and extern symbols
+     * @return owned `ArrayList<u8>` buffer containing packed ELF64 dynamic tables
+     */
+    ArrayList<u8> emitElfDynamicTables(CompUnit unit) {
+        ArrayList<u8> dynstr = ArrayList<u8>();
+        ArrayList<u8> dynamicSec = ArrayList<u8>();
+        ArrayList<u8> dynsym = ArrayList<u8>();
+        ArrayList.add(dynstr, (u8) 0);
+        for (u32 z = 0; z < 24; z++) {
+            ArrayList.add(dynsym, (u8) 0);
+        }
+        bytes dc = ArrayList.len(unit.deps);
+        for (bytes i = 0; i < dc; i++) {
+            CompDep dep = (CompDep) ArrayList.get(unit.deps, i);
+            if (dep.kind != VexcFormat.DEP_FOREIGN || !isDynamicLibPath(dep.path)) {
+                continue;
+            }
+            u64 strOff = (u64) ArrayList.len(dynstr);
+            appendCstr(dynstr, dep.path);
+            appendU64Le(dynamicSec, ELF_DT_NEEDED);
+            appendU64Le(dynamicSec, strOff);
+        }
+        appendU64Le(dynamicSec, ELF_DT_NULL);
+        appendU64Le(dynamicSec, 0);
+        bytes nc = ArrayList.len(unit.names);
+        for (bytes i = 0; i < nc; i++) {
+            CompNameEntry ne = (CompNameEntry) ArrayList.get(unit.names, i);
+            if (ne.kind != VexcFormat.CNAME_EXTERN_FN || ne.text.len == 0) {
+                continue;
+            }
+            u32 nameOff = (u32) ArrayList.len(dynstr);
+            appendCstr(dynstr, ne.text);
+            appendU32Le(dynsym, nameOff);
+            ArrayList.add(dynsym, ELF_ST_INFO_GLOBAL_FUNC);
+            ArrayList.add(dynsym, (u8) 0);
+            appendU16Le(dynsym, 0);
+            appendU64Le(dynsym, 0);
+            appendU64Le(dynsym, 0);
+        }
+        ArrayList<u8> out = ArrayList<u8>();
+        appendU32Le(out, (u32) ArrayList.len(dynstr));
+        appendU32Le(out, (u32) ArrayList.len(dynamicSec));
+        appendU32Le(out, (u32) ArrayList.len(dynsym));
+        bytes s1 = ArrayList.len(dynstr);
+        for (bytes i = 0; i < s1; i++) {
+            ArrayList.add(out, (u8) ArrayList.get(dynstr, i));
+        }
+        bytes s2 = ArrayList.len(dynamicSec);
+        for (bytes i = 0; i < s2; i++) {
+            ArrayList.add(out, (u8) ArrayList.get(dynamicSec, i));
+        }
+        bytes s3 = ArrayList.len(dynsym);
+        for (bytes i = 0; i < s3; i++) {
+            ArrayList.add(out, (u8) ArrayList.get(dynsym, i));
+        }
+        ArrayList.close(dynstr);
+        ArrayList.close(dynamicSec);
+        ArrayList.close(dynsym);
+        deconstruct(dynstr);
+        deconstruct(dynamicSec);
+        deconstruct(dynsym);
+        return out;
+    }
+
+    /**
+     * Emits a Windows PE64 `.idata` Import Directory Table (`IMAGE_IMPORT_DESCRIPTOR`
+     * array + zero sentinel), 64-bit IAT thunk slots, DLL name strings, and
+     * `IMAGE_IMPORT_BY_NAME` hint/name entries.
+     *
+     * @param unit    compiled bytecode unit containing foreign DLLs and extern symbols
+     * @param baseRva RVA where the `.idata` section will be mapped in the PE image
+     * @return owned `ArrayList<u8>` PE64 `.idata` payload
+     */
+    ArrayList<u8> emitPeImportDirectory(CompUnit unit, u32 baseRva) {
+        ArrayList<string> dlls = ArrayList<string>();
+        bytes dc = ArrayList.len(unit.deps);
+        for (bytes i = 0; i < dc; i++) {
+            CompDep dep = (CompDep) ArrayList.get(unit.deps, i);
+            if (dep.kind == VexcFormat.DEP_FOREIGN && isDynamicLibPath(dep.path)) {
+                ArrayList.add(dlls, dep.path);
+            }
+        }
+        ArrayList<string> syms = ArrayList<string>();
+        bytes nc = ArrayList.len(unit.names);
+        for (bytes i = 0; i < nc; i++) {
+            CompNameEntry ne = (CompNameEntry) ArrayList.get(unit.names, i);
+            if (ne.kind == VexcFormat.CNAME_EXTERN_FN && ne.text.len > 0) {
+                ArrayList.add(syms, ne.text);
+            }
+        }
+        bytes dllCount = ArrayList.len(dlls);
+        bytes symCount = ArrayList.len(syms);
+        u32 descTableBytes = (u32) (dllCount + 1) * 20;
+        u32 iatBytes = (u32) (symCount + 1) * 8;
+        u32 iatRva = baseRva + descTableBytes;
+        u32 stringsRva = iatRva + iatBytes;
+        ArrayList<u8> stringsBuf = ArrayList<u8>();
+        ArrayList<u32> dllNameRvas = ArrayList<u32>();
+        for (bytes i = 0; i < dllCount; i++) {
+            string dn = (string) ArrayList.get(dlls, i);
+            ArrayList.add(dllNameRvas, stringsRva + (u32) ArrayList.len(stringsBuf));
+            appendCstr(stringsBuf, dn);
+        }
+        ArrayList<u64> iatSlots = ArrayList<u64>();
+        for (bytes i = 0; i < symCount; i++) {
+            if ((ArrayList.len(stringsBuf) & 1) != 0) {
+                ArrayList.add(stringsBuf, (u8) 0);
+            }
+            u32 hintNameRva = stringsRva + (u32) ArrayList.len(stringsBuf);
+            ArrayList.add(iatSlots, (u64) hintNameRva);
+            appendU16Le(stringsBuf, 0);
+            appendCstr(stringsBuf, (string) ArrayList.get(syms, i));
+        }
+        ArrayList<u8> out = ArrayList<u8>();
+        for (bytes i = 0; i < dllCount; i++) {
+            u32 nrva = (u32) ArrayList.get(dllNameRvas, i);
+            appendU32Le(out, iatRva);
+            appendU32Le(out, 0);
+            appendU32Le(out, 0);
+            appendU32Le(out, nrva);
+            appendU32Le(out, iatRva);
+        }
+        for (u32 z = 0; z < 20; z++) {
+            ArrayList.add(out, (u8) 0);
+        }
+        for (bytes i = 0; i < symCount; i++) {
+            appendU64Le(out, (u64) ArrayList.get(iatSlots, i));
+        }
+        appendU64Le(out, 0);
+        bytes sbLen = ArrayList.len(stringsBuf);
+        for (bytes i = 0; i < sbLen; i++) {
+            ArrayList.add(out, (u8) ArrayList.get(stringsBuf, i));
+        }
+        ArrayList.close(dlls);
+        ArrayList.close(syms);
+        ArrayList.close(stringsBuf);
+        ArrayList.close(dllNameRvas);
+        ArrayList.close(iatSlots);
+        deconstruct(dlls);
+        deconstruct(syms);
+        deconstruct(stringsBuf);
+        deconstruct(dllNameRvas);
+        deconstruct(iatSlots);
+        return out;
+    }
+}

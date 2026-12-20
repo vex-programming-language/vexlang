@@ -1,0 +1,2038 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.compactor
+
+#import compiler.vex.ast.AstExpr
+#import compiler.vex.ast.AstField
+#import compiler.vex.ast.AstFile
+#import compiler.vex.ast.AstKinds
+#import compiler.vex.ast.AstMethod
+#import compiler.vex.ast.AstModVar
+#import compiler.vex.ast.AstParam
+#import compiler.vex.ast.AstParamDecl
+#import compiler.vex.ast.AstParamVariant
+#import compiler.vex.compactor.CompInstr
+#import compiler.vex.compactor.CompLocal
+#import compiler.vex.compactor.CompLowerUtil
+#import compiler.vex.compactor.CompLowerer
+#import compiler.vex.compactor.VexcFormat
+#import compiler.vex.instance.PrimTable
+#import compiler.vex.instance.TokenKind
+#import compiler.vex.mir.MirKinds
+#import compiler.vex.overseer.Overseer
+#import compiler.vex.substrate.StructLayout
+#import compiler.vex.substrate.Substrate
+#import vex.lang.String
+#import vex.structures.ArrayList
+
+/**
+ * Expression lowering pass translating all 21 `AstKinds.EXPR_*` node kinds into
+ * 3-address `.vexc` v0.2 register bytecode.
+ *
+ * How it works: mirrors `VexComp_lowerExpr`, `VexComp_lowerCallArgsWithVariadic`,
+ * `VexComp_tryLowerGpuMethod`, `VexComp_lowerIncDec`,
+ * `VexComp_emitScalarBitLaneFromRegs`, and `VexComp_lowerExprBody` from
+ * `language/compiler/c23/compactor/compactor_write.c`. Emits scalar bit-lane
+ * extraction/slicing via `OP_BIT_WINDOW` (`0x1D`), secure memory ops via
+ * `OP_SECURE_*`, capability calls via `OP_CALL_CAP`, GPU kernel binding via
+ * `OP_GPU_FROM_DISCRETE`, indirect calls via `OP_CALL_INDIRECT`, function
+ * references/lambdas via `OP_CONST_FN`, and Doctor proof flags via `MirProgram`.
+ *
+ * Memory, Ownership & `#hotcode`: stateless lowering helper class (no `struct {}`).
+ * All temporary `u16[]` argument buffers are explicitly deconstructed before
+ * returning. Emitted instructions and registers are owned by `CompLowerer`.
+ *
+ * Scope and Limitations:
+ * - Covers all 21 `AstKinds.EXPR_*` variants with zero skipped opcodes.
+ * - Matches `compactor_write.c` call argument limit (up to 16 fixed args;
+ *   arbitrary variadic pack counts via dynamic `u16[]` allocation).
+ *
+ * Example:
+ * ```vex
+ * u16 reg = CompLowerExpr.lowerExpr(lo, exprId, CompLowerUtil.NONE_U16);
+ * ```
+ *
+ * @see compiler.vex.compactor.CompLowerUtil
+ * @see compiler.vex.compactor.CompLowerStmt
+ */
+class CompLowerExpr {
+    /**
+     * Lowers expression `exprId` while saving and restoring source line/column.
+     *
+     * @param lo          active lowerer state
+     * @param exprId      1-based `AstFile` expression pool ID
+     * @param hintTypeIdx expected type index hint (`CompLowerUtil.NONE_U16` if none)
+     * @return virtual register holding the expression result
+     */
+    u16 lowerExpr(CompLowerer lo, u32 exprId, u16 hintTypeIdx) {
+        u32 prevLine = lo.curLine;
+        u32 prevCol = lo.curCol;
+        if (AstFile.hasExpr(lo.file, exprId)) {
+            AstExpr e = AstFile.exprAt(lo.file, exprId);
+            if (e.line > 0) {
+                lo.curLine = e.line;
+                lo.curCol = e.col;
+            }
+        }
+        u16 res = lowerExprBody(lo, exprId, hintTypeIdx);
+        lo.curLine = prevLine;
+        lo.curCol = prevCol;
+        return res;
+    }
+
+    /**
+     * Lowers call arguments, packing trailing variadic arguments into a slice,
+     * and emits `ARG` instructions starting at slot `0`.
+     *
+     * @param lo         active lowerer state
+     * @param callee     callee method AST (valid when `hasCallee` is true)
+     * @param hasCallee  true when `callee` is available for hint/variadic lookup
+     * @param hasSelf    true when `selfReg` must be passed as argument `0`
+     * @param selfReg    receiver virtual register when `hasSelf` is true
+     * @param exprArgIds list of 1-based argument expression IDs
+     * @return total number of `ARG` instructions emitted
+     */
+    u16 lowerCallArgsWithVariadic(CompLowerer lo, AstMethod callee, bool hasCallee, bool hasSelf, u16 selfReg, ArrayList<u32> exprArgIds) {
+        bool hasVarParam = false;
+        bytes varParamIdx = 0;
+        bytes exprArgCount = ArrayList.len(exprArgIds);
+        if (hasCallee && ArrayList.len(callee.params) > 0) {
+            bytes last = ArrayList.len(callee.params) - 1;
+            AstParam lp = (AstParam) ArrayList.get(callee.params, last);
+            if (lp.isVariadic) {
+                hasVarParam = true;
+                varParamIdx = last;
+            }
+        }
+
+        if (!hasVarParam) {
+            bytes maxArgs = hasSelf ? 15 : 16;
+            bytes argc = (exprArgCount < maxArgs) ? exprArgCount : maxArgs;
+            ArrayList<u16> argRegs = ArrayList();
+            for (bytes i = 0; i < argc; i++) {
+                u16 argHint = CompLowerUtil.NONE_U16;
+                if (hasCallee) {
+                    bytes pc = ArrayList.len(callee.params);
+                    bytes pIdx = i;
+                    if (hasSelf && pc > 0) {
+                        AstParam p0 = (AstParam) ArrayList.get(callee.params, 0);
+                        if (p0.isSelf) {
+                            pIdx = i + 1;
+                        }
+                    }
+                    if (pIdx < pc) {
+                        AstParam pm = (AstParam) ArrayList.get(callee.params, pIdx);
+                        if (!pm.isSlice && String.equals(pm.typeName, "range")) {
+                            argHint = CompLowerUtil.internType(lo, "range");
+                        }
+                    }
+                }
+                u32 aid = (u32) ArrayList.get(exprArgIds, i);
+                ArrayList.add(argRegs, lowerExpr(lo, aid, argHint));
+            }
+            bytes outIdx = 0;
+            if (hasSelf) {
+                CompInstr sa = CompInstr(VexcFormat.OP_ARG, 0, 0, selfReg, 0, 0, 0, 0);
+                CompLowerUtil.emit(lo, sa);
+                outIdx = 1;
+            }
+            bytes arLen = ArrayList.len(argRegs);
+            for (bytes i = 0; i < argc && i < arLen; i++) {
+                u16 slot = (u16) ((outIdx + i) & 0xFFFF);
+                u16 areg = (u16) ArrayList.get(argRegs, i);
+                CompInstr ains = CompInstr(VexcFormat.OP_ARG, 0, slot, areg, 0, 0, 0, 0);
+                CompLowerUtil.emit(lo, ains);
+            }
+            ArrayList.close(argRegs);
+            deconstruct(argRegs);
+            return (u16) ((outIdx + argc) & 0xFFFF);
+        }
+
+        bool calleeHasSelfParam = false;
+        if (ArrayList.len(callee.params) > 0) {
+            AstParam p0 = (AstParam) ArrayList.get(callee.params, 0);
+            calleeHasSelfParam = p0.isSelf;
+        }
+        bytes fixedUserCount = (hasSelf && calleeHasSelfParam && varParamIdx > 0) ? (varParamIdx - 1) : varParamIdx;
+        AstParam vp = (AstParam) ArrayList.get(callee.params, varParamIdx);
+        string vty = (vp.typeName.len > 0) ? vp.typeName : "string";
+        u16 vTyIdx = CompLowerUtil.internType(lo, vty);
+        u16 elemSz = (u16) (CompLowerUtil.typeByteSize(lo.ov, vty) & 0xFFFF);
+        u16 i64Ty = CompLowerUtil.internType(lo, "i64");
+
+        bytes maxFixed = hasSelf ? 14 : 15;
+        bytes emitFixed = (fixedUserCount < exprArgCount) ? fixedUserCount : exprArgCount;
+        if (emitFixed > maxFixed) {
+            emitFixed = maxFixed;
+        }
+        ArrayList<u16> fixedRegs = ArrayList();
+        for (bytes i = 0; i < emitFixed; i++) {
+            u32 aid = (u32) ArrayList.get(exprArgIds, i);
+            ArrayList.add(fixedRegs, lowerExpr(lo, aid, CompLowerUtil.NONE_U16));
+        }
+
+        bytes vcount = (exprArgCount > fixedUserCount) ? (exprArgCount - fixedUserCount) : 0;
+        u16 sliceReg = 0;
+        if (vcount == 0) {
+            sliceReg = CompLowerUtil.allocRegEx(lo, vTyIdx, vTyIdx, VexcFormat.CREG_SLICE, true);
+            CompInstr zn = CompInstr(VexcFormat.OP_CONST_NULL, 0, sliceReg, 0, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, zn);
+        } else {
+            bool passThrough = false;
+            u16 a0 = 0;
+            if (vcount == 1 && fixedUserCount < exprArgCount) {
+                u32 firstVarId = (u32) ArrayList.get(exprArgIds, fixedUserCount);
+                a0 = lowerExpr(lo, firstVarId, CompLowerUtil.NONE_U16);
+                if (CompLowerUtil.regIsSlice(lo, a0)) {
+                    string a0Ty = CompLowerUtil.regTypeName(lo, a0);
+                    if (String.equals(a0Ty, vty)) {
+                        sliceReg = a0;
+                        passThrough = true;
+                    }
+                }
+            }
+            if (!passThrough) {
+                ArrayList<u16> varRegs = ArrayList();
+                for (bytes k = 0; k < vcount; k++) {
+                    if (vcount == 1 && k == 0) {
+                        ArrayList.add(varRegs, a0);
+                    } else if (fixedUserCount + k < exprArgCount) {
+                        u32 vid = (u32) ArrayList.get(exprArgIds, fixedUserCount + k);
+                        ArrayList.add(varRegs, lowerExpr(lo, vid, CompLowerUtil.NONE_U16));
+                    }
+                }
+                u16 lenReg = CompLowerUtil.emitConstI64(lo, i64Ty, (i64) vcount);
+                sliceReg = CompLowerUtil.allocRegEx(lo, vTyIdx, vTyIdx, VexcFormat.CREG_SLICE, true);
+                CompInstr asl = CompInstr(VexcFormat.OP_ALLOC_SLICE, 0, sliceReg, vTyIdx, lenReg, elemSz, 0, 0);
+                CompLowerUtil.emit(lo, asl);
+                bytes vrLen = ArrayList.len(varRegs);
+                for (bytes k = 0; k < vcount && k < vrLen; k++) {
+                    u16 idxReg = CompLowerUtil.emitConstI64(lo, i64Ty, (i64) k);
+                    u16 vr = (u16) ArrayList.get(varRegs, k);
+                    CompInstr iset = CompInstr(VexcFormat.OP_INDEX_SET, VexcFormat.CIFLAG_PROVED_BOUNDS, sliceReg, idxReg, vr, elemSz, 0, 0);
+                    CompLowerUtil.emit(lo, iset);
+                }
+                ArrayList.close(varRegs);
+                deconstruct(varRegs);
+            }
+        }
+
+        u16 outSlot = 0;
+        if (hasSelf) {
+            CompInstr sa = CompInstr(VexcFormat.OP_ARG, 0, outSlot, selfReg, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, sa);
+            outSlot = outSlot + 1;
+        }
+        bytes frLen = ArrayList.len(fixedRegs);
+        for (bytes i = 0; i < emitFixed && i < frLen; i++) {
+            u16 fr = (u16) ArrayList.get(fixedRegs, i);
+            CompInstr fa = CompInstr(VexcFormat.OP_ARG, 0, outSlot, fr, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, fa);
+            outSlot = outSlot + 1;
+        }
+        CompInstr va = CompInstr(VexcFormat.OP_ARG, 0, outSlot, sliceReg, 0, 0, 0, 0);
+        CompLowerUtil.emit(lo, va);
+        outSlot = outSlot + 1;
+        ArrayList.close(fixedRegs);
+        deconstruct(fixedRegs);
+        return outSlot;
+    }
+
+    /**
+     * Attempts to lower `File`, `GpuDevice`, `GpuBuffer`, or `GpuCompute`
+     * capability-checked calls to `OP_CALL_CAP`.
+     *
+     * @param lo       active lowerer state
+     * @param clsName  target class name
+     * @param methName target method name
+     * @param hasSelf  true for instance method calls
+     * @param selfReg  receiver register when `hasSelf` is true
+     * @param argIds   argument expression pool IDs
+     * @param outReg   1-element slice receiving the lowered result register
+     * @return true when lowered as a capability call
+     */
+    private bool tryLowerGpuMethod(CompLowerer lo, string clsName, string methName, bool hasSelf, u16 selfReg, ArrayList<u32> argIds, ArrayList<u16> outReg) {
+        u16 boolTy = CompLowerUtil.internType(lo, "bool");
+        u16 strTy = CompLowerUtil.internType(lo, "string");
+        u16 bytesTy = CompLowerUtil.internType(lo, "bytes");
+        u16 voidTy = CompLowerUtil.internType(lo, "void");
+        bytes argCount = ArrayList.len(argIds);
+
+        if (String.equals(clsName, "File") && !hasSelf) {
+            ArrayList<u16> fRegs = ArrayList();
+            bytes total = 0;
+            for (bytes i = 0; i < argCount && total < 2; i++) {
+                ArrayList.add(fRegs, lowerExpr(lo, (u32) ArrayList.get(argIds, i), CompLowerUtil.NONE_U16));
+                total = total + 1;
+            }
+            if (String.equals(methName, "exists") && argCount == 1) {
+                lo.methodCaps = lo.methodCaps | VexcFormat.CAP_IO;
+                u16 r = CompLowerUtil.emitCapCall(lo, VexcFormat.CAP_OP_IO_FILE_EXISTS, VexcFormat.CAP_BIT_IO, fRegs, total, boolTy);
+                ArrayList.add(outReg, r);
+                ArrayList.close(fRegs);
+                deconstruct(fRegs);
+                return true;
+            }
+            if (String.equals(methName, "readAllBytes") && argCount == 1) {
+                u16 u8Ty = CompLowerUtil.internType(lo, "u8");
+                lo.methodCaps = lo.methodCaps | VexcFormat.CAP_IO;
+                u16 r = CompLowerUtil.emitCapCallEx(lo, VexcFormat.CAP_OP_IO_FILE_READ_ALL, VexcFormat.CAP_BIT_IO, fRegs, total, u8Ty, u8Ty, true);
+                ArrayList.add(outReg, r);
+                ArrayList.close(fRegs);
+                deconstruct(fRegs);
+                return true;
+            }
+            if (String.equals(methName, "writeAllBytes") && argCount == 2) {
+                lo.methodCaps = lo.methodCaps | VexcFormat.CAP_IO;
+                u16 r = CompLowerUtil.emitCapCall(lo, VexcFormat.CAP_OP_IO_FILE_WRITE_ALL, VexcFormat.CAP_BIT_IO, fRegs, total, boolTy);
+                ArrayList.add(outReg, r);
+                ArrayList.close(fRegs);
+                deconstruct(fRegs);
+                return true;
+            }
+            ArrayList.close(fRegs);
+            deconstruct(fRegs);
+            return false;
+        }
+
+        if (!CompLowerUtil.isGpuHandleType(clsName)) {
+            return false;
+        }
+
+        ArrayList<u16> tRegs = ArrayList();
+        bytes total = 0;
+        if (hasSelf) {
+            ArrayList.add(tRegs, selfReg);
+            total = 1;
+        }
+        for (bytes i = 0; i < argCount && total < 8; i++) {
+            ArrayList.add(tRegs, lowerExpr(lo, (u32) ArrayList.get(argIds, i), CompLowerUtil.NONE_U16));
+            total = total + 1;
+        }
+
+        bool matched = false;
+        u16 resReg = 0;
+        lo.methodCaps = lo.methodCaps | VexcFormat.CAP_GPU;
+        if (String.equals(clsName, "GpuDevice")) {
+            if (String.equals(methName, "isMetalAvailable") || String.equals(methName, "isVulkanAvailable")) {
+                resReg = CompLowerUtil.emitCapCall(lo, VexcFormat.CAP_OP_GPU_IS_AVAILABLE, VexcFormat.CAP_BIT_GPU, tRegs, 0, boolTy);
+                matched = true;
+            } else if (String.equals(methName, "isOpen") && total >= 1) {
+                u16 z = CompLowerUtil.emitConstI64(lo, CompLowerUtil.internType(lo, "u64"), 0);
+                resReg = CompLowerUtil.allocReg(lo, boolTy, false);
+                u16 t0 = (u16) ArrayList.get(tRegs, 0);
+                CompInstr cmp = CompInstr(VexcFormat.OP_CMP_NEQ, 0, resReg, t0, z, 0, 0, 0);
+                CompLowerUtil.emit(lo, cmp);
+                matched = true;
+            } else if (String.equals(methName, "name") && total >= 1) {
+                resReg = CompLowerUtil.emitCapCall(lo, VexcFormat.CAP_OP_GPU_DEVICE_NAME, VexcFormat.CAP_BIT_GPU, tRegs, 1, strTy);
+                matched = true;
+            } else if (String.equals(methName, "waitIdle") && total >= 1) {
+                resReg = CompLowerUtil.emitCapCall(lo, VexcFormat.CAP_OP_GPU_WAIT_IDLE, VexcFormat.CAP_BIT_GPU, tRegs, 1, boolTy);
+                matched = true;
+            } else if (String.equals(methName, "close") && total >= 1) {
+                resReg = CompLowerUtil.emitCapCall(lo, VexcFormat.CAP_OP_GPU_DEVICE_DESTROY, VexcFormat.CAP_BIT_GPU, tRegs, 1, voidTy);
+                matched = true;
+            } else if (String.equals(methName, "nativeHandle") && total >= 1) {
+                resReg = (u16) ArrayList.get(tRegs, 0);
+                matched = true;
+            }
+        } else if (String.equals(clsName, "GpuBuffer")) {
+            if (String.equals(methName, "isOpen") && total >= 1) {
+                u16 z = CompLowerUtil.emitConstI64(lo, CompLowerUtil.internType(lo, "u64"), 0);
+                resReg = CompLowerUtil.allocReg(lo, boolTy, false);
+                u16 t0 = (u16) ArrayList.get(tRegs, 0);
+                CompInstr cmp = CompInstr(VexcFormat.OP_CMP_NEQ, 0, resReg, t0, z, 0, 0, 0);
+                CompLowerUtil.emit(lo, cmp);
+                matched = true;
+            } else if (String.equals(methName, "size") && total >= 1) {
+                resReg = CompLowerUtil.emitCapCall(lo, VexcFormat.CAP_OP_GPU_BUFFER_SIZE, VexcFormat.CAP_BIT_GPU, tRegs, 1, bytesTy);
+                matched = true;
+            } else if (String.equals(methName, "write") && total >= 5) {
+                resReg = CompLowerUtil.emitCapCall(lo, VexcFormat.CAP_OP_GPU_BUFFER_WRITE, VexcFormat.CAP_BIT_GPU, tRegs, 5, boolTy);
+                matched = true;
+            } else if (String.equals(methName, "read") && total >= 5) {
+                resReg = CompLowerUtil.emitCapCall(lo, VexcFormat.CAP_OP_GPU_BUFFER_READ, VexcFormat.CAP_BIT_GPU, tRegs, 5, boolTy);
+                matched = true;
+            } else if (String.equals(methName, "close") && total >= 1) {
+                resReg = CompLowerUtil.emitCapCall(lo, VexcFormat.CAP_OP_GPU_BUFFER_FREE, VexcFormat.CAP_BIT_GPU, tRegs, 1, voidTy);
+                matched = true;
+            } else if (String.equals(methName, "nativeHandle") && total >= 1) {
+                resReg = (u16) ArrayList.get(tRegs, 0);
+                matched = true;
+            }
+        } else if (String.equals(clsName, "GpuCompute")) {
+            if (String.equals(methName, "isOpen") && total >= 1) {
+                u16 z = CompLowerUtil.emitConstI64(lo, CompLowerUtil.internType(lo, "u64"), 0);
+                resReg = CompLowerUtil.allocReg(lo, boolTy, false);
+                u16 t0 = (u16) ArrayList.get(tRegs, 0);
+                CompInstr cmp = CompInstr(VexcFormat.OP_CMP_NEQ, 0, resReg, t0, z, 0, 0, 0);
+                CompLowerUtil.emit(lo, cmp);
+                matched = true;
+            } else if (String.equals(methName, "dispatch1D") && total >= 5) {
+                resReg = CompLowerUtil.emitCapCall(lo, VexcFormat.CAP_OP_GPU_DISPATCH_1D, VexcFormat.CAP_BIT_GPU, tRegs, 5, boolTy);
+                matched = true;
+            } else if (String.equals(methName, "close") && total >= 1) {
+                resReg = CompLowerUtil.emitCapCall(lo, VexcFormat.CAP_OP_GPU_PIPELINE_DESTROY, VexcFormat.CAP_BIT_GPU, tRegs, 1, voidTy);
+                matched = true;
+            }
+        }
+        ArrayList.close(tRegs);
+        deconstruct(tRegs);
+        if (matched) {
+            ArrayList.add(outReg, resReg);
+        }
+        return matched;
+    }
+
+    /**
+     * Lowers prefix or postfix `++`/`--` on locals, module vars, or fields.
+     *
+     * @param lo        active lowerer state
+     * @param operandId 1-based operand expression pool ID
+     * @param op        `TokenKind.TOK_PLUS_PLUS` or `TOK_MINUS_MINUS`
+     * @param isPostfix true for postfix evaluation order
+     * @return virtual register holding the expression result
+     */
+    private u16 lowerIncDec(CompLowerer lo, u32 operandId, u32 op, bool isPostfix) {
+        bool isDec = (op == TokenKind.TOK_MINUS_MINUS);
+        u8 bop = isDec ? VexcFormat.OP_SUB : VexcFormat.OP_ADD;
+        u16 i64Ty = CompLowerUtil.internType(lo, "i64");
+        if (AstFile.hasExpr(lo.file, operandId)) {
+            AstExpr operand = AstFile.exprAt(lo.file, operandId);
+            if (operand.kind == AstKinds.EXPR_IDENT) {
+                i32 li = CompLowerUtil.findLocalIdx(lo, operand.lit);
+                if (li >= 0 && (bytes) li < ArrayList.len(lo.locals)) {
+                    CompLocal loc = (CompLocal) ArrayList.get(lo.locals, (bytes) li);
+                    u8 secMask = VexcFormat.CREG_SECURE | VexcFormat.CREG_TRANSIENT;
+                    bool isSec = (loc.regFlags & secMask) != 0;
+                    u16 oldReg = loc.reg;
+                    if (isSec) {
+                        lo.methodTouchesSecure = true;
+                        oldReg = CompLowerUtil.allocReg(lo, loc.typeIdx, false);
+                        CompInstr rd = CompInstr(VexcFormat.OP_SECURE_READ, 0, oldReg, loc.reg, 0, 0, 0, 0);
+                        CompLowerUtil.emit(lo, rd);
+                    } else if (isPostfix) {
+                        u16 copy = CompLowerUtil.allocReg(lo, loc.typeIdx, false);
+                        CompInstr mv = CompInstr(VexcFormat.OP_MOV, 0, copy, loc.reg, 0, 0, 0, 0);
+                        CompLowerUtil.emit(lo, mv);
+                        oldReg = copy;
+                    }
+                    u16 one = CompLowerUtil.emitConstI64(lo, loc.typeIdx, 1);
+                    u16 nextReg = isSec ? CompLowerUtil.allocReg(lo, loc.typeIdx, false) : loc.reg;
+                    u16 srcReg = (isPostfix || isSec) ? oldReg : loc.reg;
+                    CompInstr bin = CompInstr(bop, 0, nextReg, srcReg, one, 0, 0, 0);
+                    CompLowerUtil.emit(lo, bin);
+                    if (isSec) {
+                        CompInstr wr = CompInstr(VexcFormat.OP_SECURE_WRITE, 0, loc.reg, nextReg, 0, 0, 0, 0);
+                        CompLowerUtil.emit(lo, wr);
+                    }
+                    return isPostfix ? oldReg : nextReg;
+                }
+                i32 mvIdx = CompLowerUtil.findModVarIdx(lo.file, operand.lit);
+                if (mvIdx >= 0) {
+                    u16 mvU16 = (u16) (mvIdx & 0xFFFF);
+                    u16 oldReg = CompLowerUtil.allocReg(lo, i64Ty, false);
+                    CompInstr gm = CompInstr(VexcFormat.OP_GET_MODVAR, 0, oldReg, mvU16, 0, 0, 0, 0);
+                    CompLowerUtil.emit(lo, gm);
+                    u16 one = CompLowerUtil.emitConstI64(lo, i64Ty, 1);
+                    u16 nextReg = CompLowerUtil.allocReg(lo, i64Ty, false);
+                    CompInstr bin = CompInstr(bop, 0, nextReg, oldReg, one, 0, 0, 0);
+                    CompLowerUtil.emit(lo, bin);
+                    CompInstr sm = CompInstr(VexcFormat.OP_SET_MODVAR, 0, mvU16, nextReg, 0, 0, 0, 0);
+                    CompLowerUtil.emit(lo, sm);
+                    return isPostfix ? oldReg : nextReg;
+                }
+            } else if (operand.kind == AstKinds.EXPR_MEMBER) {
+                u16 objReg = lowerExpr(lo, operand.objectId, CompLowerUtil.NONE_U16);
+                u16 fldId = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, operand.field, 0, 0, 0);
+                CompLowerUtil.loadFieldInfo(lo, CompLowerUtil.regTypeName(lo, objReg), operand.field);
+                u16 fsz = (u16) (lo.tmpFldSize & 0xFFFF);
+                u16 isH = lo.tmpFldIsHandle ? 1 : 0;
+                i64 off = (i64) lo.tmpFldOffset;
+                u8 liveFlags = CompLowerUtil.proofFlags(lo, MirKinds.NODE_EXPR, operandId, MirKinds.CHECK_LIVE, VexcFormat.CIFLAG_PROVED_LIVE);
+                u16 oldReg = CompLowerUtil.allocReg(lo, i64Ty, false);
+                CompInstr gf = CompInstr(VexcFormat.OP_GET_FIELD, liveFlags, oldReg, objReg, fldId, fsz, isH, off);
+                CompLowerUtil.emit(lo, gf);
+                u16 one = CompLowerUtil.emitConstI64(lo, i64Ty, 1);
+                u16 nextReg = CompLowerUtil.allocReg(lo, i64Ty, false);
+                CompInstr bin = CompInstr(bop, 0, nextReg, oldReg, one, 0, 0, 0);
+                CompLowerUtil.emit(lo, bin);
+                CompInstr sf = CompInstr(VexcFormat.OP_SET_FIELD, liveFlags, objReg, fldId, nextReg, fsz, isH, off);
+                CompLowerUtil.emit(lo, sf);
+                return isPostfix ? oldReg : nextReg;
+            }
+        }
+        return lowerExpr(lo, operandId, CompLowerUtil.NONE_U16);
+    }
+
+    /**
+     * Emits scalar bit-lane extraction (`OP_BIT_WINDOW`) from an already-lowered
+     * base scalar register, bitcasting floats to unsigned integer lanes first.
+     *
+     * @param lo               active lowerer state
+     * @param objReg           virtual register holding the base scalar value
+     * @param idxNodeId        1-based index expression ID when not pre-lowered
+     * @param preLoweredIdxReg pre-lowered index register, or `NONE_U16`
+     * @param laneTy           target `bitN` lane primitive type name
+     * @return virtual register holding the extracted bit lane
+     */
+    private u16 emitScalarBitLaneFromRegs(CompLowerer lo, u16 objReg, u32 idxNodeId, u16 preLoweredIdxReg, string laneTy) {
+        u16 i64Ty = CompLowerUtil.internType(lo, "i64");
+        string baseTy = CompLowerUtil.regTypeName(lo, objReg);
+        u32 baseBits = CompLowerUtil.scalarBitLaneBits(baseTy);
+        u32 laneW = CompLowerUtil.bitLaneWidth(laneTy);
+        u16 dstTyIdx = CompLowerUtil.internType(lo, laneTy);
+        if (baseBits == 0 || laneW == 0 || laneW > baseBits || (baseBits % laneW) != 0) {
+            return CompLowerUtil.emitConstI64(lo, dstTyIdx, 0);
+        }
+        u16 rawReg = objReg;
+        if (String.are(baseTy, "f16", "b16", "f32", "f64")) {
+            string rawName = "u64";
+            if (baseBits == 16) {
+                rawName = "u16";
+            } else if (baseBits == 32) {
+                rawName = "u32";
+            }
+            u16 rawTyIdx = CompLowerUtil.internType(lo, rawName);
+            rawReg = CompLowerUtil.allocReg(lo, rawTyIdx, false);
+            CompInstr bc = CompInstr(VexcFormat.OP_BITCAST, 0, rawReg, objReg, rawTyIdx, 0, 0, 0);
+            CompLowerUtil.emit(lo, bc);
+        }
+        u32 lanes = baseBits / laneW;
+        u16 idxReg = preLoweredIdxReg;
+        if (idxReg == CompLowerUtil.NONE_U16) {
+            bytes savedLocals = ArrayList.len(lo.locals);
+            u16 lastReg = CompLowerUtil.emitConstI64(lo, i64Ty, (i64) (lanes - 1));
+            CompLowerUtil.pushLocalEx(lo, "last", lastReg, i64Ty, 0, 0, false);
+            idxReg = lowerExpr(lo, idxNodeId, i64Ty);
+            CompLowerer.truncateLocals(lo, savedLocals);
+        }
+        u16 scaledIdx = idxReg;
+        if (laneW > 1) {
+            u16 lwReg = CompLowerUtil.emitConstI64(lo, i64Ty, (i64) laneW);
+            scaledIdx = CompLowerUtil.allocReg(lo, i64Ty, false);
+            CompInstr mul = CompInstr(VexcFormat.OP_MUL, 0, scaledIdx, idxReg, lwReg, 0, 0, 0);
+            CompLowerUtil.emit(lo, mul);
+        }
+        u16 topReg = CompLowerUtil.emitConstI64(lo, i64Ty, (i64) (baseBits - laneW));
+        u16 shReg = CompLowerUtil.allocReg(lo, i64Ty, false);
+        CompInstr sub = CompInstr(VexcFormat.OP_SUB, 0, shReg, topReg, scaledIdx, 0, 0, 0);
+        CompLowerUtil.emit(lo, sub);
+        u16 wReg = CompLowerUtil.emitConstI64(lo, i64Ty, (i64) laneW);
+        u16 endReg = CompLowerUtil.allocReg(lo, i64Ty, false);
+        CompInstr add = CompInstr(VexcFormat.OP_ADD, 0, endReg, shReg, wReg, 0, 0, 0);
+        CompLowerUtil.emit(lo, add);
+        u16 r = CompLowerUtil.allocReg(lo, dstTyIdx, false);
+        CompInstr bw = CompInstr(VexcFormat.OP_BIT_WINDOW, 0, r, rawReg, shReg, endReg, (u16) (baseBits & 0xFFFF), 0);
+        CompLowerUtil.emit(lo, bw);
+        return r;
+    }
+
+    /**
+     * Dispatches expression lowering for all 21 `AstKinds.EXPR_*` variants.
+     *
+     * @param lo          active lowerer state
+     * @param exprId      1-based `AstFile` expression pool ID
+     * @param hintTypeIdx expected type index hint (`CompLowerUtil.NONE_U16` if none)
+     * @return virtual register holding the lowered result
+     */
+    private u16 lowerExprBody(CompLowerer lo, u32 exprId, u16 hintTypeIdx) {
+        u16 i64Ty = CompLowerUtil.internType(lo, "i64");
+        u16 i32Ty = CompLowerUtil.internType(lo, "i32");
+        u16 f64Ty = CompLowerUtil.internType(lo, "f64");
+        u16 strTy = CompLowerUtil.internType(lo, "string");
+        u16 boolTy = CompLowerUtil.internType(lo, "bool");
+        u16 charTy = CompLowerUtil.internType(lo, "char");
+        u16 voidTy = CompLowerUtil.internType(lo, "void");
+
+        if (!AstFile.hasExpr(lo.file, exprId)) {
+            return CompLowerUtil.emitConstI64(lo, i32Ty, 0);
+        }
+        AstExpr e = AstFile.exprAt(lo.file, exprId);
+        u8 k = e.kind;
+
+        if (k == AstKinds.EXPR_INT) {
+            u16 rty = (hintTypeIdx != CompLowerUtil.NONE_U16 && hintTypeIdx != voidTy) ? hintTypeIdx : i64Ty;
+            i64 rawVal = CompLowerUtil.parseIntLit(e.lit);
+            string rName = CompUnit.nameText(lo.unit, rty);
+            i64 imm = rawVal;
+            if (String.equals(rName, "fix64")) {
+                imm = (i64) (((u64) rawVal) << 32);
+            } else {
+                u32 lw = CompLowerUtil.bitLaneWidth(rName);
+                if (lw > 0 && lw < 8) {
+                    u64 mask = (((u64) 1) << lw) - 1;
+                    imm = (i64) (((u64) rawVal) & mask);
+                }
+            }
+            return CompLowerUtil.emitConstI64(lo, rty, imm);
+        }
+
+        if (k == AstKinds.EXPR_FLOAT) {
+            u16 rty = (hintTypeIdx != CompLowerUtil.NONE_U16 && hintTypeIdx != voidTy) ? hintTypeIdx : f64Ty;
+            string rName = CompUnit.nameText(lo.unit, rty);
+            u16 r = CompLowerUtil.allocReg(lo, rty, false);
+            if (String.equals(rName, "fix64")) {
+                f64 dv = CompLowerUtil.parseFloat(e.lit);
+                f64 scaled = dv * 4294967296.0;
+                i64 fx = (scaled >= 0.0) ? (i64) (scaled + 0.5) : (i64) (scaled - 0.5);
+                CompInstr ins = CompInstr(VexcFormat.OP_CONST_I64, 0, r, 0, 0, 0, 0, fx);
+                CompLowerUtil.emit(lo, ins);
+            } else {
+                u64 bits = CompLowerUtil.parseFloatBits(e.lit);
+                CompInstr ins = CompInstr(VexcFormat.OP_CONST_F64, 0, r, 0, 0, 0, 0, (i64) bits);
+                CompLowerUtil.emit(lo, ins);
+            }
+            return r;
+        }
+
+        if (k == AstKinds.EXPR_CHAR) {
+            u16 rty = (hintTypeIdx != CompLowerUtil.NONE_U16 && hintTypeIdx != voidTy) ? hintTypeIdx : charTy;
+            return CompLowerUtil.emitConstI64(lo, rty, CompLowerUtil.parseCharLit(e.lit));
+        }
+
+        if (k == AstKinds.EXPR_STRING) {
+            string inner = CompLowerUtil.stripQuotes(e.lit);
+            u16 sid = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, inner, 0, 0, 0);
+            u16 r = CompLowerUtil.allocReg(lo, strTy, false);
+            CompInstr ins = CompInstr(VexcFormat.OP_CONST_STR, 0, r, sid, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, ins);
+            return r;
+        }
+
+        if (k == AstKinds.EXPR_BOOL) {
+            return CompLowerUtil.emitConstBool(lo, boolTy, e.boolVal);
+        }
+
+        if (k == AstKinds.EXPR_NULL) {
+            u16 rty = (hintTypeIdx != CompLowerUtil.NONE_U16) ? hintTypeIdx : CompLowerUtil.internType(lo, "any");
+            u16 r = CompLowerUtil.allocReg(lo, rty, false);
+            CompInstr ins = CompInstr(VexcFormat.OP_CONST_NULL, 0, r, 0, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, ins);
+            return r;
+        }
+
+        if (k == AstKinds.EXPR_EMPTY_BLOCK || k == AstKinds.EXPR_LAMBDA) {
+            i32 synthIdx = CompLowerUtil.findSynthMethod(lo, exprId);
+            if (synthIdx >= 0) {
+                u16 u64Ty = CompLowerUtil.internType(lo, "u64");
+                u16 r = CompLowerUtil.allocReg(lo, u64Ty, false);
+                CompInstr ins = CompInstr(VexcFormat.OP_CONST_FN, 0, r, 0, (u16) (synthIdx & 0xFFFF), 0, 0, 0);
+                CompLowerUtil.emit(lo, ins);
+                return r;
+            }
+            return CompLowerUtil.emitConstI64(lo, i32Ty, 0);
+        }
+
+        if (k == AstKinds.EXPR_FN_REF) {
+            if (e.owner.len == 0 || String.equals(e.owner, lo.file.className)) {
+                bytes mc = ArrayList.len(lo.file.methods);
+                for (bytes mi = 0; mi < mc; mi++) {
+                    AstMethod m = (AstMethod) ArrayList.get(lo.file.methods, mi);
+                    if (String.equals(m.name, e.target)) {
+                        u16 u64Ty = CompLowerUtil.internType(lo, "u64");
+                        u16 r = CompLowerUtil.allocReg(lo, u64Ty, false);
+                        CompInstr ins = CompInstr(VexcFormat.OP_CONST_FN, 0, r, 0, (u16) (mi & 0xFFFF), 0, 0, 0);
+                        CompLowerUtil.emit(lo, ins);
+                        return r;
+                    }
+                }
+            }
+            return CompLowerUtil.emitConstI64(lo, i64Ty, 0);
+        }
+
+        if (k == AstKinds.EXPR_SELF) {
+            i32 si = CompLowerUtil.findLocalIdx(lo, "self");
+            if (si >= 0 && (bytes) si < ArrayList.len(lo.locals)) {
+                CompLocal sl = (CompLocal) ArrayList.get(lo.locals, (bytes) si);
+                return sl.reg;
+            }
+            return 0;
+        }
+
+        if (k == AstKinds.EXPR_IDENT) {
+            i32 li = CompLowerUtil.findLocalIdx(lo, e.lit);
+            if (li >= 0 && (bytes) li < ArrayList.len(lo.locals)) {
+                CompLocal loc = (CompLocal) ArrayList.get(lo.locals, (bytes) li);
+                u8 secMask = VexcFormat.CREG_SECURE | VexcFormat.CREG_TRANSIENT;
+                if ((loc.regFlags & secMask) != 0) {
+                    lo.methodTouchesSecure = true;
+                    u16 rty = (loc.elemTypeIdx != 0) ? loc.elemTypeIdx : i64Ty;
+                    u16 r = CompLowerUtil.allocReg(lo, rty, false);
+                    CompInstr rd = CompInstr(VexcFormat.OP_SECURE_READ, 0, r, loc.reg, 0, 0, 0, 0);
+                    CompLowerUtil.emit(lo, rd);
+                    return r;
+                }
+                return loc.reg;
+            }
+            i32 mvIdx = CompLowerUtil.findModVarIdx(lo.file, e.lit);
+            if (mvIdx >= 0 && (bytes) mvIdx < ArrayList.len(lo.file.modVars)) {
+                AstModVar mv = (AstModVar) ArrayList.get(lo.file.modVars, (bytes) mvIdx);
+                u16 rty = CompLowerUtil.internType(lo, mv.typeName);
+                u16 r = CompLowerUtil.allocReg(lo, rty, mv.isSlice);
+                CompInstr gm = CompInstr(VexcFormat.OP_GET_MODVAR, 0, r, (u16) (mvIdx & 0xFFFF), 0, 0, 0, 0);
+                CompLowerUtil.emit(lo, gm);
+                return r;
+            }
+            return CompLowerUtil.emitConstI64(lo, i32Ty, 0);
+        }
+
+        if (k == AstKinds.EXPR_MEMBER) {
+            return lowerMember(lo, exprId, e, hintTypeIdx);
+        }
+
+        if (k == AstKinds.EXPR_INDEX) {
+            return lowerIndex(lo, exprId, e);
+        }
+
+        if (k == AstKinds.EXPR_SLICE) {
+            return lowerSlice(lo, exprId, e);
+        }
+
+        if (k == AstKinds.EXPR_UNARY) {
+            if (e.op == TokenKind.TOK_PLUS_PLUS || e.op == TokenKind.TOK_MINUS_MINUS) {
+                return lowerIncDec(lo, e.operandExprId, e.op, false);
+            }
+            u16 opReg = lowerExpr(lo, e.operandExprId, hintTypeIdx);
+            u16 rty = (e.op == TokenKind.TOK_BANG) ? boolTy : CompLowerUtil.regTypeIdx(lo, opReg);
+            u16 r = CompLowerUtil.allocReg(lo, rty, false);
+            u8 uop = VexcFormat.OP_MOV;
+            if (e.op == TokenKind.TOK_MINUS) {
+                uop = VexcFormat.OP_NEG;
+            } else if (e.op == TokenKind.TOK_BANG) {
+                uop = VexcFormat.OP_NOT;
+            } else if (e.op == TokenKind.TOK_TILDE) {
+                uop = VexcFormat.OP_BNOT;
+            }
+            CompInstr ins = CompInstr(uop, 0, r, opReg, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, ins);
+            return r;
+        }
+
+        if (k == AstKinds.EXPR_POSTFIX) {
+            if (e.op == TokenKind.TOK_PLUS_PLUS || e.op == TokenKind.TOK_MINUS_MINUS) {
+                return lowerIncDec(lo, e.operandExprId, e.op, true);
+            }
+            return lowerExpr(lo, e.operandExprId, hintTypeIdx);
+        }
+
+        if (k == AstKinds.EXPR_TERNARY) {
+            u16 condReg = lowerExpr(lo, e.condExprId, boolTy);
+            u16 elseLbl = CompLowerUtil.freshLabel(lo);
+            u16 endLbl = CompLowerUtil.freshLabel(lo);
+            u16 rty = (hintTypeIdx != CompLowerUtil.NONE_U16 && hintTypeIdx != voidTy) ? hintTypeIdx : i64Ty;
+            u16 res = CompLowerUtil.allocReg(lo, rty, false);
+            CompInstr br = CompInstr(VexcFormat.OP_BR_IF_FALSE, 0, elseLbl, condReg, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, br);
+            u16 tr = lowerExpr(lo, e.thenExprId, hintTypeIdx);
+            CompInstr mt = CompInstr(VexcFormat.OP_MOV, 0, res, tr, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, mt);
+            CompInstr jmp = CompInstr(VexcFormat.OP_JMP, 0, endLbl, 0, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, jmp);
+            CompLowerUtil.emitLabel(lo, elseLbl);
+            u16 er = lowerExpr(lo, e.elseExprId, CompLowerUtil.regTypeIdx(lo, tr));
+            CompInstr me = CompInstr(VexcFormat.OP_MOV, 0, res, er, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, me);
+            CompLowerUtil.emitLabel(lo, endLbl);
+            return res;
+        }
+
+        if (k == AstKinds.EXPR_CAST) {
+            if (!e.isDiscard && !e.isSlice && PrimTable.isBits(e.typeName) && AstFile.hasExpr(lo.file, e.operandExprId)) {
+                AstExpr opnd = AstFile.exprAt(lo.file, e.operandExprId);
+                if (opnd.kind == AstKinds.EXPR_INDEX) {
+                    bool cIdxIsViewRange = false;
+                    bool cIdxIsRangeVar = false;
+                    if (AstFile.hasExpr(lo.file, opnd.indexExprId)) {
+                        AstExpr idxE = AstFile.exprAt(lo.file, opnd.indexExprId);
+                        if (idxE.kind == AstKinds.EXPR_VIEW_LIT && ArrayList.len(idxE.itemIds) == 2) {
+                            cIdxIsViewRange = true;
+                        } else if (idxE.kind == AstKinds.EXPR_IDENT) {
+                            i32 rli = CompLowerUtil.findLocalIdx(lo, idxE.lit);
+                            if (rli >= 0 && (bytes) rli < ArrayList.len(lo.locals)) {
+                                CompLocal rloc = (CompLocal) ArrayList.get(lo.locals, (bytes) rli);
+                                if (!rloc.isSlice && String.equals(CompUnit.nameText(lo.unit, rloc.typeIdx), "range")) {
+                                    cIdxIsRangeVar = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!cIdxIsViewRange && !cIdxIsRangeVar) {
+                        u16 baseReg = lowerExpr(lo, opnd.objectId, CompLowerUtil.NONE_U16);
+                        string baseTy = CompLowerUtil.regTypeName(lo, baseReg);
+                        if (!CompLowerUtil.regIsSlice(lo, baseReg) && CompLowerUtil.scalarBitLaneBits(baseTy) > 0) {
+                            return emitScalarBitLaneFromRegs(lo, baseReg, opnd.indexExprId, CompLowerUtil.NONE_U16, e.typeName);
+                        }
+                    }
+                }
+            }
+            u16 opReg = lowerExpr(lo, e.operandExprId, CompLowerUtil.NONE_U16);
+            if (e.isDiscard || e.typeName.len == 0) {
+                return opReg;
+            }
+            u16 dstTy = CompLowerUtil.internType(lo, e.typeName);
+            u16 r = CompLowerUtil.allocReg(lo, dstTy, e.isSlice);
+            string srcTyName = CompLowerUtil.regTypeName(lo, opReg);
+            u8 cop = (PrimTable.isBits(e.typeName) || PrimTable.isBits(srcTyName)) ? VexcFormat.OP_BITCAST : VexcFormat.OP_CAST;
+            CompInstr ins = CompInstr(cop, 0, r, opReg, dstTy, 0, 0, 0);
+            CompLowerUtil.emit(lo, ins);
+            return r;
+        }
+
+        if (k == AstKinds.EXPR_BINARY) {
+            return lowerBinary(lo, exprId, e, hintTypeIdx);
+        }
+
+        if (k == AstKinds.EXPR_CALL) {
+            return lowerCall(lo, e, hintTypeIdx);
+        }
+
+        if (k == AstKinds.EXPR_VIEW_LIT) {
+            if (hintTypeIdx != CompLowerUtil.NONE_U16 && String.equals(CompUnit.nameText(lo.unit, hintTypeIdx), "range") && ArrayList.len(e.itemIds) == 2) {
+                u16 sReg = lowerExpr(lo, (u32) ArrayList.get(e.itemIds, 0), i64Ty);
+                u16 eReg = lowerExpr(lo, (u32) ArrayList.get(e.itemIds, 1), i64Ty);
+                u16 r = CompLowerUtil.allocReg(lo, hintTypeIdx, false);
+                CompInstr rm = CompInstr(VexcFormat.OP_RANGE_MAKE, 0, r, sReg, eReg, 0, 0, 0);
+                CompLowerUtil.emit(lo, rm);
+                return r;
+            }
+            return CompLowerUtil.emitConstI64(lo, i32Ty, 0);
+        }
+
+        return CompLowerUtil.emitConstI64(lo, i32Ty, 0);
+    }
+
+    /**
+     * Lowers `EXPR_MEMBER` (param variants, enums, modvars, `range`, `.len`, fields).
+     *
+     * @param lo          active lowerer state
+     * @param exprId      1-based member expression pool ID
+     * @param e           expression AST record
+     * @param hintTypeIdx expected type index hint
+     * @return virtual register holding the accessed value
+     */
+    private u16 lowerMember(CompLowerer lo, u32 exprId, AstExpr e, u16 hintTypeIdx) {
+        u16 i64Ty = CompLowerUtil.internType(lo, "i64");
+        u16 voidTy = CompLowerUtil.internType(lo, "void");
+        string fieldName = e.field;
+        if (AstFile.hasExpr(lo.file, e.objectId)) {
+            AstExpr obj = AstFile.exprAt(lo.file, e.objectId);
+            if (obj.kind == AstKinds.EXPR_IDENT) {
+                i32 ctxIdx = (i32) lo.fileIdx;
+                i32 pOwner = Overseer.findParamDeclOwnerIdx(lo.ov, ctxIdx, obj.lit);
+                i32 pDecl = Overseer.findParamDeclIdx(lo.ov, ctxIdx, obj.lit);
+                if (pOwner >= 0 && pDecl >= 0) {
+                    i32 pTag = Overseer.findParamVariantIdx(lo.ov, pOwner, pDecl, fieldName);
+                    if (pTag >= 0) {
+                        u16 rTy = CompLowerUtil.internType(lo, "range");
+                        u16 tagR = CompLowerUtil.emitConstI64(lo, i64Ty, (i64) pTag);
+                        u16 zeroR = CompLowerUtil.emitConstI64(lo, i64Ty, 0);
+                        u16 pr = CompLowerUtil.allocReg(lo, rTy, false);
+                        CompInstr rm = CompInstr(VexcFormat.OP_RANGE_MAKE, 0, pr, tagR, zeroR, 0, 0, 0);
+                        CompLowerUtil.emit(lo, rm);
+                        return pr;
+                    }
+                }
+                i32 pli = CompLowerUtil.findLocalIdx(lo, obj.lit);
+                if (pli >= 0 && (bytes) pli < ArrayList.len(lo.locals)) {
+                    CompLocal pLoc = (CompLocal) ArrayList.get(lo.locals, (bytes) pli);
+                    if (pLoc.paramDeclName.len > 0 && pLoc.paramVariant.len > 0) {
+                        i32 vpOwner = Overseer.findParamDeclOwnerIdx(lo.ov, ctxIdx, pLoc.paramDeclName);
+                        i32 vpDecl = Overseer.findParamDeclIdx(lo.ov, ctxIdx, pLoc.paramDeclName);
+                        if (vpOwner >= 0 && vpDecl >= 0) {
+                            i32 vpIdx = Overseer.findParamVariantIdx(lo.ov, vpOwner, vpDecl, pLoc.paramVariant);
+                            if (vpIdx >= 0 && (bytes) vpOwner < Overseer.fileCount(lo.ov)) {
+                                AstFile of = Overseer.fileAt(lo.ov, (bytes) vpOwner);
+                                if ((bytes) vpDecl < ArrayList.len(of.paramDecls)) {
+                                    AstParamDecl pd = (AstParamDecl) ArrayList.get(of.paramDecls, (bytes) vpDecl);
+                                    if ((bytes) vpIdx < ArrayList.len(pd.variants)) {
+                                        AstParamVariant pv = (AstParamVariant) ArrayList.get(pd.variants, (bytes) vpIdx);
+                                        if (pv.hasPayload && String.equals(pv.payloadField, fieldName)) {
+                                            u16 rawR = CompLowerUtil.allocReg(lo, CompLowerUtil.internType(lo, "u64"), false);
+                                            CompInstr re = CompInstr(VexcFormat.OP_RANGE_END, 0, rawR, pLoc.reg, 0, 0, 0, 0);
+                                            CompLowerUtil.emit(lo, re);
+                                            u16 dstTy = CompLowerUtil.internType(lo, pv.payloadType);
+                                            u16 resR = CompLowerUtil.allocReg(lo, dstTy, false);
+                                            u8 cvOp = String.are(pv.payloadType, "f64", "double", "f32", "float") ? VexcFormat.OP_BITCAST : VexcFormat.OP_CAST;
+                                            CompInstr cv = CompInstr(cvOp, 0, resR, rawR, 0, 0, 0, 0);
+                                            CompLowerUtil.emit(lo, cv);
+                                            return resR;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (CompLowerUtil.findEnumVariant(lo, lo.file, obj.lit, fieldName)) {
+                    return CompLowerUtil.emitConstI64(lo, i64Ty, lo.tmpEnumVal);
+                }
+                if (String.equals(obj.lit, lo.file.className)) {
+                    i32 mvIdx = CompLowerUtil.findModVarIdx(lo.file, fieldName);
+                    if (mvIdx >= 0 && (bytes) mvIdx < ArrayList.len(lo.file.modVars)) {
+                        AstModVar mv = (AstModVar) ArrayList.get(lo.file.modVars, (bytes) mvIdx);
+                        u16 rty = CompLowerUtil.internType(lo, mv.typeName);
+                        u16 r = CompLowerUtil.allocReg(lo, rty, mv.isSlice);
+                        CompInstr gm = CompInstr(VexcFormat.OP_GET_MODVAR, 0, r, (u16) (mvIdx & 0xFFFF), 0, 0, 0, 0);
+                        CompLowerUtil.emit(lo, gm);
+                        return r;
+                    }
+                }
+            }
+        }
+        u16 objReg = lowerExpr(lo, e.objectId, CompLowerUtil.NONE_U16);
+        string objTyName = CompLowerUtil.regTypeName(lo, objReg);
+        bool objIsSlice = CompLowerUtil.regIsSlice(lo, objReg);
+        if (!objIsSlice && String.equals(objTyName, "range")) {
+            if (String.equals(fieldName, "start")) {
+                u16 r = CompLowerUtil.allocReg(lo, i64Ty, false);
+                CompInstr rs = CompInstr(VexcFormat.OP_RANGE_START, 0, r, objReg, 0, 0, 0, 0);
+                CompLowerUtil.emit(lo, rs);
+                return r;
+            }
+            if (String.equals(fieldName, "end")) {
+                u16 r = CompLowerUtil.allocReg(lo, i64Ty, false);
+                CompInstr re = CompInstr(VexcFormat.OP_RANGE_END, 0, r, objReg, 0, 0, 0, 0);
+                CompLowerUtil.emit(lo, re);
+                return r;
+            }
+            if (String.equals(fieldName, "len")) {
+                u16 sReg = CompLowerUtil.allocReg(lo, i64Ty, false);
+                CompInstr rs = CompInstr(VexcFormat.OP_RANGE_START, 0, sReg, objReg, 0, 0, 0, 0);
+                CompLowerUtil.emit(lo, rs);
+                u16 eReg = CompLowerUtil.allocReg(lo, i64Ty, false);
+                CompInstr re = CompInstr(VexcFormat.OP_RANGE_END, 0, eReg, objReg, 0, 0, 0, 0);
+                CompLowerUtil.emit(lo, re);
+                u16 r = CompLowerUtil.allocReg(lo, CompLowerUtil.internType(lo, "bytes"), false);
+                CompInstr sb = CompInstr(VexcFormat.OP_SUB, 0, r, eReg, sReg, 0, 0, 0);
+                CompLowerUtil.emit(lo, sb);
+                return r;
+            }
+        }
+        if (String.equals(fieldName, "len") && (objIsSlice || String.equals(objTyName, "string"))) {
+            u16 r = CompLowerUtil.allocReg(lo, i64Ty, false);
+            CompInstr sl = CompInstr(VexcFormat.OP_SLICE_LEN, 0, r, objReg, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, sl);
+            return r;
+        }
+        u16 fldIdx = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, fieldName, 0, 0, 0);
+        CompLowerUtil.loadFieldInfo(lo, objTyName, fieldName);
+        u16 fsz = (u16) (lo.tmpFldSize & 0xFFFF);
+        u16 isH = lo.tmpFldIsHandle ? 1 : 0;
+        i64 off = (i64) lo.tmpFldOffset;
+        u16 rty = (hintTypeIdx != CompLowerUtil.NONE_U16 && hintTypeIdx != voidTy) ? hintTypeIdx : i64Ty;
+        bool rSlice = false;
+        i32 fClsIdx = (objTyName.len > 0) ? Overseer.findClassIdx(lo.ov, objTyName) : -1;
+        AstFile fcls = lo.file;
+        bool haveCls = false;
+        if (fClsIdx >= 0 && (bytes) fClsIdx < Overseer.fileCount(lo.ov)) {
+            fcls = Overseer.fileAt(lo.ov, (bytes) fClsIdx);
+            haveCls = true;
+        } else if (String.equals(objTyName, lo.file.className)) {
+            haveCls = true;
+        }
+        if (haveCls) {
+            bytes fc = ArrayList.len(fcls.fields);
+            for (bytes fi = 0; fi < fc; fi++) {
+                AstField af = (AstField) ArrayList.get(fcls.fields, fi);
+                if (String.equals(af.name, fieldName)) {
+                    string fty = CompLowerUtil.unwrapArrayTypeName(af.typeName, af.genericArgs, af.isSlice);
+                    rSlice = CompLowerUtil.unwrapArrayIsSlice(af.typeName, af.genericArgs, af.isSlice);
+                    rty = CompLowerUtil.internType(lo, fty);
+                    break;
+                }
+            }
+        }
+        u16 r = 0;
+        if (rSlice) {
+            r = CompLowerUtil.allocRegEx(lo, rty, rty, VexcFormat.CREG_SLICE, true);
+        } else {
+            r = CompLowerUtil.allocReg(lo, rty, false);
+        }
+        u8 liveFlags = CompLowerUtil.proofFlags(lo, MirKinds.NODE_EXPR, exprId, MirKinds.CHECK_LIVE, VexcFormat.CIFLAG_PROVED_LIVE);
+        CompInstr ins = CompInstr(VexcFormat.OP_GET_FIELD, liveFlags, r, objReg, fldIdx, fsz, isH, off);
+        CompLowerUtil.emit(lo, ins);
+        return r;
+    }
+
+    /**
+     * Lowers `EXPR_INDEX` (range slicing/bit-window, scalar bit-lane indexing,
+     * and slice/string element reads).
+     *
+     * @param lo     active lowerer state
+     * @param exprId 1-based index expression pool ID
+     * @param e      expression AST record
+     * @return virtual register holding the indexed result
+     */
+    private u16 lowerIndex(CompLowerer lo, u32 exprId, AstExpr e) {
+        u16 i64Ty = CompLowerUtil.internType(lo, "i64");
+        u16 objReg = lowerExpr(lo, e.objectId, CompLowerUtil.NONE_U16);
+        string elemName = CompLowerUtil.regTypeName(lo, objReg);
+        bool objIsSlice = CompLowerUtil.regIsSlice(lo, objReg);
+        bool isStrObj = !objIsSlice && String.are(elemName, "string", "str");
+        bool isScalarBitObj = !objIsSlice && !isStrObj && CompLowerUtil.scalarBitLaneBits(elemName) > 0;
+        u16 idxHint = CompLowerUtil.NONE_U16;
+        if (AstFile.hasExpr(lo.file, e.indexExprId)) {
+            AstExpr idxE = AstFile.exprAt(lo.file, e.indexExprId);
+            if (idxE.kind == AstKinds.EXPR_VIEW_LIT && ArrayList.len(idxE.itemIds) == 2) {
+                idxHint = CompLowerUtil.internType(lo, "range");
+            }
+        }
+        bytes savedLocals = ArrayList.len(lo.locals);
+        if (isScalarBitObj && idxHint == CompLowerUtil.NONE_U16) {
+            u32 baseBits = CompLowerUtil.scalarBitLaneBits(elemName);
+            u16 lastReg = CompLowerUtil.emitConstI64(lo, i64Ty, (i64) (baseBits - 1));
+            CompLowerUtil.pushLocalEx(lo, "last", lastReg, i64Ty, 0, 0, false);
+        }
+        u16 idxReg = lowerExpr(lo, e.indexExprId, idxHint);
+        CompLowerer.truncateLocals(lo, savedLocals);
+        bool idxIsRange = !CompLowerUtil.regIsSlice(lo, idxReg) && String.equals(CompLowerUtil.regTypeName(lo, idxReg), "range");
+        if (idxIsRange) {
+            u16 sReg = CompLowerUtil.allocReg(lo, i64Ty, false);
+            CompInstr rs = CompInstr(VexcFormat.OP_RANGE_START, 0, sReg, idxReg, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, rs);
+            u16 eReg = CompLowerUtil.allocReg(lo, i64Ty, false);
+            CompInstr re = CompInstr(VexcFormat.OP_RANGE_END, 0, eReg, idxReg, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, re);
+            if (isStrObj || objIsSlice) {
+                u16 elemSz = isStrObj ? 1 : (u16) (CompLowerUtil.typeByteSize(lo.ov, elemName) & 0xFFFF);
+                u16 rty = CompLowerUtil.regTypeIdx(lo, objReg);
+                u16 r = 0;
+                if (isStrObj) {
+                    r = CompLowerUtil.allocReg(lo, rty, false);
+                } else {
+                    r = CompLowerUtil.allocRegEx(lo, rty, rty, VexcFormat.CREG_SLICE, true);
+                }
+                u8 sflags = CompLowerUtil.proofFlags(lo, MirKinds.NODE_EXPR, exprId, MirKinds.CHECK_SLICE, VexcFormat.CIFLAG_PROVED_SLICE);
+                CompInstr ss = CompInstr(VexcFormat.OP_SLICE_SUB, sflags, r, objReg, sReg, eReg, elemSz, 0);
+                CompLowerUtil.emit(lo, ss);
+                return r;
+            }
+            u32 bw = PrimTable.intBitWidth(elemName);
+            if (bw == 0) {
+                bw = 64;
+            }
+            u16 rty = CompLowerUtil.regTypeIdx(lo, objReg);
+            u16 r = CompLowerUtil.allocReg(lo, rty, false);
+            u8 bflags = CompLowerUtil.proofFlags(lo, MirKinds.NODE_EXPR, exprId, MirKinds.CHECK_BOUNDS, VexcFormat.CIFLAG_PROVED_BOUNDS);
+            CompInstr bwIns = CompInstr(VexcFormat.OP_BIT_WINDOW, bflags, r, objReg, sReg, eReg, (u16) (bw & 0xFFFF), 0);
+            CompLowerUtil.emit(lo, bwIns);
+            return r;
+        }
+        if (isScalarBitObj) {
+            return emitScalarBitLaneFromRegs(lo, objReg, e.indexExprId, idxReg, "bit1");
+        }
+        u16 elemSz = isStrObj ? 1 : (u16) (CompLowerUtil.typeByteSize(lo.ov, elemName) & 0xFFFF);
+        u16 rty = isStrObj ? CompLowerUtil.internType(lo, "utf8") : CompLowerUtil.regTypeIdx(lo, objReg);
+        u16 r = CompLowerUtil.allocReg(lo, rty, false);
+        u8 bflags = CompLowerUtil.proofFlags(lo, MirKinds.NODE_EXPR, exprId, MirKinds.CHECK_BOUNDS, VexcFormat.CIFLAG_PROVED_BOUNDS);
+        CompInstr ig = CompInstr(VexcFormat.OP_INDEX_GET, bflags, r, objReg, idxReg, elemSz, 0, 0);
+        CompLowerUtil.emit(lo, ig);
+        return r;
+    }
+
+    /**
+     * Lowers `EXPR_SLICE` into `OP_BIT_WINDOW` for scalars or `OP_SLICE_SUB` for slices/strings.
+     *
+     * @param lo     active lowerer state
+     * @param exprId 1-based slice expression pool ID
+     * @param e      expression AST record
+     * @return virtual register holding the sliced value
+     */
+    private u16 lowerSlice(CompLowerer lo, u32 exprId, AstExpr e) {
+        u16 i64Ty = CompLowerUtil.internType(lo, "i64");
+        u16 objReg = lowerExpr(lo, e.objectId, CompLowerUtil.NONE_U16);
+        u16 startReg = lowerExpr(lo, e.startExprId, i64Ty);
+        u16 endReg = lowerExpr(lo, e.endExprId, i64Ty);
+        string elemName = CompLowerUtil.regTypeName(lo, objReg);
+        bool objIsSlice = CompLowerUtil.regIsSlice(lo, objReg);
+        bool isStrObj = !objIsSlice && String.are(elemName, "string", "str");
+        if (!isStrObj && !objIsSlice) {
+            u32 bw = PrimTable.intBitWidth(elemName);
+            if (bw == 0) {
+                bw = 64;
+            }
+            u16 r = CompLowerUtil.allocReg(lo, CompLowerUtil.regTypeIdx(lo, objReg), false);
+            u8 bflags = CompLowerUtil.proofFlags(lo, MirKinds.NODE_EXPR, exprId, MirKinds.CHECK_BOUNDS, VexcFormat.CIFLAG_PROVED_BOUNDS);
+            CompInstr bwIn = CompInstr(VexcFormat.OP_BIT_WINDOW, bflags, r, objReg, startReg, endReg, (u16) (bw & 0xFFFF), 0);
+            CompLowerUtil.emit(lo, bwIn);
+            return r;
+        }
+        u16 elemSz = isStrObj ? 1 : (u16) (CompLowerUtil.typeByteSize(lo.ov, elemName) & 0xFFFF);
+        u16 rty = CompLowerUtil.regTypeIdx(lo, objReg);
+        u16 r = 0;
+        if (isStrObj) {
+            r = CompLowerUtil.allocReg(lo, rty, false);
+        } else {
+            r = CompLowerUtil.allocRegEx(lo, rty, rty, VexcFormat.CREG_SLICE, true);
+        }
+        u8 sflags = CompLowerUtil.proofFlags(lo, MirKinds.NODE_EXPR, exprId, MirKinds.CHECK_SLICE, VexcFormat.CIFLAG_PROVED_SLICE);
+        CompInstr ss = CompInstr(VexcFormat.OP_SLICE_SUB, sflags, r, objReg, startReg, endReg, elemSz, 0);
+        CompLowerUtil.emit(lo, ss);
+        return r;
+    }
+
+    /**
+     * Lowers `EXPR_BINARY`, including short-circuit `&&`/`||` and proof flags.
+     *
+     * @param lo          active lowerer state
+     * @param exprId      1-based binary expression pool ID
+     * @param e           expression AST record
+     * @param hintTypeIdx expected type index hint
+     * @return virtual register holding the binary expression result
+     */
+    private u16 lowerBinary(CompLowerer lo, u32 exprId, AstExpr e, u16 hintTypeIdx) {
+        u16 boolTy = CompLowerUtil.internType(lo, "bool");
+        if (e.op == TokenKind.TOK_AND) {
+            u16 res = CompLowerUtil.allocReg(lo, boolTy, false);
+            u16 falseLbl = CompLowerUtil.freshLabel(lo);
+            u16 endLbl = CompLowerUtil.freshLabel(lo);
+            u16 lr = lowerExpr(lo, e.leftExprId, boolTy);
+            CompInstr br = CompInstr(VexcFormat.OP_BR_IF_FALSE, 0, falseLbl, lr, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, br);
+            u16 rr = lowerExpr(lo, e.rightExprId, boolTy);
+            CompInstr mv = CompInstr(VexcFormat.OP_MOV, 0, res, rr, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, mv);
+            CompInstr jmp = CompInstr(VexcFormat.OP_JMP, 0, endLbl, 0, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, jmp);
+            CompLowerUtil.emitLabel(lo, falseLbl);
+            CompInstr cf = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, 0, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, cf);
+            CompLowerUtil.emitLabel(lo, endLbl);
+            return res;
+        }
+        if (e.op == TokenKind.TOK_OR) {
+            u16 res = CompLowerUtil.allocReg(lo, boolTy, false);
+            u16 rhsLbl = CompLowerUtil.freshLabel(lo);
+            u16 endLbl = CompLowerUtil.freshLabel(lo);
+            u16 lr = lowerExpr(lo, e.leftExprId, boolTy);
+            CompInstr br = CompInstr(VexcFormat.OP_BR_IF_FALSE, 0, rhsLbl, lr, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, br);
+            CompInstr ct = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, 1, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, ct);
+            CompInstr jmp = CompInstr(VexcFormat.OP_JMP, 0, endLbl, 0, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, jmp);
+            CompLowerUtil.emitLabel(lo, rhsLbl);
+            u16 rr = lowerExpr(lo, e.rightExprId, boolTy);
+            CompInstr mv = CompInstr(VexcFormat.OP_MOV, 0, res, rr, 0, 0, 0, 0);
+            CompLowerUtil.emit(lo, mv);
+            CompLowerUtil.emitLabel(lo, endLbl);
+            return res;
+        }
+        u16 lr = lowerExpr(lo, e.leftExprId, hintTypeIdx);
+        u16 rr = lowerExpr(lo, e.rightExprId, CompLowerUtil.regTypeIdx(lo, lr));
+        u8 op = VexcFormat.OP_ADD;
+        u8 iflags = 0;
+        bool isCmp = false;
+        u32 tok = e.op;
+        if (tok == TokenKind.TOK_PLUS) {
+            op = VexcFormat.OP_ADD;
+        } else if (tok == TokenKind.TOK_MINUS) {
+            op = VexcFormat.OP_SUB;
+        } else if (tok == TokenKind.TOK_STAR) {
+            op = VexcFormat.OP_MUL;
+        } else if (tok == TokenKind.TOK_SLASH) {
+            op = VexcFormat.OP_DIV;
+            iflags = CompLowerUtil.proofFlags(lo, MirKinds.NODE_EXPR, exprId, MirKinds.CHECK_DIV, VexcFormat.CIFLAG_PROVED_DIV);
+        } else if (tok == TokenKind.TOK_PERCENT) {
+            op = VexcFormat.OP_MOD;
+            iflags = CompLowerUtil.proofFlags(lo, MirKinds.NODE_EXPR, exprId, MirKinds.CHECK_DIV, VexcFormat.CIFLAG_PROVED_DIV);
+        } else if (tok == TokenKind.TOK_AMP) {
+            op = VexcFormat.OP_BAND;
+        } else if (tok == TokenKind.TOK_PIPE) {
+            op = VexcFormat.OP_BOR;
+        } else if (tok == TokenKind.TOK_CARET) {
+            op = VexcFormat.OP_BXOR;
+        } else if (tok == TokenKind.TOK_SHL) {
+            op = VexcFormat.OP_SHL;
+            iflags = CompLowerUtil.proofFlags(lo, MirKinds.NODE_EXPR, exprId, MirKinds.CHECK_SHIFT, VexcFormat.CIFLAG_PROVED_SHIFT);
+        } else if (tok == TokenKind.TOK_SHR) {
+            op = VexcFormat.OP_SHR;
+            iflags = CompLowerUtil.proofFlags(lo, MirKinds.NODE_EXPR, exprId, MirKinds.CHECK_SHIFT, VexcFormat.CIFLAG_PROVED_SHIFT);
+        } else if (tok == TokenKind.TOK_EQ) {
+            op = VexcFormat.OP_CMP_EQ;
+            isCmp = true;
+        } else if (tok == TokenKind.TOK_NEQ) {
+            op = VexcFormat.OP_CMP_NEQ;
+            isCmp = true;
+        } else if (tok == TokenKind.TOK_LT) {
+            op = VexcFormat.OP_CMP_LT;
+            isCmp = true;
+        } else if (tok == TokenKind.TOK_LTE) {
+            op = VexcFormat.OP_CMP_LTE;
+            isCmp = true;
+        } else if (tok == TokenKind.TOK_GT) {
+            op = VexcFormat.OP_CMP_GT;
+            isCmp = true;
+        } else if (tok == TokenKind.TOK_GTE) {
+            op = VexcFormat.OP_CMP_GTE;
+            isCmp = true;
+        }
+        u16 rty = isCmp ? boolTy : CompLowerUtil.regTypeIdx(lo, lr);
+        u16 r = CompLowerUtil.allocReg(lo, rty, false);
+        CompInstr ins = CompInstr(op, iflags, r, lr, rr, 0, 0, 0);
+        CompLowerUtil.emit(lo, ins);
+        return r;
+    }
+
+    /**
+     * Lowers `EXPR_CALL` across intrinsics, capability calls, constructors,
+     * instance/indirect calls, `param` variant dispatch, and static/local/extern calls.
+     *
+     * @param lo          active lowerer state
+     * @param e           call expression AST record
+     * @param hintTypeIdx expected return type index hint
+     * @return virtual register holding the call result
+     */
+    private u16 lowerCall(CompLowerer lo, AstExpr e, u16 hintTypeIdx) {
+        u16 i64Ty = CompLowerUtil.internType(lo, "i64");
+        u16 strTy = CompLowerUtil.internType(lo, "string");
+        u16 boolTy = CompLowerUtil.internType(lo, "bool");
+        u16 voidTy = CompLowerUtil.internType(lo, "void");
+        bytes argCount = ArrayList.len(e.argIds);
+        bool hasCal = AstFile.hasExpr(lo.file, e.calleeExprId);
+
+        if (hasCal) {
+            AstExpr cal = AstFile.exprAt(lo.file, e.calleeExprId);
+            if (cal.kind == AstKinds.EXPR_MEMBER && AstFile.hasExpr(lo.file, cal.objectId)) {
+                AstExpr cobj = AstFile.exprAt(lo.file, cal.objectId);
+                if (cobj.kind == AstKinds.EXPR_IDENT) {
+                    string objName = cobj.lit;
+                    string methName = cal.field;
+                    if ((String.equals(objName, "Secure") || String.equals(objName, "Transient")) && String.equals(methName, "wipe") && argCount == 1) {
+                        lo.methodTouchesSecure = true;
+                        u32 arg0Id = (u32) ArrayList.get(e.argIds, 0);
+                        u16 targetReg = 0;
+                        bool foundLocal = false;
+                        if (AstFile.hasExpr(lo.file, arg0Id)) {
+                            AstExpr arg0 = AstFile.exprAt(lo.file, arg0Id);
+                            if (arg0.kind == AstKinds.EXPR_IDENT) {
+                                i32 li = CompLowerUtil.findLocalIdx(lo, arg0.lit);
+                                if (li >= 0 && (bytes) li < ArrayList.len(lo.locals)) {
+                                    CompLocal loc = (CompLocal) ArrayList.get(lo.locals, (bytes) li);
+                                    targetReg = loc.reg;
+                                    foundLocal = true;
+                                }
+                            }
+                        }
+                        if (!foundLocal) {
+                            targetReg = lowerExpr(lo, arg0Id, CompLowerUtil.NONE_U16);
+                        }
+                        CompInstr wp = CompInstr(VexcFormat.OP_SECURE_WIPE, 0, 0, targetReg, 0, 0, 0, 0);
+                        CompLowerUtil.emit(lo, wp);
+                        return CompLowerUtil.allocReg(lo, voidTy, false);
+                    }
+                    if (String.equals(objName, "GpuCompute") && String.equals(methName, "fromDiscrete") && argCount == 2) {
+                        u32 arg1Id = (u32) ArrayList.get(e.argIds, 1);
+                        if (AstFile.hasExpr(lo.file, arg1Id)) {
+                            AstExpr arg1 = AstFile.exprAt(lo.file, arg1Id);
+                            if (arg1.kind == AstKinds.EXPR_FN_REF) {
+                                lo.methodCaps = lo.methodCaps | VexcFormat.CAP_GPU;
+                                u16 devReg = lowerExpr(lo, (u32) ArrayList.get(e.argIds, 0), CompLowerUtil.NONE_U16);
+                                i32 refClsIdx = (arg1.owner.len > 0) ? Overseer.findClassIdx(lo.ov, arg1.owner) : (i32) lo.fileIdx;
+                                i32 refMethIdx = (refClsIdx >= 0) ? Overseer.findMethodIdx(lo.ov, refClsIdx, arg1.target) : -1;
+                                u16 shIdx = 0;
+                                if (refClsIdx >= 0 && refMethIdx >= 0) {
+                                    shIdx = CompLowerUtil.appendShader(lo, refClsIdx, refMethIdx);
+                                }
+                                u16 gpuCompTy = CompLowerUtil.internType(lo, "GpuCompute");
+                                u16 r = CompLowerUtil.allocReg(lo, gpuCompTy, false);
+                                CompInstr gi = CompInstr(VexcFormat.OP_GPU_FROM_DISCRETE, 0, r, devReg, shIdx, 0, 0, 0);
+                                CompLowerUtil.emit(lo, gi);
+                                return r;
+                            }
+                        }
+                    }
+                    if (String.equals(objName, "Bool")) {
+                        if (String.equals(methName, "or") || String.equals(methName, "none")) {
+                            bool isNone = String.equals(methName, "none");
+                            if (argCount == 0) {
+                                return CompLowerUtil.emitConstBool(lo, boolTy, isNone);
+                            }
+                            u16 res = CompLowerUtil.allocReg(lo, boolTy, false);
+                            u16 endLbl = CompLowerUtil.freshLabel(lo);
+                            for (bytes i = 0; i < argCount; i++) {
+                                u16 ar = lowerExpr(lo, (u32) ArrayList.get(e.argIds, i), boolTy);
+                                u16 nextLbl = CompLowerUtil.freshLabel(lo);
+                                CompInstr br = CompInstr(VexcFormat.OP_BR_IF_FALSE, 0, nextLbl, ar, 0, 0, 0, 0);
+                                CompLowerUtil.emit(lo, br);
+                                u16 hitVal = isNone ? 0 : 1;
+                                CompInstr sh = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, hitVal, 0, 0, 0, 0);
+                                CompLowerUtil.emit(lo, sh);
+                                CompInstr jmp = CompInstr(VexcFormat.OP_JMP, 0, endLbl, 0, 0, 0, 0, 0);
+                                CompLowerUtil.emit(lo, jmp);
+                                CompLowerUtil.emitLabel(lo, nextLbl);
+                            }
+                            u16 missVal = isNone ? 1 : 0;
+                            CompInstr sm = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, missVal, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, sm);
+                            CompLowerUtil.emitLabel(lo, endLbl);
+                            return res;
+                        }
+                        if (String.equals(methName, "and")) {
+                            if (argCount == 0) {
+                                return CompLowerUtil.emitConstBool(lo, boolTy, true);
+                            }
+                            u16 res = CompLowerUtil.allocReg(lo, boolTy, false);
+                            u16 falseLbl = CompLowerUtil.freshLabel(lo);
+                            u16 endLbl = CompLowerUtil.freshLabel(lo);
+                            for (bytes i = 0; i < argCount; i++) {
+                                u16 ar = lowerExpr(lo, (u32) ArrayList.get(e.argIds, i), boolTy);
+                                CompInstr br = CompInstr(VexcFormat.OP_BR_IF_FALSE, 0, falseLbl, ar, 0, 0, 0, 0);
+                                CompLowerUtil.emit(lo, br);
+                            }
+                            CompInstr st = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, 1, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, st);
+                            CompInstr jmp = CompInstr(VexcFormat.OP_JMP, 0, endLbl, 0, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, jmp);
+                            CompLowerUtil.emitLabel(lo, falseLbl);
+                            CompInstr sf = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, 0, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, sf);
+                            CompLowerUtil.emitLabel(lo, endLbl);
+                            return res;
+                        }
+                        if (String.equals(methName, "xor") && argCount == 2) {
+                            u16 ra = lowerExpr(lo, (u32) ArrayList.get(e.argIds, 0), boolTy);
+                            u16 rb = lowerExpr(lo, (u32) ArrayList.get(e.argIds, 1), boolTy);
+                            u16 z = CompLowerUtil.emitConstI64(lo, i64Ty, 0);
+                            u16 ba = CompLowerUtil.allocReg(lo, boolTy, false);
+                            CompInstr ca = CompInstr(VexcFormat.OP_CMP_NEQ, 0, ba, ra, z, 0, 0, 0);
+                            CompLowerUtil.emit(lo, ca);
+                            u16 bb = CompLowerUtil.allocReg(lo, boolTy, false);
+                            CompInstr cb = CompInstr(VexcFormat.OP_CMP_NEQ, 0, bb, rb, z, 0, 0, 0);
+                            CompLowerUtil.emit(lo, cb);
+                            u16 res = CompLowerUtil.allocReg(lo, boolTy, false);
+                            CompInstr cx = CompInstr(VexcFormat.OP_CMP_NEQ, 0, res, ba, bb, 0, 0, 0);
+                            CompLowerUtil.emit(lo, cx);
+                            return res;
+                        }
+                    }
+                    if (String.equals(objName, "String") && String.are(methName, "are", "none", "areIgnoreCase")) {
+                        bool isNone = String.equals(methName, "none");
+                        bool isIcase = String.equals(methName, "areIgnoreCase");
+                        if (argCount <= 1) {
+                            return CompLowerUtil.emitConstBool(lo, boolTy, isNone);
+                        }
+                        u16 res = CompLowerUtil.allocReg(lo, boolTy, false);
+                        u16 sReg = lowerExpr(lo, (u32) ArrayList.get(e.argIds, 0), strTy);
+                        u16 strObjId = CompLowerUtil.internName(lo, VexcFormat.CNAME_OBJ, "String", 0, 0, 0);
+                        string eqName = isIcase ? "equalsIgnoreCase" : "equals";
+                        u16 eqMethId = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, eqName, 0, 0, 0);
+                        u16 endLbl = CompLowerUtil.freshLabel(lo);
+                        for (bytes i = 1; i < argCount; i++) {
+                            u16 cReg = lowerExpr(lo, (u32) ArrayList.get(e.argIds, i), strTy);
+                            CompInstr a0 = CompInstr(VexcFormat.OP_ARG, 0, 0, sReg, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, a0);
+                            CompInstr a1 = CompInstr(VexcFormat.OP_ARG, 0, 1, cReg, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, a1);
+                            u16 eqReg = CompLowerUtil.allocReg(lo, boolTy, false);
+                            CompInstr eqCall = CompInstr(VexcFormat.OP_CALL_BUILTIN, 0, eqReg, strObjId, eqMethId, 0, 2, 0);
+                            CompLowerUtil.emit(lo, eqCall);
+                            u16 nextLbl = CompLowerUtil.freshLabel(lo);
+                            CompInstr br = CompInstr(VexcFormat.OP_BR_IF_FALSE, 0, nextLbl, eqReg, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, br);
+                            u16 hitVal = isNone ? 0 : 1;
+                            CompInstr sh = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, hitVal, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, sh);
+                            CompInstr jmp = CompInstr(VexcFormat.OP_JMP, 0, endLbl, 0, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, jmp);
+                            CompLowerUtil.emitLabel(lo, nextLbl);
+                        }
+                        u16 missVal = isNone ? 1 : 0;
+                        CompInstr sm = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, missVal, 0, 0, 0, 0);
+                        CompLowerUtil.emit(lo, sm);
+                        CompLowerUtil.emitLabel(lo, endLbl);
+                        return res;
+                    }
+                    if (CompLowerUtil.isGpuHandleType(objName) || String.equals(objName, "File")) {
+                        ArrayList<u16> gpuOut = ArrayList();
+                        bool okGpu = tryLowerGpuMethod(lo, objName, methName, false, 0, e.argIds, gpuOut);
+                        u16 gpuRes = (ArrayList.len(gpuOut) > 0) ? (u16) ArrayList.get(gpuOut, 0) : 0;
+                        ArrayList.close(gpuOut);
+                        deconstruct(gpuOut);
+                        if (okGpu) {
+                            return gpuRes;
+                        }
+                    }
+                    if ((String.equals(objName, "Number") || String.equals(objName, "UTF8")) && String.are(methName, "are", "none")) {
+                        bool isNone = String.equals(methName, "none");
+                        if (argCount <= 1) {
+                            return CompLowerUtil.emitConstBool(lo, boolTy, isNone);
+                        }
+                        u16 res = CompLowerUtil.allocReg(lo, boolTy, false);
+                        u16 valReg = lowerExpr(lo, (u32) ArrayList.get(e.argIds, 0), CompLowerUtil.NONE_U16);
+                        u16 endLbl = CompLowerUtil.freshLabel(lo);
+                        for (bytes i = 1; i < argCount; i++) {
+                            u16 cReg = lowerExpr(lo, (u32) ArrayList.get(e.argIds, i), CompLowerUtil.NONE_U16);
+                            u16 eqReg = CompLowerUtil.allocReg(lo, boolTy, false);
+                            CompInstr eq = CompInstr(VexcFormat.OP_CMP_EQ, 0, eqReg, valReg, cReg, 0, 0, 0);
+                            CompLowerUtil.emit(lo, eq);
+                            u16 nextLbl = CompLowerUtil.freshLabel(lo);
+                            CompInstr br = CompInstr(VexcFormat.OP_BR_IF_FALSE, 0, nextLbl, eqReg, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, br);
+                            u16 hitVal = isNone ? 0 : 1;
+                            CompInstr sh = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, hitVal, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, sh);
+                            CompInstr jmp = CompInstr(VexcFormat.OP_JMP, 0, endLbl, 0, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, jmp);
+                            CompLowerUtil.emitLabel(lo, nextLbl);
+                        }
+                        u16 missVal = isNone ? 1 : 0;
+                        CompInstr sm = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, missVal, 0, 0, 0, 0);
+                        CompLowerUtil.emit(lo, sm);
+                        CompLowerUtil.emitLabel(lo, endLbl);
+                        return res;
+                    }
+                    if ((String.equals(objName, "Number") || String.equals(objName, "UTF8")) && String.are(methName, "between", "outside") && argCount == 3) {
+                        bool isOut = String.equals(methName, "outside");
+                        u16 valReg = lowerExpr(lo, (u32) ArrayList.get(e.argIds, 0), CompLowerUtil.NONE_U16);
+                        u16 loReg = lowerExpr(lo, (u32) ArrayList.get(e.argIds, 1), CompLowerUtil.NONE_U16);
+                        u16 hiReg = lowerExpr(lo, (u32) ArrayList.get(e.argIds, 2), CompLowerUtil.NONE_U16);
+                        u16 res = CompLowerUtil.allocReg(lo, boolTy, false);
+                        u16 endLbl = CompLowerUtil.freshLabel(lo);
+                        u16 secondLbl = CompLowerUtil.freshLabel(lo);
+                        u16 c1 = CompLowerUtil.allocReg(lo, boolTy, false);
+                        u8 op1 = isOut ? VexcFormat.OP_CMP_LT : VexcFormat.OP_CMP_GTE;
+                        CompInstr cmp1 = CompInstr(op1, 0, c1, valReg, loReg, 0, 0, 0);
+                        CompLowerUtil.emit(lo, cmp1);
+                        CompInstr br1 = CompInstr(VexcFormat.OP_BR_IF_FALSE, 0, secondLbl, c1, 0, 0, 0, 0);
+                        CompLowerUtil.emit(lo, br1);
+                        if (isOut) {
+                            CompInstr hit = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, 1, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, hit);
+                            CompInstr jmp = CompInstr(VexcFormat.OP_JMP, 0, endLbl, 0, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, jmp);
+                            CompLowerUtil.emitLabel(lo, secondLbl);
+                            CompInstr cmp2 = CompInstr(VexcFormat.OP_CMP_GT, 0, res, valReg, hiReg, 0, 0, 0);
+                            CompLowerUtil.emit(lo, cmp2);
+                            CompLowerUtil.emitLabel(lo, endLbl);
+                        } else {
+                            CompInstr cmp2 = CompInstr(VexcFormat.OP_CMP_LTE, 0, res, valReg, hiReg, 0, 0, 0);
+                            CompLowerUtil.emit(lo, cmp2);
+                            CompInstr jmp = CompInstr(VexcFormat.OP_JMP, 0, endLbl, 0, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, jmp);
+                            CompLowerUtil.emitLabel(lo, secondLbl);
+                            CompInstr miss = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, 0, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, miss);
+                            CompLowerUtil.emitLabel(lo, endLbl);
+                        }
+                        return res;
+                    }
+                    if (String.equals(objName, "Object") && String.are(methName, "anyNull", "allNull", "allLive")) {
+                        bool isAny = String.equals(methName, "anyNull");
+                        bool isAllLive = String.equals(methName, "allLive");
+                        if (argCount == 0) {
+                            return CompLowerUtil.emitConstBool(lo, boolTy, !isAny);
+                        }
+                        u16 res = CompLowerUtil.allocReg(lo, boolTy, false);
+                        u16 objId = CompLowerUtil.internName(lo, VexcFormat.CNAME_OBJ, "Object", 0, 0, 0);
+                        u16 isNullId = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, "isNull", 0, 0, 0);
+                        u16 endLbl = CompLowerUtil.freshLabel(lo);
+                        for (bytes i = 0; i < argCount; i++) {
+                            u16 ar = lowerExpr(lo, (u32) ArrayList.get(e.argIds, i), CompLowerUtil.NONE_U16);
+                            CompInstr a0 = CompInstr(VexcFormat.OP_ARG, 0, 0, ar, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, a0);
+                            u16 nr = CompLowerUtil.allocReg(lo, boolTy, false);
+                            CompInstr nc = CompInstr(VexcFormat.OP_CALL_BUILTIN, 0, nr, objId, isNullId, 0, 1, 0);
+                            CompLowerUtil.emit(lo, nc);
+                            u16 testReg = nr;
+                            if (isAllLive) {
+                                testReg = CompLowerUtil.allocReg(lo, boolTy, false);
+                                CompInstr nt = CompInstr(VexcFormat.OP_NOT, 0, testReg, nr, 0, 0, 0, 0);
+                                CompLowerUtil.emit(lo, nt);
+                            }
+                            u16 nextLbl = CompLowerUtil.freshLabel(lo);
+                            if (isAny) {
+                                CompInstr br = CompInstr(VexcFormat.OP_BR_IF_FALSE, 0, nextLbl, testReg, 0, 0, 0, 0);
+                                CompLowerUtil.emit(lo, br);
+                                CompInstr sh = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, 1, 0, 0, 0, 0);
+                                CompLowerUtil.emit(lo, sh);
+                                CompInstr jmp = CompInstr(VexcFormat.OP_JMP, 0, endLbl, 0, 0, 0, 0, 0);
+                                CompLowerUtil.emit(lo, jmp);
+                                CompLowerUtil.emitLabel(lo, nextLbl);
+                            } else {
+                                CompInstr br = CompInstr(VexcFormat.OP_BR_IF_FALSE, 0, nextLbl, testReg, 0, 0, 0, 0);
+                                CompLowerUtil.emit(lo, br);
+                                u16 contLbl = CompLowerUtil.freshLabel(lo);
+                                CompInstr jc = CompInstr(VexcFormat.OP_JMP, 0, contLbl, 0, 0, 0, 0, 0);
+                                CompLowerUtil.emit(lo, jc);
+                                CompLowerUtil.emitLabel(lo, nextLbl);
+                                CompInstr sf = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, 0, 0, 0, 0, 0);
+                                CompLowerUtil.emit(lo, sf);
+                                CompInstr je = CompInstr(VexcFormat.OP_JMP, 0, endLbl, 0, 0, 0, 0, 0);
+                                CompLowerUtil.emit(lo, je);
+                                CompLowerUtil.emitLabel(lo, contLbl);
+                            }
+                        }
+                        u16 defVal = isAny ? 0 : 1;
+                        CompInstr sdef = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, defVal, 0, 0, 0, 0);
+                        CompLowerUtil.emit(lo, sdef);
+                        CompLowerUtil.emitLabel(lo, endLbl);
+                        return res;
+                    }
+                    if (String.equals(objName, "String") && String.are(methName, "startsWithAny", "endsWithAny", "containsAny")) {
+                        string innerName = "contains";
+                        if (String.equals(methName, "startsWithAny")) {
+                            innerName = "startsWith";
+                        } else if (String.equals(methName, "endsWithAny")) {
+                            innerName = "endsWith";
+                        }
+                        if (argCount <= 1) {
+                            return CompLowerUtil.emitConstBool(lo, boolTy, false);
+                        }
+                        u16 res = CompLowerUtil.allocReg(lo, boolTy, false);
+                        u16 sReg = lowerExpr(lo, (u32) ArrayList.get(e.argIds, 0), strTy);
+                        u16 strObjId = CompLowerUtil.internName(lo, VexcFormat.CNAME_OBJ, "String", 0, 0, 0);
+                        u16 innerId = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, innerName, 0, 0, 0);
+                        u16 endLbl = CompLowerUtil.freshLabel(lo);
+                        for (bytes i = 1; i < argCount; i++) {
+                            u16 cReg = lowerExpr(lo, (u32) ArrayList.get(e.argIds, i), strTy);
+                            CompInstr a0 = CompInstr(VexcFormat.OP_ARG, 0, 0, sReg, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, a0);
+                            CompInstr a1 = CompInstr(VexcFormat.OP_ARG, 0, 1, cReg, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, a1);
+                            u16 mr = CompLowerUtil.allocReg(lo, boolTy, false);
+                            CompInstr mc = CompInstr(VexcFormat.OP_CALL_BUILTIN, 0, mr, strObjId, innerId, 0, 2, 0);
+                            CompLowerUtil.emit(lo, mc);
+                            u16 nextLbl = CompLowerUtil.freshLabel(lo);
+                            CompInstr br = CompInstr(VexcFormat.OP_BR_IF_FALSE, 0, nextLbl, mr, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, br);
+                            CompInstr sh = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, 1, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, sh);
+                            CompInstr jmp = CompInstr(VexcFormat.OP_JMP, 0, endLbl, 0, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, jmp);
+                            CompLowerUtil.emitLabel(lo, nextLbl);
+                        }
+                        CompInstr sf = CompInstr(VexcFormat.OP_CONST_BOOL, 0, res, 0, 0, 0, 0, 0);
+                        CompLowerUtil.emit(lo, sf);
+                        CompLowerUtil.emitLabel(lo, endLbl);
+                        return res;
+                    }
+                    if (String.equals(objName, "Array") && argCount == 1) {
+                        u32 a0Id = (u32) ArrayList.get(e.argIds, 0);
+                        if (String.equals(methName, "view")) {
+                            return lowerExpr(lo, a0Id, hintTypeIdx);
+                        }
+                        if (String.equals(methName, "length")) {
+                            u16 sr = lowerExpr(lo, a0Id, CompLowerUtil.NONE_U16);
+                            u16 lr = CompLowerUtil.allocReg(lo, CompLowerUtil.internType(lo, "bytes"), false);
+                            CompInstr sl = CompInstr(VexcFormat.OP_SLICE_LEN, 0, lr, sr, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, sl);
+                            return lr;
+                        }
+                        if (String.equals(methName, "isEmpty") || String.equals(methName, "hasItems")) {
+                            bool isEmpty = String.equals(methName, "isEmpty");
+                            u16 sr = lowerExpr(lo, a0Id, CompLowerUtil.NONE_U16);
+                            u16 lr = CompLowerUtil.allocReg(lo, CompLowerUtil.internType(lo, "bytes"), false);
+                            CompInstr sl = CompInstr(VexcFormat.OP_SLICE_LEN, 0, lr, sr, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, sl);
+                            u16 zr = CompLowerUtil.emitConstI64(lo, i64Ty, 0);
+                            u16 res = CompLowerUtil.allocReg(lo, boolTy, false);
+                            u8 cop = isEmpty ? VexcFormat.OP_CMP_EQ : VexcFormat.OP_CMP_GT;
+                            CompInstr cmp = CompInstr(cop, 0, res, lr, zr, 0, 0, 0);
+                            CompLowerUtil.emit(lo, cmp);
+                            return res;
+                        }
+                    }
+                }
+            }
+
+            if (cal.kind == AstKinds.EXPR_IDENT && String.equals(cal.lit, "GpuDevice")) {
+                lo.methodCaps = lo.methodCaps | VexcFormat.CAP_GPU;
+                ArrayList<u16> emptyArgs = ArrayList();
+                u16 devTy = CompLowerUtil.internType(lo, "GpuDevice");
+                u16 r = CompLowerUtil.emitCapCall(lo, VexcFormat.CAP_OP_GPU_DEVICE_CREATE, VexcFormat.CAP_BIT_GPU, emptyArgs, 0, devTy);
+                ArrayList.close(emptyArgs);
+                deconstruct(emptyArgs);
+                return r;
+            }
+            if (cal.kind == AstKinds.EXPR_IDENT && String.equals(cal.lit, "GpuBuffer") && argCount >= 2) {
+                lo.methodCaps = lo.methodCaps | VexcFormat.CAP_GPU;
+                ArrayList<u16> bArgs = ArrayList();
+                ArrayList.add(bArgs, lowerExpr(lo, (u32) ArrayList.get(e.argIds, 0), CompLowerUtil.NONE_U16));
+                ArrayList.add(bArgs, lowerExpr(lo, (u32) ArrayList.get(e.argIds, 1), CompLowerUtil.NONE_U16));
+                u16 bufTy = CompLowerUtil.internType(lo, "GpuBuffer");
+                u16 r = CompLowerUtil.emitCapCall(lo, VexcFormat.CAP_OP_GPU_BUFFER_ALLOC, VexcFormat.CAP_BIT_GPU, bArgs, 2, bufTy);
+                ArrayList.close(bArgs);
+                deconstruct(bArgs);
+                return r;
+            }
+            if (cal.kind == AstKinds.EXPR_IDENT && String.equals(cal.lit, "Array") && argCount >= 1) {
+                string elemStr = "i64";
+                if (ArrayList.len(e.genericArgs) > 0) {
+                    elemStr = (string) ArrayList.get(e.genericArgs, 0);
+                } else if (hintTypeIdx != CompLowerUtil.NONE_U16 && (bytes) hintTypeIdx < ArrayList.len(lo.unit.names)) {
+                    CompNameEntry ne = (CompNameEntry) ArrayList.get(lo.unit.names, (bytes) hintTypeIdx);
+                    elemStr = ne.text;
+                }
+                u16 elemTy = CompLowerUtil.internType(lo, elemStr);
+                u16 countReg = lowerExpr(lo, (u32) ArrayList.get(e.argIds, 0), i64Ty);
+                u16 elemSz = (u16) (CompLowerUtil.typeByteSize(lo.ov, elemStr) & 0xFFFF);
+                u16 r = CompLowerUtil.allocRegEx(lo, elemTy, elemTy, VexcFormat.CREG_SLICE, true);
+                CompInstr al = CompInstr(VexcFormat.OP_ALLOC_SLICE, 0, r, elemTy, countReg, elemSz, 0, 0);
+                CompLowerUtil.emit(lo, al);
+                return r;
+            }
+            if (cal.kind == AstKinds.EXPR_IDENT) {
+                i32 ctorIdx = Overseer.findClassIdx(lo.ov, cal.lit);
+                if (ctorIdx >= 0 && (bytes) ctorIdx < Overseer.fileCount(lo.ov)) {
+                    AstFile ctorCls = Overseer.fileAt(lo.ov, (bytes) ctorIdx);
+                    if (ctorCls.hasStruct && !ctorCls.isScalar) {
+                        u16 cTypeIdx = CompLowerUtil.internType(lo, ctorCls.className);
+                        StructLayout lay = Substrate.computeClassLayout(lo.ov, ctorIdx);
+                        i64 objSize = (i64) lay.sizeBytes;
+                        StructLayout.close(lay);
+                        deconstruct(lay);
+                        u16 objReg = CompLowerUtil.allocReg(lo, cTypeIdx, false);
+                        CompInstr al = CompInstr(VexcFormat.OP_ALLOC_OBJ, 0, objReg, cTypeIdx, 0, 0, 0, objSize);
+                        CompLowerUtil.emit(lo, al);
+
+                        i32 ctorMethIdx = Overseer.findMethodIdx(lo.ov, ctorIdx, "construct");
+                        AstMethod dummy = AstMethod("void", "construct", 0);
+                        AstMethod cmRef = dummy;
+                        bool hasCm = false;
+                        if (ctorMethIdx >= 0 && (bytes) ctorMethIdx < ArrayList.len(ctorCls.methods)) {
+                            cmRef = (AstMethod) ArrayList.get(ctorCls.methods, (bytes) ctorMethIdx);
+                            hasCm = true;
+                        }
+                        u16 finalArgc = lowerCallArgsWithVariadic(lo, cmRef, hasCm, true, objReg, e.argIds);
+                        AstMethod.close(dummy);
+                        deconstruct(dummy);
+                        u16 retVoid = CompLowerUtil.allocReg(lo, voidTy, false);
+                        u16 ctorId = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, "construct", 0, 0, 0);
+                        if ((u32) ctorIdx == lo.fileIdx) {
+                            CompInstr ci = CompInstr(VexcFormat.OP_CALL_LOCAL, 0, retVoid, ctorId, 0, finalArgc, 0, 0);
+                            CompLowerUtil.emit(lo, ci);
+                        } else {
+                            string pref = (ctorCls.vexcSymbolPrefix.len > 0) ? ctorCls.vexcSymbolPrefix : ctorCls.className;
+                            u16 objId = CompLowerUtil.internName(lo, VexcFormat.CNAME_OBJ, pref, 0, 0, 0);
+                            CompInstr ci = CompInstr(VexcFormat.OP_CALL_CLASS, 0, retVoid, objId, ctorId, 0, finalArgc, 0);
+                            CompLowerUtil.emit(lo, ci);
+                        }
+                        return objReg;
+                    }
+                }
+            }
+
+            if (cal.kind == AstKinds.EXPR_MEMBER && AstFile.hasExpr(lo.file, cal.objectId)) {
+                AstExpr mobj = AstFile.exprAt(lo.file, cal.objectId);
+                bool isStaticIdent = false;
+                if (mobj.kind == AstKinds.EXPR_IDENT) {
+                    if (CompLowerUtil.isBuiltinClass(mobj.lit)) {
+                        isStaticIdent = true;
+                    } else if (CompLowerUtil.findLocalIdx(lo, mobj.lit) < 0) {
+                        if (Overseer.findClassIdx(lo.ov, mobj.lit) >= 0 || Overseer.findParamDeclIdx(lo.ov, (i32) lo.fileIdx, mobj.lit) >= 0) {
+                            isStaticIdent = true;
+                        }
+                    }
+                }
+                if (!isStaticIdent) {
+                    return lowerInstanceCall(lo, e, cal, hintTypeIdx);
+                }
+            }
+
+            if (cal.kind == AstKinds.EXPR_IDENT) {
+                return lowerLocalOrExternCall(lo, e, cal.lit, hintTypeIdx);
+            }
+
+            if (cal.kind == AstKinds.EXPR_MEMBER && AstFile.hasExpr(lo.file, cal.objectId)) {
+                AstExpr mobj = AstFile.exprAt(lo.file, cal.objectId);
+                if (mobj.kind == AstKinds.EXPR_IDENT) {
+                    return lowerStaticClassCall(lo, e, mobj.lit, cal.field, hintTypeIdx);
+                }
+            }
+        }
+        return CompLowerUtil.allocReg(lo, voidTy, false);
+    }
+
+    /**
+     * Lowers an instance method or function-field call `expr.method(args...)`.
+     *
+     * @param lo          active lowerer state
+     * @param e           call expression AST record
+     * @param cal         member callee expression AST record
+     * @param hintTypeIdx expected return type index hint
+     * @return virtual register holding the call result
+     */
+    private u16 lowerInstanceCall(CompLowerer lo, AstExpr e, AstExpr cal, u16 hintTypeIdx) {
+        u16 voidTy = CompLowerUtil.internType(lo, "void");
+        u16 selfReg = lowerExpr(lo, cal.objectId, CompLowerUtil.NONE_U16);
+        string clsName = CompLowerUtil.regTypeName(lo, selfReg);
+        string methName = cal.field;
+        if (CompLowerUtil.isGpuHandleType(clsName)) {
+            ArrayList<u16> gpuOut = ArrayList();
+            bool okGpu = tryLowerGpuMethod(lo, clsName, methName, true, selfReg, e.argIds, gpuOut);
+            u16 gpuRes = (ArrayList.len(gpuOut) > 0) ? (u16) ArrayList.get(gpuOut, 0) : 0;
+            ArrayList.close(gpuOut);
+            deconstruct(gpuOut);
+            if (okGpu) {
+                return gpuRes;
+            }
+        }
+        i32 tclsIdx = (clsName.len > 0) ? Overseer.findClassIdx(lo.ov, clsName) : -1;
+        if (tclsIdx >= 0 && (bytes) tclsIdx < Overseer.fileCount(lo.ov)) {
+            AstFile tcls = Overseer.fileAt(lo.ov, (bytes) tclsIdx);
+            bytes fc = ArrayList.len(tcls.fields);
+            for (bytes fi = 0; fi < fc; fi++) {
+                AstField af = (AstField) ArrayList.get(tcls.fields, fi);
+                if (af.isFnField && String.equals(af.name, methName)) {
+                    u16 u64Ty = CompLowerUtil.internType(lo, "u64");
+                    u16 fNameId = CompLowerUtil.internName(lo, VexcFormat.CNAME_FIELD, methName, 0, 0, 0);
+                    u16 fnReg = CompLowerUtil.allocReg(lo, u64Ty, false);
+                    CompInstr gf = CompInstr(VexcFormat.OP_GET_FIELD, 0, fnReg, selfReg, fNameId, 0, 0, 0);
+                    CompLowerUtil.emit(lo, gf);
+                    AstMethod dummy = AstMethod("void", "", 0);
+                    u16 finalArgc = lowerCallArgsWithVariadic(lo, dummy, false, false, 0, e.argIds);
+                    AstMethod.close(dummy);
+                    deconstruct(dummy);
+                    u16 fnRty = (af.fnReturnType.len > 0) ? CompLowerUtil.internType(lo, af.fnReturnType) : voidTy;
+                    u16 fr = CompLowerUtil.allocReg(lo, fnRty, false);
+                    CompInstr fci = CompInstr(VexcFormat.OP_CALL_INDIRECT, 0, fr, fnReg, 0, finalArgc, 0, 0);
+                    CompLowerUtil.emit(lo, fci);
+                    return fr;
+                }
+            }
+        }
+        i32 ownerIdx = tclsIdx;
+        i32 tmIdx = (ownerIdx >= 0) ? Overseer.findMethodIdx(lo.ov, ownerIdx, methName) : -1;
+        u32 hop = 0;
+        while (tmIdx < 0 && ownerIdx >= 0 && (bytes) ownerIdx < Overseer.fileCount(lo.ov) && hop < 16) {
+            AstFile oc = Overseer.fileAt(lo.ov, (bytes) ownerIdx);
+            if (oc.parentName.len == 0) {
+                break;
+            }
+            ownerIdx = Overseer.findClassIdx(lo.ov, oc.parentName);
+            if (ownerIdx >= 0) {
+                tmIdx = Overseer.findMethodIdx(lo.ov, ownerIdx, methName);
+            }
+            hop = hop + 1;
+        }
+        AstMethod dummyM = AstMethod("void", "", 0);
+        AstMethod tm = dummyM;
+        bool hasTm = false;
+        if (tmIdx >= 0 && ownerIdx >= 0 && (bytes) ownerIdx < Overseer.fileCount(lo.ov)) {
+            AstFile oc = Overseer.fileAt(lo.ov, (bytes) ownerIdx);
+            if ((bytes) tmIdx < ArrayList.len(oc.methods)) {
+                tm = (AstMethod) ArrayList.get(oc.methods, (bytes) tmIdx);
+                hasTm = true;
+            }
+        }
+        u16 rty = voidTy;
+        bool rSlice = false;
+        if (hasTm && tm.returnType.len > 0) {
+            string retTyStr = tm.returnType;
+            if (String.equals(retTyStr, "Self") && tclsIdx >= 0 && (bytes) tclsIdx < Overseer.fileCount(lo.ov)) {
+                AstFile tc = Overseer.fileAt(lo.ov, (bytes) tclsIdx);
+                retTyStr = tc.className;
+            }
+            string unwrapped = CompLowerUtil.unwrapArrayTypeName(retTyStr, tm.returnGenericArgs, tm.returnIsSlice);
+            rSlice = CompLowerUtil.unwrapArrayIsSlice(retTyStr, tm.returnGenericArgs, tm.returnIsSlice);
+            rty = CompLowerUtil.internType(lo, unwrapped);
+        } else if (tclsIdx < 0 && hintTypeIdx != CompLowerUtil.NONE_U16) {
+            rty = hintTypeIdx;
+        }
+        u16 finalArgc = lowerCallArgsWithVariadic(lo, tm, hasTm, true, selfReg, e.argIds);
+        AstMethod.close(dummyM);
+        deconstruct(dummyM);
+        u16 mId = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, methName, 0, 0, 0);
+        u16 r = CompLowerUtil.allocReg(lo, rty, rSlice);
+        if (tclsIdx >= 0 && (u32) tclsIdx == lo.fileIdx) {
+            CompInstr ins = CompInstr(VexcFormat.OP_CALL_LOCAL, 0, r, mId, 0, finalArgc, 0, 0);
+            CompLowerUtil.emit(lo, ins);
+        } else {
+            string pref = (clsName.len > 0) ? clsName : lo.file.className;
+            if (tclsIdx >= 0 && (bytes) tclsIdx < Overseer.fileCount(lo.ov)) {
+                AstFile tc = Overseer.fileAt(lo.ov, (bytes) tclsIdx);
+                if (tc.vexcSymbolPrefix.len > 0) {
+                    pref = tc.vexcSymbolPrefix;
+                }
+            }
+            u16 objId = CompLowerUtil.internName(lo, VexcFormat.CNAME_OBJ, pref, 0, 0, 0);
+            CompInstr ins = CompInstr(VexcFormat.OP_CALL_CLASS, 0, r, objId, mId, 0, finalArgc, 0);
+            CompLowerUtil.emit(lo, ins);
+        }
+        return r;
+    }
+
+    /**
+     * Lowers an unqualified call `fnName(args...)` (indirect fn-var, `param`
+     * variant dispatch, local method, or extern function).
+     *
+     * @param lo          active lowerer state
+     * @param e           call expression AST record
+     * @param fnName      callee identifier
+     * @param hintTypeIdx expected return type index hint
+     * @return virtual register holding the call result
+     */
+    private u16 lowerLocalOrExternCall(CompLowerer lo, AstExpr e, string fnName, u16 hintTypeIdx) {
+        u16 i64Ty = CompLowerUtil.internType(lo, "i64");
+        u16 boolTy = CompLowerUtil.internType(lo, "bool");
+        u16 voidTy = CompLowerUtil.internType(lo, "void");
+        bytes argCount = ArrayList.len(e.argIds);
+        AstMethod dummyM = AstMethod("void", "", 0);
+
+        i32 fli = CompLowerUtil.findLocalIdx(lo, fnName);
+        if (fli >= 0 && (bytes) fli < ArrayList.len(lo.locals)) {
+            CompLocal fnLoc = (CompLocal) ArrayList.get(lo.locals, (bytes) fli);
+            if (fnLoc.isFnVar) {
+                u16 finalArgc = lowerCallArgsWithVariadic(lo, dummyM, false, false, 0, e.argIds);
+                AstMethod.close(dummyM);
+                deconstruct(dummyM);
+                u16 r = CompLowerUtil.allocReg(lo, fnLoc.fnRetTypeIdx, false);
+                CompInstr ins = CompInstr(VexcFormat.OP_CALL_INDIRECT, 0, r, fnLoc.reg, 0, finalArgc, 0, 0);
+                CompLowerUtil.emit(lo, ins);
+                return r;
+            }
+        }
+        bool isExt = CompLowerUtil.isFileExternFn(lo.file, fnName);
+        u16 rty = voidTy;
+        bool rSlice = false;
+        i32 lmIdx = isExt ? -1 : Overseer.findMethodIdx(lo.ov, (i32) lo.fileIdx, fnName);
+        AstMethod lm = dummyM;
+        bool hasLm = false;
+        if (lmIdx >= 0 && (bytes) lmIdx < ArrayList.len(lo.file.methods)) {
+            lm = (AstMethod) ArrayList.get(lo.file.methods, (bytes) lmIdx);
+            hasLm = true;
+        }
+        if (hasLm && lm.returnType.len > 0) {
+            string lret = CompLowerUtil.unwrapArrayTypeName(lm.returnType, lm.returnGenericArgs, lm.returnIsSlice);
+            rSlice = CompLowerUtil.unwrapArrayIsSlice(lm.returnType, lm.returnGenericArgs, lm.returnIsSlice);
+            rty = CompLowerUtil.internType(lo, lret);
+        } else {
+            string efRet = CompLowerUtil.findExternFnReturnType(lo.file, fnName);
+            if (efRet.len > 0) {
+                rty = CompLowerUtil.internType(lo, efRet);
+                rSlice = CompLowerUtil.findExternFnReturnIsSlice(lo.file, fnName);
+            } else if (hintTypeIdx != CompLowerUtil.NONE_U16) {
+                rty = hintTypeIdx;
+            }
+        }
+        if (!isExt && hasLm && ArrayList.len(lm.params) >= 1 && argCount >= 1) {
+            AstParam p0 = (AstParam) ArrayList.get(lm.params, 0);
+            i32 dispOwner = CompLowerUtil.resolveParamOwnerIdx(lo.ov, lo.fileIdx, p0);
+            i32 dispDecl = CompLowerUtil.resolveParamDeclIdx(lo.ov, lo.fileIdx, p0);
+            if (dispOwner >= 0 && dispDecl >= 0 && (bytes) dispOwner < Overseer.fileCount(lo.ov)) {
+                AstFile dof = Overseer.fileAt(lo.ov, (bytes) dispOwner);
+                if ((bytes) dispDecl < ArrayList.len(dof.paramDecls)) {
+                    AstParamDecl dispPd = (AstParamDecl) ArrayList.get(dof.paramDecls, (bytes) dispDecl);
+                    bytes argc = (argCount < 16) ? argCount : 16;
+                    ArrayList<u16> argRegs = ArrayList();
+                    for (bytes ai = 0; ai < argc; ai++) {
+                        ArrayList.add(argRegs, lowerExpr(lo, (u32) ArrayList.get(e.argIds, ai), CompLowerUtil.NONE_U16));
+                    }
+                    u16 a0r = (ArrayList.len(argRegs) > 0) ? (u16) ArrayList.get(argRegs, 0) : 0;
+                    u16 tagReg = CompLowerUtil.allocReg(lo, i64Ty, false);
+                    CompInstr rs = CompInstr(VexcFormat.OP_RANGE_START, 0, tagReg, a0r, 0, 0, 0, 0);
+                    CompLowerUtil.emit(lo, rs);
+                    u16 resReg = CompLowerUtil.allocReg(lo, rty, rSlice);
+                    u16 endLbl = CompLowerUtil.freshLabel(lo);
+                    bytes vc = ArrayList.len(dispPd.variants);
+                    bytes arLen = ArrayList.len(argRegs);
+                    for (bytes vi = 0; vi < vc; vi++) {
+                        u16 nextLbl = CompLowerUtil.freshLabel(lo);
+                        u16 cTag = CompLowerUtil.emitConstI64(lo, i64Ty, (i64) vi);
+                        u16 eqR = CompLowerUtil.allocReg(lo, boolTy, false);
+                        CompInstr ce = CompInstr(VexcFormat.OP_CMP_EQ, 0, eqR, tagReg, cTag, 0, 0, 0);
+                        CompLowerUtil.emit(lo, ce);
+                        CompInstr br = CompInstr(VexcFormat.OP_BR_IF_FALSE, 0, nextLbl, eqR, 0, 0, 0, 0);
+                        CompLowerUtil.emit(lo, br);
+                        for (bytes ai = 0; ai < argc && ai < arLen; ai++) {
+                            u16 pr = (u16) ArrayList.get(argRegs, ai);
+                            CompInstr pa = CompInstr(VexcFormat.OP_ARG, 0, (u16) (ai & 0xFFFF), pr, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, pa);
+                        }
+                        AstParamVariant pv = (AstParamVariant) ArrayList.get(dispPd.variants, vi);
+                        string mang = CompLowerUtil.mangleVariantMethod(fnName, pv.name);
+                        u16 vFnId = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, mang, 0, 0, 0);
+                        u16 callR = CompLowerUtil.allocReg(lo, rty, rSlice);
+                        CompInstr ci = CompInstr(VexcFormat.OP_CALL_LOCAL, 0, callR, vFnId, 0, (u16) (argc & 0xFFFF), 0, 0);
+                        CompLowerUtil.emit(lo, ci);
+                        if (rty != voidTy) {
+                            CompInstr mv = CompInstr(VexcFormat.OP_MOV, 0, resReg, callR, 0, 0, 0, 0);
+                            CompLowerUtil.emit(lo, mv);
+                        }
+                        CompInstr je = CompInstr(VexcFormat.OP_JMP, 0, endLbl, 0, 0, 0, 0, 0);
+                        CompLowerUtil.emit(lo, je);
+                        CompLowerUtil.emitLabel(lo, nextLbl);
+                    }
+                    ArrayList.close(argRegs);
+                    deconstruct(argRegs);
+                    CompLowerUtil.emitLabel(lo, endLbl);
+                    AstMethod.close(dummyM);
+                    deconstruct(dummyM);
+                    return resReg;
+                }
+            }
+        }
+        u16 finalArgc = lowerCallArgsWithVariadic(lo, lm, hasLm && !isExt, false, 0, e.argIds);
+        AstMethod.close(dummyM);
+        deconstruct(dummyM);
+        u8 nk = isExt ? VexcFormat.CNAME_EXTERN_FN : VexcFormat.CNAME_STR;
+        u16 fnId = CompLowerUtil.internName(lo, nk, fnName, 0, 0, 0);
+        u16 r = CompLowerUtil.allocReg(lo, rty, rSlice);
+        u8 cop = isExt ? VexcFormat.OP_CALL_EXTERN : VexcFormat.OP_CALL_LOCAL;
+        CompInstr ins = CompInstr(cop, 0, r, fnId, 0, finalArgc, 0, 0);
+        CompLowerUtil.emit(lo, ins);
+        return r;
+    }
+
+    /**
+     * Lowers a static class, builtin class, or `param` variant constructor call.
+     *
+     * @param lo          active lowerer state
+     * @param e           call expression AST record
+     * @param objName     qualifying class or `param` declaration name
+     * @param methName    method or variant constructor name
+     * @param hintTypeIdx expected return type index hint
+     * @return virtual register holding the call result
+     */
+    private u16 lowerStaticClassCall(CompLowerer lo, AstExpr e, string objName, string methName, u16 hintTypeIdx) {
+        u16 i64Ty = CompLowerUtil.internType(lo, "i64");
+        u16 boolTy = CompLowerUtil.internType(lo, "bool");
+        u16 voidTy = CompLowerUtil.internType(lo, "void");
+        i32 ctxIdx = (i32) lo.fileIdx;
+        bytes argCount = ArrayList.len(e.argIds);
+
+        i32 ctorOwner = Overseer.findParamDeclOwnerIdx(lo.ov, ctxIdx, objName);
+        i32 ctorDecl = Overseer.findParamDeclIdx(lo.ov, ctxIdx, objName);
+        if (ctorOwner >= 0 && ctorDecl >= 0) {
+            i32 ctorTag = Overseer.findParamVariantIdx(lo.ov, ctorOwner, ctorDecl, methName);
+            if (ctorTag >= 0 && (bytes) ctorOwner < Overseer.fileCount(lo.ov)) {
+                AstFile cof = Overseer.fileAt(lo.ov, (bytes) ctorOwner);
+                if ((bytes) ctorDecl < ArrayList.len(cof.paramDecls)) {
+                    AstParamDecl cpd = (AstParamDecl) ArrayList.get(cof.paramDecls, (bytes) ctorDecl);
+                    if ((bytes) ctorTag < ArrayList.len(cpd.variants)) {
+                        AstParamVariant cpv = (AstParamVariant) ArrayList.get(cpd.variants, (bytes) ctorTag);
+                        u16 rTy = CompLowerUtil.internType(lo, "range");
+                        u16 tagR = CompLowerUtil.emitConstI64(lo, i64Ty, (i64) ctorTag);
+                        u16 payU64 = 0;
+                        if (cpv.hasPayload && argCount >= 1) {
+                            u16 pHint = CompLowerUtil.internType(lo, cpv.payloadType);
+                            u16 argR = lowerExpr(lo, (u32) ArrayList.get(e.argIds, 0), pHint);
+                            if (String.are(cpv.payloadType, "f64", "double", "f32", "float")) {
+                                payU64 = CompLowerUtil.allocReg(lo, CompLowerUtil.internType(lo, "u64"), false);
+                                CompInstr bc = CompInstr(VexcFormat.OP_BITCAST, 0, payU64, argR, 0, 0, 0, 0);
+                                CompLowerUtil.emit(lo, bc);
+                            } else {
+                                payU64 = argR;
+                            }
+                        } else {
+                            payU64 = CompLowerUtil.emitConstI64(lo, i64Ty, 0);
+                        }
+                        u16 pr = CompLowerUtil.allocReg(lo, rTy, false);
+                        CompInstr rm = CompInstr(VexcFormat.OP_RANGE_MAKE, 0, pr, tagR, payU64, 0, 0, 0);
+                        CompLowerUtil.emit(lo, rm);
+                        return pr;
+                    }
+                }
+            }
+        }
+
+        bool isBuiltin = CompLowerUtil.isBuiltinClass(objName);
+        lo.methodCaps = lo.methodCaps | CompLowerUtil.capsForClassCall(objName);
+        string targetPrefix = objName;
+        u16 rty = voidTy;
+        bool rSlice = false;
+        AstMethod dummyM = AstMethod("void", "", 0);
+        AstMethod tm = dummyM;
+        bool hasTm = false;
+        if (!isBuiltin) {
+            i32 tclsIdx = Overseer.findClassIdx(lo.ov, objName);
+            if (tclsIdx >= 0 && (bytes) tclsIdx < Overseer.fileCount(lo.ov)) {
+                AstFile tc = Overseer.fileAt(lo.ov, (bytes) tclsIdx);
+                if (tc.vexcSymbolPrefix.len > 0) {
+                    targetPrefix = tc.vexcSymbolPrefix;
+                } else {
+                    targetPrefix = tc.className;
+                }
+                i32 tmIdx = Overseer.findMethodIdx(lo.ov, tclsIdx, methName);
+                if (tmIdx >= 0 && (bytes) tmIdx < ArrayList.len(tc.methods)) {
+                    tm = (AstMethod) ArrayList.get(tc.methods, (bytes) tmIdx);
+                    hasTm = true;
+                    if (tm.returnType.len > 0) {
+                        string tret = CompLowerUtil.unwrapArrayTypeName(tm.returnType, tm.returnGenericArgs, tm.returnIsSlice);
+                        rSlice = CompLowerUtil.unwrapArrayIsSlice(tm.returnType, tm.returnGenericArgs, tm.returnIsSlice);
+                        rty = CompLowerUtil.internType(lo, tret);
+                    }
+                }
+            }
+        } else if (String.equals(objName, "String") && String.are(methName, "equals", "equalsIgnoreCase", "hasText", "startsWith", "endsWith", "contains")) {
+            rty = boolTy;
+        } else if (String.equals(objName, "UTF8") && String.are(methName, "isAlpha", "isDigit", "isHex", "isSpace", "isIdentStart", "isIdentPart")) {
+            rty = boolTy;
+        } else if (String.equals(objName, "Array") && String.equals(methName, "has")) {
+            rty = boolTy;
+        } else if (String.equals(objName, "Struct")) {
+            if (String.are(methName, "join", "innerJoin", "leftJoin", "rightJoin", "fullJoin", "semiJoin", "antiJoin")) {
+                rty = i64Ty;
+                rSlice = true;
+            } else if (String.are(methName, "pairCount", "groupCount", "distinctCount")) {
+                rty = CompLowerUtil.internType(lo, "bytes");
+            } else if (String.are(methName, "leftAt", "rightAt")) {
+                rty = i64Ty;
+            } else if (String.are(methName, "hasLeft", "hasRight")) {
+                rty = boolTy;
+            }
+        } else if (String.equals(objName, "Object") && String.equals(methName, "isNull")) {
+            rty = boolTy;
+        } else if (String.equals(objName, "Compiler")) {
+            if (String.are(methName, "load", "loadUntrusted", "loadTrusted", "loadSource", "loadFile")) {
+                rty = CompLowerUtil.internType(lo, "Class");
+            } else if (String.equals(methName, "lastError")) {
+                rty = CompLowerUtil.internType(lo, "string");
+            } else if (String.equals(methName, "unload")) {
+                rty = boolTy;
+            }
+        } else if (String.equals(objName, "RawAbi")) {
+            if (String.equals(methName, "readI32")) {
+                rty = CompLowerUtil.internType(lo, "i32");
+            } else {
+                rty = CompLowerUtil.internType(lo, "u64");
+            }
+        } else if (String.equals(objName, "Function") && String.equals(methName, "get")) {
+            rty = CompLowerUtil.internType(lo, "u64");
+        } else if (String.equals(objName, "Class")) {
+            if (String.are(methName, "hasAnnotation", "fieldHasAnnotation", "methodHasAnnotation", "isInstance")) {
+                rty = boolTy;
+            } else if (String.are(methName, "annotationCount", "size")) {
+                rty = CompLowerUtil.internType(lo, "bytes");
+            } else if (String.are(methName, "name", "annotationName", "annotationArg", "fieldAnnotationArg", "methodAnnotationArg")) {
+                rty = CompLowerUtil.internType(lo, "string");
+            }
+        } else if (hintTypeIdx != CompLowerUtil.NONE_U16) {
+            rty = hintTypeIdx;
+        }
+        u16 finalArgc = lowerCallArgsWithVariadic(lo, tm, hasTm && !isBuiltin, false, 0, e.argIds);
+        AstMethod.close(dummyM);
+        deconstruct(dummyM);
+        u16 objId = CompLowerUtil.internName(lo, VexcFormat.CNAME_OBJ, targetPrefix, 0, 0, 0);
+        u16 mId = CompLowerUtil.internName(lo, VexcFormat.CNAME_STR, methName, 0, 0, 0);
+        u16 r = 0;
+        if (rSlice) {
+            r = CompLowerUtil.allocRegEx(lo, rty, rty, 0, true);
+        } else {
+            r = CompLowerUtil.allocReg(lo, rty, false);
+        }
+        u8 cop = isBuiltin ? VexcFormat.OP_CALL_BUILTIN : VexcFormat.OP_CALL_CLASS;
+        CompInstr ins = CompInstr(cop, 0, r, objId, mId, 0, finalArgc, 0);
+        CompLowerUtil.emit(lo, ins);
+        return r;
+    }
+}

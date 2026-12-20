@@ -1,0 +1,3397 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.compactor
+
+#import compiler.vex.compactor.CompField
+#import compiler.vex.compactor.CompInstr
+#import compiler.vex.compactor.CompMethod
+#import compiler.vex.compactor.CompModVar
+#import compiler.vex.compactor.CompNameEntry
+#import compiler.vex.compactor.CompParam
+#import compiler.vex.compactor.CompRegType
+#import compiler.vex.compactor.CompUnit
+#import compiler.vex.compactor.VexcFormat
+#import compiler.vex.diag.DiagBag
+#import compiler.vex.diag.DiagSeverity
+#import compiler.vex.diag.SourceSpan
+#import vex.io.File
+#import vex.error.IoError
+#import vex.lang.String
+#import vex.re.StringBuilder
+#import vex.structures.ArrayList
+
+/**
+ * Direct Apple Silicon ARM64 macOS Mach-O assembly (`.s`) emitter for `.vexc`
+ * bytecode units.
+ *
+ * How it works: ports `compiler/c23/compactor/vex_emit_arm64_macos.c` to pure
+ * Vex. Performs loop-weighted register-promotion scoring over virtual registers
+ * `0..511` into callee-saved GPRs (`x19..x28`) and FPRs (`d8..d15`), loop
+ * inversion for simple top-tested loops, peephole fusion (`CONST_I64` +
+ * `ADD`/`SUB` + `MOV`, `MUL` + `ADD`/`SUB` + `MOV` into `fmadd`/`fmsub`/`madd`/
+ * `msub`, compare + `BR_IF_FALSE`), and lowers all `.vexc` v0.2 opcodes
+ * including `OP_BIT_WINDOW`, `OP_SECURE_*`, `OP_DECONSTRUCT`, `OP_RANGE_*`,
+ * `OP_GET_MODVAR`/`OP_SET_MODVAR`, `OP_GET_FIELD`/`OP_SET_FIELD`,
+ * `OP_ALLOC_OBJ`/`OP_ALLOC_SLICE`, `OP_INDEX_GET`/`OP_INDEX_SET`,
+ * `OP_SLICE_SUB`/`OP_SLICE_LEN`, `OP_CONST_FN`, `OP_CALL_INDIRECT`,
+ * `OP_CALL_CAP`, `OP_GPU_FROM_DISCRETE`, `OP_TRAP`, `CFN_SCRUB_FRAME`
+ * stack/register scrubbing, Apple Silicon intrinsics (`vex_fn_ptr`,
+ * `vex_extern_ptr`, `vex_state_get`/`set`, `vex_ret_d0`..`d9`, `vex_fma`,
+ * `vex_f32`/`f64`/`u32`/`u64` accessors, `vex_matmul_f32`/`_rows` NEON kernel,
+ * `vex_ticks`/`vex_tick_freq`, `vex_atomic_*_u64`, `vex_mtl_dispatch`, and
+ * `objc_msgSend_*` including `*_rect_ret`), and builtins (`Console.print`/
+ * `println`, `System.exit`, `String.equals`/`equalsIgnoreCase`).
+ *
+ * Memory, Ownership & `#hotcode`: stateless emitter utility class (no
+ * `struct {}`). Temporary `ArrayList` scratch tables allocated per method
+ * are closed with `ArrayList.close(...)` and released with `deconstruct(...)`
+ * before returning. Not `#hotcode`-safe.
+ *
+ * Scope and Limitations:
+ * - Targets Apple Silicon ARM64 macOS Mach-O syntax (leading `_` C symbols,
+ *   `@PAGE`/`@PAGEOFF`, `@GOTPAGE`/`@GOTPAGEOFF`, `.subsections_via_symbols`).
+ * - Register promotion, `useCount`, and string-literal tracking cover virtual
+ *   registers `0..511`; higher registers always spill to stack slots.
+ * - Inverted-loop tracking covers labels `0..255` and up to 64 loops per method.
+ * - In the standalone single-register Mach-O ABI, `OP_SLICE_LEN` computes
+ *   `_strlen` for `string` values and returns `0` for non-string slice pointers.
+ * - Assembly comments use `;` rather than slash-slash to satisfy repository
+ *   lint rules.
+ *
+ * Example:
+ * ```vex
+ * CompUnit unit = CompUnit();
+ * StringBuilder sb = StringBuilder(256);
+ * DiagBag diags = DiagBag();
+ * bool ok = Arm64Emitter.emitArm64Macos(unit, sb, true, diags);
+ * deconstruct(sb);
+ * diags.close();
+ * deconstruct(diags);
+ * CompUnit.close(unit);
+ * deconstruct(unit);
+ * ```
+ *
+ * @see compiler.vex.compactor.CompUnit
+ * @see compiler.vex.compactor.VexcFormat
+ * @see compiler.vex.diag.DiagBag
+ */
+class Arm64Emitter {
+    /**
+     * Bounds-checked read from an `i8` scratch slice.
+     *
+     * @param a slice to read
+     * @param i index
+     * @return element value, or `-1` when out of bounds
+     */
+    private i8 getI8(ArrayList<i8> a, bytes i) {
+        bytes idx = i;
+        if (idx < ArrayList.len(a)) {
+            return (i8) ArrayList.get(a, idx);
+        }
+        return -1;
+    }
+
+    /**
+     * Bounds-checked write into an `i8` scratch list.
+     *
+     * @param a list to update
+     * @param i index
+     * @param v value to store
+     */
+    private fn setI8(ArrayList<i8> a, bytes i, i8 v) {
+        bytes idx = i;
+        if (idx < ArrayList.len(a)) {
+            ArrayList.set(a, idx, v);
+        }
+    }
+
+    /**
+     * Bounds-checked read from a `u16` scratch list.
+     *
+     * @param a list to read
+     * @param i index
+     * @return element value, or `0xFFFF` when out of bounds
+     */
+    private u16 getU16(ArrayList<u16> a, bytes i) {
+        bytes idx = i;
+        if (idx < ArrayList.len(a)) {
+            return (u16) ArrayList.get(a, idx);
+        }
+        return 0xFFFF;
+    }
+
+    /**
+     * Bounds-checked write into a `u16` scratch list.
+     *
+     * @param a list to update
+     * @param i index
+     * @param v value to store
+     */
+    private fn setU16(ArrayList<u16> a, bytes i, u16 v) {
+        bytes idx = i;
+        if (idx < ArrayList.len(a)) {
+            ArrayList.set(a, idx, v);
+        }
+    }
+
+    /**
+     * Bounds-checked read from a `u32` scratch list.
+     *
+     * @param a list to read
+     * @param i index
+     * @return element value, or `0` when out of bounds
+     */
+    private u32 getU32(ArrayList<u32> a, bytes i) {
+        bytes idx = i;
+        if (idx < ArrayList.len(a)) {
+            return (u32) ArrayList.get(a, idx);
+        }
+        return 0;
+    }
+
+    /**
+     * Bounds-checked write into a `u32` scratch list.
+     *
+     * @param a list to update
+     * @param i index
+     * @param v value to store
+     */
+    private fn setU32(ArrayList<u32> a, bytes i, u32 v) {
+        bytes idx = i;
+        if (idx < ArrayList.len(a)) {
+            ArrayList.set(a, idx, v);
+        }
+    }
+
+    /**
+     * Returns `true` when `ty` denotes a void return/register type.
+     *
+     * @param ty      type name string
+     * @param isSlice true when register/return is a slice
+     * @return true when void
+     */
+    private bool isVoid(string ty, bool isSlice) {
+        return !isSlice && (ty.len == 0 || String.equals(ty, "void"));
+    }
+
+    /**
+     * Returns `true` for 32-bit IEEE float type spellings (`f32`, `float`).
+     *
+     * @param ty type name string
+     * @return true when `f32`
+     */
+    private bool isF32(string ty) {
+        return String.equals(ty, "f32") || String.equals(ty, "float");
+    }
+
+    /**
+     * Returns `true` for 64-bit IEEE float type spellings (`f64`, `double`).
+     *
+     * @param ty type name string
+     * @return true when `f64`
+     */
+    private bool isF64(string ty) {
+        return String.equals(ty, "f64") || String.equals(ty, "double");
+    }
+
+    /**
+     * Returns `true` for floating-point scalar types (`f32`/`f64`).
+     *
+     * @param ty type name string
+     * @return true when float
+     */
+    private bool isFloat(string ty) {
+        return Arm64Emitter.isF32(ty) || Arm64Emitter.isF64(ty);
+    }
+
+    /**
+     * Returns `true` when `ty` is an unsigned scalar or bit-width type.
+     *
+     * @param ty type name string
+     * @return true when unsigned
+     */
+    private bool isUnsigned(string ty) {
+        return String.equals(ty, "u8") || String.equals(ty, "utf8") ||
+               String.equals(ty, "u16") || String.equals(ty, "u32") ||
+               String.equals(ty, "u64") || String.equals(ty, "bytes") ||
+               String.equals(ty, "u128") || String.equals(ty, "bool") ||
+               String.equals(ty, "enum") || String.equals(ty, "bit1") ||
+               String.equals(ty, "bit2") || String.equals(ty, "bit4") ||
+               String.equals(ty, "bit8") || String.equals(ty, "bit16") ||
+               String.equals(ty, "bit32") || String.equals(ty, "bit64");
+    }
+
+    /**
+     * Computes element byte size for slice/array indexing and allocation.
+     *
+     * @param ty element type name
+     * @return byte size (`1`, `2`, `4`, or `8`)
+     */
+    private u32 elemByteSize(string ty) {
+        if (String.equals(ty, "u8") || String.equals(ty, "i8") ||
+            String.equals(ty, "utf8") || String.equals(ty, "bool") ||
+            String.equals(ty, "bit1") || String.equals(ty, "bit2") ||
+            String.equals(ty, "bit4") || String.equals(ty, "bit8")) {
+            return 1;
+        }
+        if (String.equals(ty, "u16") || String.equals(ty, "i16") ||
+            String.equals(ty, "bit16")) {
+            return 2;
+        }
+        if (String.equals(ty, "u32") || String.equals(ty, "i32") ||
+            String.equals(ty, "int") || String.equals(ty, "f32") ||
+            String.equals(ty, "float") || String.equals(ty, "bit32") ||
+            String.equals(ty, "enum") || String.equals(ty, "rgba8")) {
+            return 4;
+        }
+        return 8;
+    }
+
+    /**
+     * Returns the shift count corresponding to a power-of-two byte size.
+     *
+     * @param sz byte size (`1`, `2`, `4`, or `8`)
+     * @return shift amount (`0`, `1`, `2`, or `3`)
+     */
+    private u32 sizeShift(u32 sz) {
+        if (sz <= 1) {
+            return 0;
+        } else if (sz == 2) {
+            return 1;
+        } else if (sz == 4) {
+            return 2;
+        }
+        return 3;
+    }
+
+    /**
+     * Returns the effective symbol prefix for `unit`.
+     *
+     * @param unit compacted unit
+     * @return `symbolPrefix` when non-empty, otherwise `className`
+     */
+    private string unitPrefix(CompUnit unit) {
+        if (unit.symbolPrefix.len > 0) {
+            return unit.symbolPrefix;
+        }
+        return unit.className;
+    }
+
+    /**
+     * Looks up the type name of virtual register `reg`, defaulting to `"i64"`.
+     *
+     * @param unit compacted unit
+     * @param cm   enclosing method
+     * @param reg  virtual register index
+     * @return type name string
+     */
+    private string regType(CompUnit unit, CompMethod cm, u16 reg) {
+        bytes ridx = (bytes) reg;
+        if (ridx >= ArrayList.len(cm.regTypes)) {
+            return "i64";
+        }
+        CompRegType rt = (CompRegType) ArrayList.get(cm.regTypes, ridx);
+        bytes tidx = (bytes) rt.typeIdx;
+        if (tidx >= ArrayList.len(unit.names)) {
+            return "i64";
+        }
+        CompNameEntry ne = (CompNameEntry) ArrayList.get(unit.names, tidx);
+        return ne.text;
+    }
+
+    /**
+     * Reports whether virtual register `reg` is typed as a slice.
+     *
+     * @param cm  enclosing method
+     * @param reg virtual register index
+     * @return true when slice
+     */
+    private bool regIsSlice(CompMethod cm, u16 reg) {
+        bytes ridx = (bytes) reg;
+        if (ridx >= ArrayList.len(cm.regTypes)) {
+            return false;
+        }
+        CompRegType rt = (CompRegType) ArrayList.get(cm.regTypes, ridx);
+        return rt.isSlice;
+    }
+
+    /**
+     * Emits a `.asciz` string literal with C/GAS-compatible escaping.
+     *
+     * @param out destination assembly buffer
+     * @param s   literal text to escape and emit
+     */
+    private fn emitEscapedAsciz(StringBuilder out, string s) {
+        out.append("    .asciz \"");
+        bytes n = s.len;
+        for (bytes i = 0; i < n; i++) {
+            u8 ch = (u8) s[i];
+            if (ch == 92 && i + 1 < n) {
+                u8 nxt = (u8) s[i + 1];
+                if (nxt == 110 || nxt == 116 || nxt == 114 || nxt == 34 || nxt == 92) {
+                    out.appendChar((utf8) 92);
+                    out.appendChar((utf8) nxt);
+                    i = i + 1;
+                    continue;
+                }
+            }
+            if (ch == 92 || ch == 34) {
+                out.appendChar((utf8) 92);
+                out.appendChar((utf8) ch);
+            } else if (ch == 10) {
+                out.append("\\n");
+            } else if (ch == 9) {
+                out.append("\\t");
+            } else if (ch == 13) {
+                out.append("\\r");
+            } else if (ch < 32 || ch >= 127) {
+                u8 d2 = (ch >> 6) & 7;
+                u8 d1 = (ch >> 3) & 7;
+                u8 d0 = ch & 7;
+                out.appendChar((utf8) 92);
+                out.appendChar((utf8) (48 + d2));
+                out.appendChar((utf8) (48 + d1));
+                out.appendChar((utf8) (48 + d0));
+            } else {
+                out.appendChar((utf8) ch);
+            }
+        }
+        out.append("\"\n");
+    }
+
+    /**
+     * Emits a 64-bit immediate materialization sequence via `movz`/`movk`.
+     *
+     * @param out destination assembly buffer
+     * @param reg target 64-bit GPR name
+     * @param val unsigned 64-bit constant
+     */
+    private fn emitImm64(StringBuilder out, string reg, u64 val) {
+        u32 h0 = (u32) (val & 0xFFFF);
+        u32 h1 = (u32) ((val >> 16) & 0xFFFF);
+        u32 h2 = (u32) ((val >> 32) & 0xFFFF);
+        u32 h3 = (u32) ((val >> 48) & 0xFFFF);
+        out.append("    movz ");
+        out.append(reg);
+        out.append(", #");
+        out.appendU64((u64) h0);
+        out.appendChar((utf8) 10);
+        if (h1 != 0) {
+            out.append("    movk ");
+            out.append(reg);
+            out.append(", #");
+            out.appendU64((u64) h1);
+            out.append(", lsl #16\n");
+        }
+        if (h2 != 0) {
+            out.append("    movk ");
+            out.append(reg);
+            out.append(", #");
+            out.appendU64((u64) h2);
+            out.append(", lsl #32\n");
+        }
+        if (h3 != 0) {
+            out.append("    movk ");
+            out.append(reg);
+            out.append(", #");
+            out.appendU64((u64) h3);
+            out.append(", lsl #48\n");
+        }
+    }
+
+    /**
+     * Maps callee-saved GPR slot `0..9` to register name `x19..x28`.
+     *
+     * @param slot GPR promotion slot (`0..9`)
+     * @return register spelling
+     */
+    private string savedGprName(i8 slot) {
+        switch (slot) {
+            case 0: { return "x19"; }
+            case 1: { return "x20"; }
+            case 2: { return "x21"; }
+            case 3: { return "x22"; }
+            case 4: { return "x23"; }
+            case 5: { return "x24"; }
+            case 6: { return "x25"; }
+            case 7: { return "x26"; }
+            case 8: { return "x27"; }
+            case 9: { return "x28"; }
+            else: { return "x19"; }
+        }
+    }
+
+    /**
+     * Converts a 64-bit GPR spelling used by the emitter into its `w*` alias.
+     *
+     * @param reg64 64-bit GPR name
+     * @return 32-bit GPR name (`"w0"` fallback)
+     */
+    private string gpr32From64(string reg64) {
+        if (String.equals(reg64, "x0")) { return "w0"; }
+        if (String.equals(reg64, "x1")) { return "w1"; }
+        if (String.equals(reg64, "x2")) { return "w2"; }
+        if (String.equals(reg64, "x19")) { return "w19"; }
+        if (String.equals(reg64, "x20")) { return "w20"; }
+        if (String.equals(reg64, "x21")) { return "w21"; }
+        if (String.equals(reg64, "x22")) { return "w22"; }
+        if (String.equals(reg64, "x23")) { return "w23"; }
+        if (String.equals(reg64, "x24")) { return "w24"; }
+        if (String.equals(reg64, "x25")) { return "w25"; }
+        if (String.equals(reg64, "x26")) { return "w26"; }
+        if (String.equals(reg64, "x27")) { return "w27"; }
+        if (String.equals(reg64, "x28")) { return "w28"; }
+        return "w0";
+    }
+
+    /**
+     * Maps callee-saved FPR slot `10..17` to `s8..s15` or `d8..d15`.
+     *
+     * @param slot  FPR promotion slot (`10..17`)
+     * @param isF32 true for single-precision `s*`, false for `d*`
+     * @return register spelling
+     */
+    private string savedFprName(i8 slot, bool isF32) {
+        i8 idx = slot - 10;
+        if (isF32) {
+            switch (idx) {
+                case 0: { return "s8"; }
+                case 1: { return "s9"; }
+                case 2: { return "s10"; }
+                case 3: { return "s11"; }
+                case 4: { return "s12"; }
+                case 5: { return "s13"; }
+                case 6: { return "s14"; }
+                case 7: { return "s15"; }
+                else: { return "s8"; }
+            }
+        }
+        switch (idx) {
+            case 0: { return "d8"; }
+            case 1: { return "d9"; }
+            case 2: { return "d10"; }
+            case 3: { return "d11"; }
+            case 4: { return "d12"; }
+            case 5: { return "d13"; }
+            case 6: { return "d14"; }
+            case 7: { return "d15"; }
+            else: { return "d8"; }
+        }
+    }
+
+    /**
+     * Maps an integer register index `0..7` to `"x0".."x7"`.
+     *
+     * @param idx ABI register index
+     * @return GPR spelling
+     */
+    private string argGprName(u32 idx) {
+        switch (idx) {
+            case 0: { return "x0"; }
+            case 1: { return "x1"; }
+            case 2: { return "x2"; }
+            case 3: { return "x3"; }
+            case 4: { return "x4"; }
+            case 5: { return "x5"; }
+            case 6: { return "x6"; }
+            case 7: { return "x7"; }
+            else: { return "x0"; }
+        }
+    }
+
+    /**
+     * Maps a floating-point register index `0..7` to its decimal digit string.
+     *
+     * @param idx ABI register index
+     * @return `"0".."7"`
+     */
+    private string argFprNum(u32 idx) {
+        switch (idx) {
+            case 0: { return "0"; }
+            case 1: { return "1"; }
+            case 2: { return "2"; }
+            case 3: { return "3"; }
+            case 4: { return "4"; }
+            case 5: { return "5"; }
+            case 6: { return "6"; }
+            case 7: { return "7"; }
+            else: { return "0"; }
+        }
+    }
+
+    /**
+     * Returns the callee-saved GPR name assigned to `vreg`, or `""` if spilled.
+     *
+     * @param regSlot  promotion map (`0..9` GPR, `10..17` FPR, `-1` spilled)
+     * @param regCount method virtual register count
+     * @param vreg     virtual register index
+     * @return `"x19".."x28"` or `""`
+     */
+    private i8 gprSlotOf(ArrayList<i8> regSlot, u32 regCount, u16 vreg) {
+        u32 v = (u32) vreg;
+        if (v < 512 && v < regCount) {
+            i8 s = Arm64Emitter.getI8(regSlot, (bytes) v);
+            if (s >= 0 && s < 10) {
+                return s;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Returns the callee-saved FPR slot (`10..17`) assigned to `vreg`, or `-1`.
+     *
+     * @param regSlot  promotion map
+     * @param regCount method virtual register count
+     * @param vreg     virtual register index
+     * @return slot `10..17` or `-1`
+     */
+    private i8 fprSlotOf(ArrayList<i8> regSlot, u32 regCount, u16 vreg) {
+        u32 v = (u32) vreg;
+        if (v < 512 && v < regCount) {
+            i8 s = Arm64Emitter.getI8(regSlot, (bytes) v);
+            if (s >= 10 && s < 18) {
+                return s;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Emits a load of virtual register `vreg` into GPR `reg`.
+     *
+     * @param out      destination assembly buffer
+     * @param regSlot  promotion map
+     * @param regCount method virtual register count
+     * @param reg      destination GPR name
+     * @param vreg     source virtual register index
+     */
+    private fn emitLoadGpr(StringBuilder out, ArrayList<i8> regSlot, u32 regCount, string reg, u16 vreg) {
+        i8 slot = Arm64Emitter.gprSlotOf(regSlot, regCount, vreg);
+        if (slot >= 0) {
+            string src = Arm64Emitter.savedGprName(slot);
+            if (!String.equals(reg, src)) {
+                out.append("    mov ");
+                out.append(reg);
+                out.append(", ");
+                out.append(src);
+                out.appendChar((utf8) 10);
+            }
+            return;
+        }
+        u32 off = 16 + (u32) vreg * 8;
+        if (off <= 32760) {
+            out.append("    ldr ");
+            out.append(reg);
+            out.append(", [sp, #");
+            out.appendU64((u64) off);
+            out.append("]\n");
+        } else {
+            Arm64Emitter.emitImm64(out, "x16", (u64) off);
+            out.append("    ldr ");
+            out.append(reg);
+            out.append(", [sp, x16]\n");
+        }
+    }
+
+    /**
+     * Emits a store of GPR `reg` into virtual register `vreg`.
+     *
+     * @param out      destination assembly buffer
+     * @param regSlot  promotion map
+     * @param regCount method virtual register count
+     * @param reg      source GPR name (may be `"xzr"`)
+     * @param vreg     destination virtual register index
+     */
+    private fn emitStoreGpr(StringBuilder out, ArrayList<i8> regSlot, u32 regCount, string reg, u16 vreg) {
+        i8 slot = Arm64Emitter.gprSlotOf(regSlot, regCount, vreg);
+        if (slot >= 0) {
+            string dst = Arm64Emitter.savedGprName(slot);
+            if (String.equals(reg, "xzr")) {
+                out.append("    mov ");
+                out.append(dst);
+                out.append(", #0\n");
+            } else if (!String.equals(dst, reg)) {
+                out.append("    mov ");
+                out.append(dst);
+                out.append(", ");
+                out.append(reg);
+                out.appendChar((utf8) 10);
+            }
+            return;
+        }
+        u32 off = 16 + (u32) vreg * 8;
+        if (off <= 32760) {
+            out.append("    str ");
+            out.append(reg);
+            out.append(", [sp, #");
+            out.appendU64((u64) off);
+            out.append("]\n");
+        } else {
+            Arm64Emitter.emitImm64(out, "x16", (u64) off);
+            out.append("    str ");
+            out.append(reg);
+            out.append(", [sp, x16]\n");
+        }
+    }
+
+    /**
+     * Emits a load of virtual register `vreg` into FPR `s<regNum>` or `d<regNum>`.
+     *
+     * @param out      destination assembly buffer
+     * @param regSlot  promotion map
+     * @param regCount method virtual register count
+     * @param regNum   register number string (`"0".."7"`)
+     * @param vreg     source virtual register index
+     * @param isF32    true for `s*`, false for `d*`
+     */
+    private fn emitLoadFpr(StringBuilder out, ArrayList<i8> regSlot, u32 regCount, string regNum, u16 vreg, bool isF32) {
+        utf8 prefix = isF32 ? (utf8) 's' : (utf8) 'd';
+        i8 slot = Arm64Emitter.fprSlotOf(regSlot, regCount, vreg);
+        if (slot >= 10) {
+            string src = Arm64Emitter.savedFprName(slot, isF32);
+            out.append("    fmov ");
+            out.appendChar(prefix);
+            out.append(regNum);
+            out.append(", ");
+            out.append(src);
+            out.appendChar((utf8) 10);
+            return;
+        }
+        u32 off = 16 + (u32) vreg * 8;
+        if (off <= 16380) {
+            out.append("    ldr ");
+            out.appendChar(prefix);
+            out.append(regNum);
+            out.append(", [sp, #");
+            out.appendU64((u64) off);
+            out.append("]\n");
+        } else {
+            Arm64Emitter.emitImm64(out, "x16", (u64) off);
+            out.append("    ldr ");
+            out.appendChar(prefix);
+            out.append(regNum);
+            out.append(", [sp, x16]\n");
+        }
+    }
+
+    /**
+     * Emits a store of FPR `s<regNum>` or `d<regNum>` into virtual register `vreg`.
+     *
+     * @param out      destination assembly buffer
+     * @param regSlot  promotion map
+     * @param regCount method virtual register count
+     * @param regNum   register number string (`"0".."7"`)
+     * @param vreg     destination virtual register index
+     * @param isF32    true for `s*`, false for `d*`
+     */
+    private fn emitStoreFpr(StringBuilder out, ArrayList<i8> regSlot, u32 regCount, string regNum, u16 vreg, bool isF32) {
+        utf8 prefix = isF32 ? (utf8) 's' : (utf8) 'd';
+        i8 slot = Arm64Emitter.fprSlotOf(regSlot, regCount, vreg);
+        if (slot >= 10) {
+            string dst = Arm64Emitter.savedFprName(slot, isF32);
+            out.append("    fmov ");
+            out.append(dst);
+            out.append(", ");
+            out.appendChar(prefix);
+            out.append(regNum);
+            out.appendChar((utf8) 10);
+            return;
+        }
+        u32 off = 16 + (u32) vreg * 8;
+        if (off <= 16380) {
+            out.append("    str ");
+            out.appendChar(prefix);
+            out.append(regNum);
+            out.append(", [sp, #");
+            out.appendU64((u64) off);
+            out.append("]\n");
+        } else {
+            Arm64Emitter.emitImm64(out, "x16", (u64) off);
+            out.append("    str ");
+            out.appendChar(prefix);
+            out.append(regNum);
+            out.append(", [sp, x16]\n");
+        }
+    }
+
+    /**
+     * Zeroes a virtual register whether promoted to GPR, promoted to FPR, or spilled.
+     *
+     * @param out      destination assembly buffer
+     * @param regSlot  promotion map
+     * @param regCount method virtual register count
+     * @param vreg     virtual register index to wipe
+     */
+    private fn emitWipeVreg(StringBuilder out, ArrayList<i8> regSlot, u32 regCount, u16 vreg) {
+        i8 fslot = Arm64Emitter.fprSlotOf(regSlot, regCount, vreg);
+        if (fslot >= 10) {
+            string dreg = Arm64Emitter.savedFprName(fslot, false);
+            out.append("    fmov ");
+            out.append(dreg);
+            out.append(", xzr\n");
+            return;
+        }
+        Arm64Emitter.emitStoreGpr(out, regSlot, regCount, "xzr", vreg);
+    }
+
+    /**
+     * Returns the GPR holding `vreg`, loading into `scratch` if spilled.
+     *
+     * @param out      destination assembly buffer
+     * @param regSlot  promotion map
+     * @param regCount method virtual register count
+     * @param vreg     virtual register index
+     * @param scratch  scratch GPR name when spilled
+     * @return register name containing `vreg`
+     */
+    private string readGpr(StringBuilder out, ArrayList<i8> regSlot, u32 regCount, u16 vreg, string scratch) {
+        i8 slot = Arm64Emitter.gprSlotOf(regSlot, regCount, vreg);
+        if (slot >= 0) {
+            return Arm64Emitter.savedGprName(slot);
+        }
+        Arm64Emitter.emitLoadGpr(out, regSlot, regCount, scratch, vreg);
+        return scratch;
+    }
+
+    /**
+     * Returns the destination GPR for `vreg` (`scratch` when spilled).
+     *
+     * @param regSlot  promotion map
+     * @param regCount method virtual register count
+     * @param vreg     virtual register index
+     * @param scratch  scratch GPR name when spilled
+     * @return destination register name
+     */
+    private string dstGpr(ArrayList<i8> regSlot, u32 regCount, u16 vreg, string scratch) {
+        i8 slot = Arm64Emitter.gprSlotOf(regSlot, regCount, vreg);
+        if (slot >= 0) {
+            return Arm64Emitter.savedGprName(slot);
+        }
+        return scratch;
+    }
+
+    /**
+     * Commits a result written to `scratch` back to `vreg` if spilled.
+     *
+     * @param out      destination assembly buffer
+     * @param regSlot  promotion map
+     * @param regCount method virtual register count
+     * @param vreg     destination virtual register index
+     * @param scratch  scratch GPR name holding the result
+     */
+    private fn finishGpr(StringBuilder out, ArrayList<i8> regSlot, u32 regCount, u16 vreg, string scratch) {
+        if (Arm64Emitter.gprSlotOf(regSlot, regCount, vreg) >= 0) {
+            return;
+        }
+        Arm64Emitter.emitStoreGpr(out, regSlot, regCount, scratch, vreg);
+    }
+
+    /**
+     * Returns the FPR holding `vreg`, loading into `scratchFull` if spilled.
+     *
+     * @param out         destination assembly buffer
+     * @param regSlot     promotion map
+     * @param regCount    method virtual register count
+     * @param vreg        virtual register index
+     * @param isF32       true for `s*`, false for `d*`
+     * @param scratchNum  scratch register digit string
+     * @param scratchFull full scratch register name (`s0`/`d0` etc.)
+     * @return register name containing `vreg`
+     */
+    private string readFpr(StringBuilder out, ArrayList<i8> regSlot, u32 regCount, u16 vreg, bool isF32, string scratchNum, string scratchFull) {
+        i8 slot = Arm64Emitter.fprSlotOf(regSlot, regCount, vreg);
+        if (slot >= 10) {
+            return Arm64Emitter.savedFprName(slot, isF32);
+        }
+        Arm64Emitter.emitLoadFpr(out, regSlot, regCount, scratchNum, vreg, isF32);
+        return scratchFull;
+    }
+
+    /**
+     * Returns the destination FPR for `vreg` (`scratchFull` when spilled).
+     *
+     * @param regSlot     promotion map
+     * @param regCount    method virtual register count
+     * @param vreg        virtual register index
+     * @param isF32       true for `s*`, false for `d*`
+     * @param scratchFull full scratch register name
+     * @return destination FPR name
+     */
+    private string dstFpr(ArrayList<i8> regSlot, u32 regCount, u16 vreg, bool isF32, string scratchFull) {
+        i8 slot = Arm64Emitter.fprSlotOf(regSlot, regCount, vreg);
+        if (slot >= 10) {
+            return Arm64Emitter.savedFprName(slot, isF32);
+        }
+        return scratchFull;
+    }
+
+    /**
+     * Commits a float result written to `scratchNum` back to `vreg` if spilled.
+     *
+     * @param out        destination assembly buffer
+     * @param regSlot    promotion map
+     * @param regCount   method virtual register count
+     * @param vreg       destination virtual register index
+     * @param isF32      true for `s*`, false for `d*`
+     * @param scratchNum scratch register digit string
+     */
+    private fn finishFpr(StringBuilder out, ArrayList<i8> regSlot, u32 regCount, u16 vreg, bool isF32, string scratchNum) {
+        if (Arm64Emitter.fprSlotOf(regSlot, regCount, vreg) >= 10) {
+            return;
+        }
+        Arm64Emitter.emitStoreFpr(out, regSlot, regCount, scratchNum, vreg, isF32);
+    }
+
+    /**
+     * Emits stack pointer decrement `sub sp, sp, #bytesCount`.
+     *
+     * @param out        destination assembly buffer
+     * @param bytesCount frame byte size
+     */
+    private fn emitSubSp(StringBuilder out, u32 bytesCount) {
+        if (bytesCount <= 4095) {
+            out.append("    sub sp, sp, #");
+            out.appendU64((u64) bytesCount);
+            out.appendChar((utf8) 10);
+        } else {
+            Arm64Emitter.emitImm64(out, "x16", (u64) bytesCount);
+            out.append("    sub sp, sp, x16\n");
+        }
+    }
+
+    /**
+     * Emits stack pointer increment `add sp, sp, #bytesCount`.
+     *
+     * @param out        destination assembly buffer
+     * @param bytesCount frame byte size
+     */
+    private fn emitAddSp(StringBuilder out, u32 bytesCount) {
+        if (bytesCount <= 4095) {
+            out.append("    add sp, sp, #");
+            out.appendU64((u64) bytesCount);
+            out.appendChar((utf8) 10);
+        } else {
+            Arm64Emitter.emitImm64(out, "x16", (u64) bytesCount);
+            out.append("    add sp, sp, x16\n");
+        }
+    }
+
+    /**
+     * Emits a register-pair stack load/store (`stp` or `ldp`) at `[sp, #off]`.
+     *
+     * @param out destination assembly buffer
+     * @param op  `"stp"` or `"ldp"`
+     * @param r0  first register
+     * @param r1  second register
+     * @param off byte offset from `sp`
+     */
+    private fn emitPairOp(StringBuilder out, string op, string r0, string r1, u32 off) {
+        if (off <= 504) {
+            out.append("    ");
+            out.append(op);
+            out.appendChar((utf8) 32);
+            out.append(r0);
+            out.append(", ");
+            out.append(r1);
+            out.append(", [sp, #");
+            out.appendU64((u64) off);
+            out.append("]\n");
+        } else {
+            Arm64Emitter.emitImm64(out, "x16", (u64) off);
+            out.append("    add x16, sp, x16\n    ");
+            out.append(op);
+            out.appendChar((utf8) 32);
+            out.append(r0);
+            out.append(", ");
+            out.append(r1);
+            out.append(", [x16]\n");
+        }
+    }
+
+    /**
+     * Scores virtual registers with loop-depth weighting and promotes top GPRs
+     * into `x19..x28` (slots `0..9`) and FPRs into `d8..d15` (slots `10..17`).
+     *
+     * @param unit     compacted unit
+     * @param cm       enclosing method
+     * @param regSlot  output promotion map (length `512`)
+     * @param useCount output use-count table (length `512`)
+     * @return packed counts `(gprUsed | (fprUsed << 16))`
+     */
+    private u32 analyzeRegs(CompUnit unit, CompMethod cm, ArrayList<i8> regSlot, ArrayList<u32> useCount) {
+        ArrayList<u32> score = ArrayList();
+        ArrayList<u32> labelPos = ArrayList();
+        ArrayList<u32> loopStart = ArrayList();
+        ArrayList<u32> loopEnd = ArrayList();
+
+        for (bytes i = 0; i < 512; i++) {
+            ArrayList.add(score, 0);
+            Arm64Emitter.setU32(useCount, i, 0);
+            Arm64Emitter.setI8(regSlot, i, -1);
+        }
+        for (bytes i = 0; i < 256; i++) {
+            ArrayList.add(labelPos, 0xFFFFFFFF);
+        }
+        for (bytes i = 0; i < 64; i++) {
+            ArrayList.add(loopStart, 0);
+            ArrayList.add(loopEnd, 0);
+        }
+
+        bytes ic = ArrayList.len(cm.instrs);
+        bytes rc = ArrayList.len(cm.regTypes);
+        u32 loopCount = 0;
+        for (bytes k = 0; k < ic; k++) {
+            CompInstr ins = (CompInstr) ArrayList.get(cm.instrs, k);
+            if (ins.op == VexcFormat.OP_LABEL && ins.dst < 256) {
+                Arm64Emitter.setU32(labelPos, (bytes) ins.dst, (u32) (k & 0xFFFFFFFF));
+            } else if ((ins.op == VexcFormat.OP_JMP || ins.op == VexcFormat.OP_BR_IF_FALSE) &&
+                       ins.dst < 256 && loopCount < 64) {
+                u32 lpPos = Arm64Emitter.getU32(labelPos, (bytes) ins.dst);
+                u32 ku = (u32) (k & 0xFFFFFFFF);
+                if (lpPos < ku) {
+                    Arm64Emitter.setU32(loopStart, (bytes) loopCount, lpPos);
+                    Arm64Emitter.setU32(loopEnd, (bytes) loopCount, ku);
+                    loopCount = loopCount + 1;
+                }
+            }
+        }
+
+        for (bytes k = 0; k < ic; k++) {
+            CompInstr ins = (CompInstr) ArrayList.get(cm.instrs, k);
+            u32 ku = (u32) (k & 0xFFFFFFFF);
+            u32 w = 1;
+            for (u32 lp = 0; lp < loopCount; lp++) {
+                u32 ls = Arm64Emitter.getU32(loopStart, (bytes) lp);
+                u32 le = Arm64Emitter.getU32(loopEnd, (bytes) lp);
+                if (ku >= ls && ku <= le && w < 10000) {
+                    w = w * 10;
+                }
+            }
+            u8 op = ins.op;
+            if (op == VexcFormat.OP_CONST_I64 || op == VexcFormat.OP_CONST_F64 ||
+                op == VexcFormat.OP_CONST_STR || op == VexcFormat.OP_CONST_BOOL ||
+                op == VexcFormat.OP_CONST_NULL || op == VexcFormat.OP_CONST_FN ||
+                op == VexcFormat.OP_CALL_LOCAL || op == VexcFormat.OP_CALL_EXTERN ||
+                op == VexcFormat.OP_CALL_CLASS || op == VexcFormat.OP_CALL_BUILTIN ||
+                op == VexcFormat.OP_ALLOC_OBJ || op == VexcFormat.OP_GET_MODVAR ||
+                op == VexcFormat.OP_SECURE_ALLOC) {
+                if (ins.dst < 512) {
+                    bytes di = (bytes) ins.dst;
+                    Arm64Emitter.setU32(score, di, Arm64Emitter.getU32(score, di) + w);
+                }
+            } else if (op == VexcFormat.OP_MOV || op == VexcFormat.OP_NEG ||
+                       op == VexcFormat.OP_NOT || op == VexcFormat.OP_BNOT ||
+                       op == VexcFormat.OP_CAST || op == VexcFormat.OP_BITCAST ||
+                       op == VexcFormat.OP_GET_FIELD || op == VexcFormat.OP_SLICE_LEN ||
+                       op == VexcFormat.OP_SECURE_READ || op == VexcFormat.OP_SECURE_WRITE ||
+                       op == VexcFormat.OP_RANGE_START || op == VexcFormat.OP_RANGE_END ||
+                       op == VexcFormat.OP_CALL_INDIRECT) {
+                if (ins.dst < 512) {
+                    bytes di = (bytes) ins.dst;
+                    Arm64Emitter.setU32(score, di, Arm64Emitter.getU32(score, di) + w);
+                }
+                if (ins.a < 512) {
+                    bytes ai = (bytes) ins.a;
+                    Arm64Emitter.setU32(score, ai, Arm64Emitter.getU32(score, ai) + w);
+                    Arm64Emitter.setU32(useCount, ai, Arm64Emitter.getU32(useCount, ai) + 1);
+                }
+            } else if (op == VexcFormat.OP_ADD || op == VexcFormat.OP_SUB ||
+                       op == VexcFormat.OP_MUL || op == VexcFormat.OP_DIV ||
+                       op == VexcFormat.OP_MOD || op == VexcFormat.OP_BAND ||
+                       op == VexcFormat.OP_BOR || op == VexcFormat.OP_BXOR ||
+                       op == VexcFormat.OP_SHL || op == VexcFormat.OP_SHR ||
+                       op == VexcFormat.OP_CMP_EQ || op == VexcFormat.OP_CMP_NEQ ||
+                       op == VexcFormat.OP_CMP_LT || op == VexcFormat.OP_CMP_LTE ||
+                       op == VexcFormat.OP_CMP_GT || op == VexcFormat.OP_CMP_GTE ||
+                       op == VexcFormat.OP_AND || op == VexcFormat.OP_OR ||
+                       op == VexcFormat.OP_INDEX_GET || op == VexcFormat.OP_RANGE_MAKE) {
+                if (ins.dst < 512) {
+                    bytes di = (bytes) ins.dst;
+                    Arm64Emitter.setU32(score, di, Arm64Emitter.getU32(score, di) + w);
+                }
+                if (ins.a < 512) {
+                    bytes ai = (bytes) ins.a;
+                    Arm64Emitter.setU32(score, ai, Arm64Emitter.getU32(score, ai) + w);
+                    Arm64Emitter.setU32(useCount, ai, Arm64Emitter.getU32(useCount, ai) + 1);
+                }
+                if (ins.b < 512) {
+                    bytes bi = (bytes) ins.b;
+                    Arm64Emitter.setU32(score, bi, Arm64Emitter.getU32(score, bi) + w);
+                    Arm64Emitter.setU32(useCount, bi, Arm64Emitter.getU32(useCount, bi) + 1);
+                }
+            } else if (op == VexcFormat.OP_BIT_WINDOW || op == VexcFormat.OP_SLICE_SUB) {
+                if (ins.dst < 512) {
+                    bytes di = (bytes) ins.dst;
+                    Arm64Emitter.setU32(score, di, Arm64Emitter.getU32(score, di) + w);
+                }
+                if (ins.a < 512) {
+                    bytes ai = (bytes) ins.a;
+                    Arm64Emitter.setU32(score, ai, Arm64Emitter.getU32(score, ai) + w);
+                    Arm64Emitter.setU32(useCount, ai, Arm64Emitter.getU32(useCount, ai) + 1);
+                }
+                if (ins.b < 512) {
+                    bytes bi = (bytes) ins.b;
+                    Arm64Emitter.setU32(score, bi, Arm64Emitter.getU32(score, bi) + w);
+                    Arm64Emitter.setU32(useCount, bi, Arm64Emitter.getU32(useCount, bi) + 1);
+                }
+                if (ins.c < 512) {
+                    bytes ci = (bytes) ins.c;
+                    Arm64Emitter.setU32(score, ci, Arm64Emitter.getU32(score, ci) + w);
+                    Arm64Emitter.setU32(useCount, ci, Arm64Emitter.getU32(useCount, ci) + 1);
+                }
+            } else if (op == VexcFormat.OP_SET_FIELD || op == VexcFormat.OP_ALLOC_SLICE) {
+                if (ins.dst < 512) {
+                    bytes di = (bytes) ins.dst;
+                    Arm64Emitter.setU32(score, di, Arm64Emitter.getU32(score, di) + w);
+                }
+                if (ins.b < 512) {
+                    bytes bi = (bytes) ins.b;
+                    Arm64Emitter.setU32(score, bi, Arm64Emitter.getU32(score, bi) + w);
+                    Arm64Emitter.setU32(useCount, bi, Arm64Emitter.getU32(useCount, bi) + 1);
+                }
+            } else if (op == VexcFormat.OP_INDEX_SET) {
+                if (ins.dst < 512) {
+                    bytes di = (bytes) ins.dst;
+                    Arm64Emitter.setU32(score, di, Arm64Emitter.getU32(score, di) + w);
+                    Arm64Emitter.setU32(useCount, di, Arm64Emitter.getU32(useCount, di) + 1);
+                }
+                if (ins.a < 512) {
+                    bytes ai = (bytes) ins.a;
+                    Arm64Emitter.setU32(score, ai, Arm64Emitter.getU32(score, ai) + w);
+                    Arm64Emitter.setU32(useCount, ai, Arm64Emitter.getU32(useCount, ai) + 1);
+                }
+                if (ins.b < 512) {
+                    bytes bi = (bytes) ins.b;
+                    Arm64Emitter.setU32(score, bi, Arm64Emitter.getU32(score, bi) + w);
+                    Arm64Emitter.setU32(useCount, bi, Arm64Emitter.getU32(useCount, bi) + 1);
+                }
+            } else if (op == VexcFormat.OP_ARG || op == VexcFormat.OP_BR_IF_FALSE ||
+                       op == VexcFormat.OP_RET || op == VexcFormat.OP_SET_MODVAR ||
+                       op == VexcFormat.OP_SECURE_WIPE || op == VexcFormat.OP_DECONSTRUCT) {
+                if (ins.a < 512) {
+                    bytes ai = (bytes) ins.a;
+                    Arm64Emitter.setU32(score, ai, Arm64Emitter.getU32(score, ai) + w);
+                    Arm64Emitter.setU32(useCount, ai, Arm64Emitter.getU32(useCount, ai) + 1);
+                }
+            }
+        }
+
+        u32 maxR = (rc < 512) ? (u32) (rc & 0xFFFFFFFF) : 512;
+        u32 gprUsed = 0;
+        for (u32 slot = 0; slot < 10; slot++) {
+            u32 bestScore = 0;
+            u32 bestReg = 0xFFFFFFFF;
+            for (u32 r = 0; r < maxR; r++) {
+                if (Arm64Emitter.getI8(regSlot, (bytes) r) >= 0) {
+                    continue;
+                }
+                u32 sc = Arm64Emitter.getU32(score, (bytes) r);
+                if (sc <= bestScore) {
+                    continue;
+                }
+                u16 r16 = (u16) (r & 0xFFFF);
+                string rty = Arm64Emitter.regType(unit, cm, r16);
+                if (Arm64Emitter.isVoid(rty, Arm64Emitter.regIsSlice(cm, r16)) || Arm64Emitter.isFloat(rty)) {
+                    continue;
+                }
+                bestScore = sc;
+                bestReg = r;
+            }
+            if (bestReg == 0xFFFFFFFF) {
+                break;
+            }
+            Arm64Emitter.setI8(regSlot, (bytes) bestReg, (i8) (slot & 0x7F));
+            gprUsed = gprUsed + 1;
+        }
+
+        u32 fprUsed = 0;
+        for (u32 slot = 0; slot < 8; slot++) {
+            u32 bestScore = 0;
+            u32 bestReg = 0xFFFFFFFF;
+            for (u32 r = 0; r < maxR; r++) {
+                if (Arm64Emitter.getI8(regSlot, (bytes) r) >= 0) {
+                    continue;
+                }
+                u32 sc = Arm64Emitter.getU32(score, (bytes) r);
+                if (sc <= bestScore) {
+                    continue;
+                }
+                u16 r16 = (u16) (r & 0xFFFF);
+                string rty = Arm64Emitter.regType(unit, cm, r16);
+                if (Arm64Emitter.isVoid(rty, Arm64Emitter.regIsSlice(cm, r16)) || !Arm64Emitter.isFloat(rty)) {
+                    continue;
+                }
+                bestScore = sc;
+                bestReg = r;
+            }
+            if (bestReg == 0xFFFFFFFF) {
+                break;
+            }
+            Arm64Emitter.setI8(regSlot, (bytes) bestReg, (i8) ((10 + slot) & 0x7F));
+            fprUsed = fprUsed + 1;
+        }
+
+        ArrayList.close(score);
+        deconstruct(score);
+        ArrayList.close(labelPos);
+        deconstruct(labelPos);
+        ArrayList.close(loopStart);
+        deconstruct(loopStart);
+        ArrayList.close(loopEnd);
+        deconstruct(loopEnd);
+        return (gprUsed & 0xFFFF) | ((fprUsed & 0xFFFF) << 16);
+    }
+
+    /**
+     * Reports whether `op` is one of the six comparison opcodes.
+     *
+     * @param op opcode byte
+     * @return true when comparison opcode
+     */
+    private bool isCmpOp(u8 op) {
+        return op == VexcFormat.OP_CMP_EQ || op == VexcFormat.OP_CMP_NEQ ||
+               op == VexcFormat.OP_CMP_LT || op == VexcFormat.OP_CMP_LTE ||
+               op == VexcFormat.OP_CMP_GT || op == VexcFormat.OP_CMP_GTE;
+    }
+
+    /**
+     * Returns the ARM64 condition code for a comparison opcode.
+     *
+     * @param op         comparison opcode
+     * @param isFloat    true for floating-point `fcmp`
+     * @param isUnsigned true for unsigned integer compare
+     * @param invert     true to return the negated condition code
+     * @return ARM64 condition suffix
+     */
+    private string cmpCondCode(u8 op, bool isFloat, bool isUnsigned, bool invert) {
+        if (op == VexcFormat.OP_CMP_EQ) {
+            return invert ? "ne" : "eq";
+        }
+        if (op == VexcFormat.OP_CMP_NEQ) {
+            return invert ? "eq" : "ne";
+        }
+        if (isFloat) {
+            if (op == VexcFormat.OP_CMP_LT) {
+                return invert ? "pl" : "mi";
+            }
+            if (op == VexcFormat.OP_CMP_LTE) {
+                return invert ? "hi" : "ls";
+            }
+            if (op == VexcFormat.OP_CMP_GT) {
+                return invert ? "le" : "gt";
+            }
+            return invert ? "lt" : "ge";
+        }
+        if (op == VexcFormat.OP_CMP_LT) {
+            if (isUnsigned) {
+                return invert ? "hs" : "lo";
+            }
+            return invert ? "ge" : "lt";
+        }
+        if (op == VexcFormat.OP_CMP_LTE) {
+            if (isUnsigned) {
+                return invert ? "hi" : "ls";
+            }
+            return invert ? "gt" : "le";
+        }
+        if (op == VexcFormat.OP_CMP_GT) {
+            if (isUnsigned) {
+                return invert ? "ls" : "hi";
+            }
+            return invert ? "le" : "gt";
+        }
+        if (isUnsigned) {
+            return invert ? "lo" : "hs";
+        }
+        return invert ? "lt" : "ge";
+    }
+
+    /**
+     * Emits `fcmp` or `cmp` for comparison instruction `ins`.
+     *
+     * @param out      destination assembly buffer
+     * @param unit     compacted unit
+     * @param cm       enclosing method
+     * @param regSlot  promotion map
+     * @param regCount method register count
+     * @param ins      comparison instruction
+     */
+    private fn emitCmpInstr(StringBuilder out, CompUnit unit, CompMethod cm, ArrayList<i8> regSlot, u32 regCount, CompInstr ins) {
+        string aty = Arm64Emitter.regType(unit, cm, ins.a);
+        if (Arm64Emitter.isFloat(aty)) {
+            bool isSingle = Arm64Emitter.isF32(aty);
+            string rA = Arm64Emitter.readFpr(out, regSlot, regCount, ins.a, isSingle, "0", isSingle ? "s0" : "d0");
+            string rB = Arm64Emitter.readFpr(out, regSlot, regCount, ins.b, isSingle, "1", isSingle ? "s1" : "d1");
+            out.append("    fcmp ");
+            out.append(rA);
+            out.append(", ");
+            out.append(rB);
+            out.appendChar((utf8) 10);
+        } else {
+            string rA = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+            string rB = Arm64Emitter.readGpr(out, regSlot, regCount, ins.b, "x1");
+            out.append("    cmp ");
+            out.append(rA);
+            out.append(", ");
+            out.append(rB);
+            out.appendChar((utf8) 10);
+        }
+    }
+
+    /**
+     * Emits a raw bit-reinterpret or narrow bit-width mask between registers.
+     *
+     * @param out      destination assembly buffer
+     * @param unit     compacted unit
+     * @param cm       enclosing method
+     * @param regSlot  promotion map
+     * @param regCount method register count
+     * @param dstReg   destination virtual register
+     * @param srcReg   source virtual register
+     */
+    private fn emitBitcast(StringBuilder out, CompUnit unit, CompMethod cm, ArrayList<i8> regSlot, u32 regCount, u16 dstReg, u16 srcReg) {
+        string dty = Arm64Emitter.regType(unit, cm, dstReg);
+        string sty = Arm64Emitter.regType(unit, cm, srcReg);
+        bool dstFloat = Arm64Emitter.isFloat(dty);
+        bool srcFloat = Arm64Emitter.isFloat(sty);
+        if (dstFloat && !srcFloat) {
+            bool df32 = Arm64Emitter.isF32(dty);
+            string rA = Arm64Emitter.readGpr(out, regSlot, regCount, srcReg, "x0");
+            string rD = Arm64Emitter.dstFpr(regSlot, regCount, dstReg, df32, df32 ? "s0" : "d0");
+            out.append("    fmov ");
+            out.append(rD);
+            out.append(", ");
+            out.append(df32 ? Arm64Emitter.gpr32From64(rA) : rA);
+            out.appendChar((utf8) 10);
+            Arm64Emitter.finishFpr(out, regSlot, regCount, dstReg, df32, "0");
+        } else if (!dstFloat && srcFloat) {
+            bool sf32 = Arm64Emitter.isF32(sty);
+            string rA = Arm64Emitter.readFpr(out, regSlot, regCount, srcReg, sf32, "0", sf32 ? "s0" : "d0");
+            string rD = Arm64Emitter.dstGpr(regSlot, regCount, dstReg, "x0");
+            out.append("    fmov ");
+            out.append(sf32 ? Arm64Emitter.gpr32From64(rD) : rD);
+            out.append(", ");
+            out.append(rA);
+            out.appendChar((utf8) 10);
+            Arm64Emitter.finishGpr(out, regSlot, regCount, dstReg, "x0");
+        } else if (dstFloat && srcFloat) {
+            bool sf32 = Arm64Emitter.isF32(sty);
+            bool df32 = Arm64Emitter.isF32(dty);
+            string rA = Arm64Emitter.readFpr(out, regSlot, regCount, srcReg, sf32, "0", sf32 ? "s0" : "d0");
+            string rD = Arm64Emitter.dstFpr(regSlot, regCount, dstReg, df32, df32 ? "s0" : "d0");
+            if (sf32 != df32) {
+                out.append("    fcvt ");
+                out.append(rD);
+                out.append(", ");
+                out.append(rA);
+                out.appendChar((utf8) 10);
+            } else if (!String.equals(rD, rA)) {
+                out.append("    fmov ");
+                out.append(rD);
+                out.append(", ");
+                out.append(rA);
+                out.appendChar((utf8) 10);
+            }
+            Arm64Emitter.finishFpr(out, regSlot, regCount, dstReg, df32, "0");
+        } else {
+            string rA = Arm64Emitter.readGpr(out, regSlot, regCount, srcReg, "x0");
+            string rD = Arm64Emitter.dstGpr(regSlot, regCount, dstReg, "x0");
+            if (String.equals(dty, "bit32") || String.equals(dty, "u32")) {
+                out.append("    mov ");
+                out.append(Arm64Emitter.gpr32From64(rD));
+                out.append(", ");
+                out.append(Arm64Emitter.gpr32From64(rA));
+                out.appendChar((utf8) 10);
+            } else if (String.equals(dty, "bit16") || String.equals(dty, "u16")) {
+                out.append("    and ");
+                out.append(rD);
+                out.append(", ");
+                out.append(rA);
+                out.append(", #65535\n");
+            } else if (String.equals(dty, "bit8") || String.equals(dty, "u8")) {
+                out.append("    and ");
+                out.append(rD);
+                out.append(", ");
+                out.append(rA);
+                out.append(", #255\n");
+            } else if (String.equals(dty, "bit4")) {
+                out.append("    and ");
+                out.append(rD);
+                out.append(", ");
+                out.append(rA);
+                out.append(", #15\n");
+            } else if (String.equals(dty, "bit2")) {
+                out.append("    and ");
+                out.append(rD);
+                out.append(", ");
+                out.append(rA);
+                out.append(", #3\n");
+            } else if (String.equals(dty, "bit1")) {
+                out.append("    and ");
+                out.append(rD);
+                out.append(", ");
+                out.append(rA);
+                out.append(", #1\n");
+            } else if (!String.equals(rD, rA)) {
+                out.append("    mov ");
+                out.append(rD);
+                out.append(", ");
+                out.append(rA);
+                out.appendChar((utf8) 10);
+            }
+            Arm64Emitter.finishGpr(out, regSlot, regCount, dstReg, "x0");
+        }
+    }
+
+    /**
+     * Looks up a field descriptor by `nameIdx` inside `unit.fields`.
+     *
+     * @param unit    compacted unit
+     * @param nameIdx field name index in `unit.names`
+     * @return matching `CompField` index or `-1` when absent
+     */
+    private i32 findFieldIndex(CompUnit unit, u16 nameIdx) {
+        bytes fc = ArrayList.len(unit.fields);
+        for (bytes i = 0; i < fc; i++) {
+            CompField f = (CompField) ArrayList.get(unit.fields, i);
+            if (f.nameIdx == nameIdx) {
+                return (i32) (i & 0x7FFFFFFF);
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Emits an address computation `base + off` into `addrReg` when immediate
+     * scaling limits are exceeded, or returns whether direct immediate applies.
+     *
+     * @param out    destination assembly buffer
+     * @param base   base pointer GPR name
+     * @param off    byte offset
+     * @param maxImm maximum unindexed immediate offset
+     * @return true when `[base, #off]` is valid directly
+     */
+    private bool canUseFieldImm(u32 off, u32 maxImm, u32 align) {
+        if (align == 0) {
+            return off <= maxImm;
+        }
+        return off <= maxImm && (off % align) == 0;
+    }
+
+    /**
+     * Emits the NEON 4x8 tiled `f32` matrix-multiply helper kernels
+     * `L_vex_neon_matmul_f32` and `L_vex_neon_matmul_f32_rows`.
+     *
+     * @param out destination assembly buffer
+     */
+    private fn emitNeonMatmulF32(StringBuilder out) {
+        out.append("\n    .p2align 4\n");
+        out.append("L_vex_neon_matmul_f32:\n");
+        out.append("    mov x4, #0\n");
+        out.append("    mov x5, x3\n");
+        out.append("L_vex_neon_matmul_f32_rows:\n");
+        out.append("    cmp x3, #8\n");
+        out.append("    b.lt L_vex_mm_done\n");
+        out.append("    cmp x4, x5\n");
+        out.append("    b.ge L_vex_mm_done\n");
+        out.append("    lsl x17, x3, #2\n");
+        out.append("    lsl x16, x17, #2\n");
+        out.append("    madd x7, x4, x17, x0\n");
+        out.append("    madd x15, x4, x17, x2\n");
+        out.append("L_vex_mm_i:\n");
+        out.append("    mov x6, #0\n");
+        out.append("L_vex_mm_j:\n");
+        out.append("    movi v16.4s, #0\n");
+        out.append("    movi v17.4s, #0\n");
+        out.append("    movi v18.4s, #0\n");
+        out.append("    movi v19.4s, #0\n");
+        out.append("    movi v20.4s, #0\n");
+        out.append("    movi v21.4s, #0\n");
+        out.append("    movi v22.4s, #0\n");
+        out.append("    movi v23.4s, #0\n");
+        out.append("    mov x8, x7\n");
+        out.append("    add x9, x8, x17\n");
+        out.append("    add x10, x9, x17\n");
+        out.append("    add x11, x10, x17\n");
+        out.append("    add x12, x1, x6, lsl #2\n");
+        out.append("    mov x13, x3\n");
+        out.append("L_vex_mm_k:\n");
+        out.append("    ldp q0, q5, [x12]\n");
+        out.append("    add x12, x12, x17\n");
+        out.append("    ldr s1, [x8], #4\n");
+        out.append("    ldr s2, [x9], #4\n");
+        out.append("    ldr s3, [x10], #4\n");
+        out.append("    ldr s4, [x11], #4\n");
+        out.append("    fmla v16.4s, v0.4s, v1.s[0]\n");
+        out.append("    fmla v17.4s, v0.4s, v2.s[0]\n");
+        out.append("    fmla v18.4s, v0.4s, v3.s[0]\n");
+        out.append("    fmla v19.4s, v0.4s, v4.s[0]\n");
+        out.append("    fmla v20.4s, v5.4s, v1.s[0]\n");
+        out.append("    fmla v21.4s, v5.4s, v2.s[0]\n");
+        out.append("    fmla v22.4s, v5.4s, v3.s[0]\n");
+        out.append("    fmla v23.4s, v5.4s, v4.s[0]\n");
+        out.append("    subs x13, x13, #1\n");
+        out.append("    b.ne L_vex_mm_k\n");
+        out.append("    add x14, x15, x6, lsl #2\n");
+        out.append("    stp q16, q20, [x14]\n");
+        out.append("    add x14, x14, x17\n");
+        out.append("    stp q17, q21, [x14]\n");
+        out.append("    add x14, x14, x17\n");
+        out.append("    stp q18, q22, [x14]\n");
+        out.append("    add x14, x14, x17\n");
+        out.append("    stp q19, q23, [x14]\n");
+        out.append("    add x6, x6, #8\n");
+        out.append("    cmp x6, x3\n");
+        out.append("    b.lt L_vex_mm_j\n");
+        out.append("    add x7, x7, x16\n");
+        out.append("    add x15, x15, x16\n");
+        out.append("    add x4, x4, #4\n");
+        out.append("    cmp x4, x5\n");
+        out.append("    b.lt L_vex_mm_i\n");
+        out.append("L_vex_mm_done:\n");
+        out.append("    ret\n");
+    }
+
+    /**
+     * Emits a call-target label prefix line `_<prefix>_<mname>`.
+     *
+     * @param out    destination assembly buffer
+     * @param prefix unit symbol prefix
+     * @param mname  method name
+     */
+    private fn appendSym(StringBuilder out, string prefix, string mname) {
+        out.appendChar((utf8) '_');
+        out.append(prefix);
+        out.appendChar((utf8) '_');
+        out.append(mname);
+    }
+
+    /**
+     * Emits a local method label `L_vex_m<methodIdx>_<labelId>`.
+     *
+     * @param out       destination assembly buffer
+     * @param methodIdx method index in `unit.methods`
+     * @param labelId   local label number
+     */
+    private fn appendLocalLabel(StringBuilder out, u32 methodIdx, u32 labelId) {
+        out.append("L_vex_m");
+        out.appendU64((u64) methodIdx);
+        out.appendChar((utf8) '_');
+        out.appendU64((u64) labelId);
+    }
+
+    /**
+     * Emits `CFN_SCRUB_FRAME` epilogue scrubbing for the entire stack frame and
+     * all caller-saved scratch GPRs and FPRs while preserving the return value.
+     *
+     * @param out       destination assembly buffer
+     * @param methodIdx method index for unique scrub loop label
+     * @param frameSize total 16-byte-aligned stack frame size
+     * @param retVoid   true when method returns void
+     * @param retFloat  true when method returns `f32`/`f64`
+     */
+    private fn emitScrubEpilogue(StringBuilder out, u32 methodIdx, u32 frameSize, bool retVoid, bool retFloat) {
+        if (frameSize > 0) {
+            out.append("    mov x16, sp\n");
+            Arm64Emitter.emitImm64(out, "x17", (u64) frameSize);
+            out.append("L_vex_m");
+            out.appendU64((u64) methodIdx);
+            out.append("_scrub:\n");
+            out.append("    stp xzr, xzr, [x16], #16\n");
+            out.append("    subs x17, x17, #16\n");
+            out.append("    b.ne L_vex_m");
+            out.appendU64((u64) methodIdx);
+            out.append("_scrub\n");
+        }
+        if (retVoid || retFloat) {
+            out.append("    mov x0, #0\n");
+        }
+        for (u32 g = 1; g <= 17; g++) {
+            out.append("    mov x");
+            out.appendU64((u64) g);
+            out.append(", #0\n");
+        }
+        if (!retFloat) {
+            out.append("    fmov d0, xzr\n");
+        }
+        for (u32 f = 1; f <= 7; f++) {
+            out.append("    fmov d");
+            out.appendU64((u64) f);
+            out.append(", xzr\n");
+        }
+        for (u32 f = 16; f <= 31; f++) {
+            out.append("    fmov d");
+            out.appendU64((u64) f);
+            out.append(", xzr\n");
+        }
+    }
+
+    /**
+     * Loads call arguments from `pendingArgs[0..argCount-1]` into ARM64 ABI
+     * registers `x0..x7` and `s0..s7`/`d0..d7`.
+     *
+     * @param out         destination assembly buffer
+     * @param unit        compacted unit
+     * @param cm          enclosing method
+     * @param regSlot     promotion map
+     * @param regCount    method register count
+     * @param pendingArgs queued argument register array (length `16`)
+     * @param argCount    argument count to load
+     */
+    private fn emitLoadCallArgs(StringBuilder out, CompUnit unit, CompMethod cm, ArrayList<i8> regSlot, u32 regCount, ArrayList<u16> pendingArgs, u16 argCount) {
+        u32 cg = 0;
+        u32 cf = 0;
+        u32 lim = (u32) argCount;
+        if (lim > 16) {
+            lim = 16;
+        }
+        for (u32 a = 0; a < lim; a++) {
+            u16 ar = Arm64Emitter.getU16(pendingArgs, (bytes) a);
+            string aty = Arm64Emitter.regType(unit, cm, ar);
+            if (Arm64Emitter.isFloat(aty) && cf < 8) {
+                Arm64Emitter.emitLoadFpr(out, regSlot, regCount, Arm64Emitter.argFprNum(cf), ar, Arm64Emitter.isF32(aty));
+                cf = cf + 1;
+            } else if (cg < 8) {
+                Arm64Emitter.emitLoadGpr(out, regSlot, regCount, Arm64Emitter.argGprName(cg), ar);
+                cg = cg + 1;
+            }
+        }
+    }
+
+    /**
+     * Stores the return value of a call from `x0`/`s0`/`d0` into `dstReg` if non-void.
+     *
+     * @param out      destination assembly buffer
+     * @param unit     compacted unit
+     * @param cm       enclosing method
+     * @param regSlot  promotion map
+     * @param regCount method register count
+     * @param dstReg   destination virtual register
+     */
+    private fn emitStoreCallResult(StringBuilder out, CompUnit unit, CompMethod cm, ArrayList<i8> regSlot, u32 regCount, u16 dstReg) {
+        string dty = Arm64Emitter.regType(unit, cm, dstReg);
+        if (!Arm64Emitter.isVoid(dty, Arm64Emitter.regIsSlice(cm, dstReg))) {
+            if (Arm64Emitter.isFloat(dty)) {
+                Arm64Emitter.emitStoreFpr(out, regSlot, regCount, "0", dstReg, Arm64Emitter.isF32(dty));
+            } else {
+                Arm64Emitter.emitStoreGpr(out, regSlot, regCount, "x0", dstReg);
+            }
+        }
+    }
+
+    /**
+     * Emits all Apple Silicon `OP_CALL_EXTERN` intrinsics matching
+     * `vex_emit_arm64_macos.c`.
+     *
+     * @param out         destination assembly buffer
+     * @param unit        compacted unit
+     * @param cm          enclosing method
+     * @param prefix      unit symbol prefix
+     * @param regSlot     promotion map
+     * @param regCount    method register count
+     * @param regStrIdx   constant-string register tracking table
+     * @param pendingArgs queued call argument registers
+     * @param ins         call instruction
+     * @param fnName      external symbol name
+     * @param argCount    argument count
+     * @return bit 0 = handled, bit 1 = needs NEON matmul kernel
+     */
+    private u8 emitExternIntrinsic(StringBuilder out, CompUnit unit, CompMethod cm, string prefix, ArrayList<i8> regSlot, u32 regCount, ArrayList<u16> regStrIdx, ArrayList<u16> pendingArgs, CompInstr ins, string fnName, u16 argCount) {
+        u16 a0 = Arm64Emitter.getU16(pendingArgs, 0);
+        u16 a1 = Arm64Emitter.getU16(pendingArgs, 1);
+        u16 a2 = Arm64Emitter.getU16(pendingArgs, 2);
+        u16 a3 = Arm64Emitter.getU16(pendingArgs, 3);
+        u16 a4 = Arm64Emitter.getU16(pendingArgs, 4);
+        u16 a5 = Arm64Emitter.getU16(pendingArgs, 5);
+        u16 a6 = Arm64Emitter.getU16(pendingArgs, 6);
+        u16 a7 = Arm64Emitter.getU16(pendingArgs, 7);
+
+        if (String.equals(fnName, "vex_fn_ptr") && argCount == 1) {
+            u16 sidx = (a0 < 512) ? Arm64Emitter.getU16(regStrIdx, (bytes) a0) : 0xFFFF;
+            if ((bytes) sidx < ArrayList.len(unit.names)) {
+                string target = CompUnit.nameText(unit, sidx);
+                string dstR = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                out.append("    adrp ");
+                out.append(dstR);
+                out.append(", ");
+                Arm64Emitter.appendSym(out, prefix, target);
+                out.append("@PAGE\n    add ");
+                out.append(dstR);
+                out.append(", ");
+                out.append(dstR);
+                out.append(", ");
+                Arm64Emitter.appendSym(out, prefix, target);
+                out.append("@PAGEOFF\n");
+                Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            }
+            return 1;
+        }
+        if (String.equals(fnName, "vex_extern_ptr") && argCount == 1) {
+            u16 sidx = (a0 < 512) ? Arm64Emitter.getU16(regStrIdx, (bytes) a0) : 0xFFFF;
+            if ((bytes) sidx < ArrayList.len(unit.names)) {
+                string sym = CompUnit.nameText(unit, sidx);
+                string dstR = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                out.append("    adrp ");
+                out.append(dstR);
+                out.append(", _");
+                out.append(sym);
+                out.append("@GOTPAGE\n    ldr ");
+                out.append(dstR);
+                out.append(", [");
+                out.append(dstR);
+                out.append(", _");
+                out.append(sym);
+                out.append("@GOTPAGEOFF]\n    ldr ");
+                out.append(dstR);
+                out.append(", [");
+                out.append(dstR);
+                out.append("]\n");
+                Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            }
+            return 1;
+        }
+        if (String.equals(fnName, "vex_state_get") && argCount == 1) {
+            string idxR = Arm64Emitter.readGpr(out, regSlot, regCount, a0, "x0");
+            string dstR = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+            out.append("    adrp x1, L_vex_state@PAGE\n");
+            out.append("    add x1, x1, L_vex_state@PAGEOFF\n");
+            out.append("    ldr ");
+            out.append(dstR);
+            out.append(", [x1, ");
+            out.append(idxR);
+            out.append(", lsl #3]\n");
+            Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            return 1;
+        }
+        if (String.equals(fnName, "vex_state_set") && argCount == 2) {
+            string idxR = Arm64Emitter.readGpr(out, regSlot, regCount, a0, "x0");
+            string valR = Arm64Emitter.readGpr(out, regSlot, regCount, a1, "x2");
+            out.append("    adrp x1, L_vex_state@PAGE\n");
+            out.append("    add x1, x1, L_vex_state@PAGEOFF\n");
+            out.append("    str ");
+            out.append(valR);
+            out.append(", [x1, ");
+            out.append(idxR);
+            out.append(", lsl #3]\n");
+            return 1;
+        }
+        if (String.startsWith(fnName, "vex_ret_d") && fnName.len == 10) {
+            bytes i9 = 9;
+            if (i9 < fnName.len) {
+                u8 dch = (u8) fnName[i9];
+                u32 dOff = (dch >= 48 && dch <= 57) ? ((u32) (dch - 48) * 8) : 0;
+                string dstR = Arm64Emitter.dstFpr(regSlot, regCount, ins.dst, false, "d0");
+                out.append("    adrp x16, L_vex_ret_rect@PAGE\n");
+                out.append("    add x16, x16, L_vex_ret_rect@PAGEOFF\n");
+                out.append("    ldr ");
+                out.append(dstR);
+                out.append(", [x16, #");
+                out.appendU64((u64) dOff);
+                out.append("]\n");
+                Arm64Emitter.finishFpr(out, regSlot, regCount, ins.dst, false, "0");
+            }
+            return 1;
+        }
+        if (String.equals(fnName, "vex_fma") && argCount == 3) {
+            string dty = Arm64Emitter.regType(unit, cm, ins.dst);
+            bool isSingle = Arm64Emitter.isF32(dty);
+            string rA = Arm64Emitter.readFpr(out, regSlot, regCount, a0, isSingle, "0", isSingle ? "s0" : "d0");
+            string rB = Arm64Emitter.readFpr(out, regSlot, regCount, a1, isSingle, "1", isSingle ? "s1" : "d1");
+            string rC = Arm64Emitter.readFpr(out, regSlot, regCount, a2, isSingle, "2", isSingle ? "s2" : "d2");
+            string rD = Arm64Emitter.dstFpr(regSlot, regCount, ins.dst, isSingle, isSingle ? "s0" : "d0");
+            out.append("    fmadd ");
+            out.append(rD);
+            out.append(", ");
+            out.append(rA);
+            out.append(", ");
+            out.append(rB);
+            out.append(", ");
+            out.append(rC);
+            out.appendChar((utf8) 10);
+            Arm64Emitter.finishFpr(out, regSlot, regCount, ins.dst, isSingle, "0");
+            return 1;
+        }
+        if (String.equals(fnName, "vex_f32_get") && argCount == 2) {
+            string dty = Arm64Emitter.regType(unit, cm, ins.dst);
+            bool df32 = Arm64Emitter.isF32(dty);
+            string ptrR = Arm64Emitter.readGpr(out, regSlot, regCount, a0, "x0");
+            string idxR = Arm64Emitter.readGpr(out, regSlot, regCount, a1, "x1");
+            if (df32) {
+                string dstR = Arm64Emitter.dstFpr(regSlot, regCount, ins.dst, true, "s0");
+                out.append("    ldr ");
+                out.append(dstR);
+                out.append(", [");
+                out.append(ptrR);
+                out.append(", ");
+                out.append(idxR);
+                out.append(", lsl #2]\n");
+                Arm64Emitter.finishFpr(out, regSlot, regCount, ins.dst, true, "0");
+            } else {
+                string dstR = Arm64Emitter.dstFpr(regSlot, regCount, ins.dst, false, "d0");
+                out.append("    ldr s0, [");
+                out.append(ptrR);
+                out.append(", ");
+                out.append(idxR);
+                out.append(", lsl #2]\n    fcvt ");
+                out.append(dstR);
+                out.append(", s0\n");
+                Arm64Emitter.finishFpr(out, regSlot, regCount, ins.dst, false, "0");
+            }
+            return 1;
+        }
+        if (String.equals(fnName, "vex_f32_set") && argCount == 3) {
+            string vty = Arm64Emitter.regType(unit, cm, a2);
+            bool vf32 = Arm64Emitter.isF32(vty);
+            string ptrR = Arm64Emitter.readGpr(out, regSlot, regCount, a0, "x0");
+            string idxR = Arm64Emitter.readGpr(out, regSlot, regCount, a1, "x1");
+            if (vf32) {
+                string valR = Arm64Emitter.readFpr(out, regSlot, regCount, a2, true, "0", "s0");
+                out.append("    str ");
+                out.append(valR);
+                out.append(", [");
+                out.append(ptrR);
+                out.append(", ");
+                out.append(idxR);
+                out.append(", lsl #2]\n");
+            } else {
+                string valR = Arm64Emitter.readFpr(out, regSlot, regCount, a2, false, "0", "d0");
+                out.append("    fcvt s0, ");
+                out.append(valR);
+                out.append("\n    str s0, [");
+                out.append(ptrR);
+                out.append(", ");
+                out.append(idxR);
+                out.append(", lsl #2]\n");
+            }
+            return 1;
+        }
+        if (String.equals(fnName, "vex_f64_get") && argCount == 2) {
+            string ptrR = Arm64Emitter.readGpr(out, regSlot, regCount, a0, "x0");
+            string idxR = Arm64Emitter.readGpr(out, regSlot, regCount, a1, "x1");
+            string dstR = Arm64Emitter.dstFpr(regSlot, regCount, ins.dst, false, "d0");
+            out.append("    ldr ");
+            out.append(dstR);
+            out.append(", [");
+            out.append(ptrR);
+            out.append(", ");
+            out.append(idxR);
+            out.append(", lsl #3]\n");
+            Arm64Emitter.finishFpr(out, regSlot, regCount, ins.dst, false, "0");
+            return 1;
+        }
+        if (String.equals(fnName, "vex_f64_set") && argCount == 3) {
+            string ptrR = Arm64Emitter.readGpr(out, regSlot, regCount, a0, "x0");
+            string idxR = Arm64Emitter.readGpr(out, regSlot, regCount, a1, "x1");
+            string valR = Arm64Emitter.readFpr(out, regSlot, regCount, a2, false, "0", "d0");
+            out.append("    str ");
+            out.append(valR);
+            out.append(", [");
+            out.append(ptrR);
+            out.append(", ");
+            out.append(idxR);
+            out.append(", lsl #3]\n");
+            return 1;
+        }
+        if (String.equals(fnName, "vex_matmul_f32") && argCount == 4) {
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x0", a0);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x1", a1);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x2", a2);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x3", a3);
+            out.append("    bl L_vex_neon_matmul_f32\n");
+            return 3;
+        }
+        if (String.equals(fnName, "vex_u32_set") && argCount == 3) {
+            string ptrR = Arm64Emitter.readGpr(out, regSlot, regCount, a0, "x0");
+            string idxR = Arm64Emitter.readGpr(out, regSlot, regCount, a1, "x1");
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x2", a2);
+            out.append("    str w2, [");
+            out.append(ptrR);
+            out.append(", ");
+            out.append(idxR);
+            out.append(", lsl #2]\n");
+            return 1;
+        }
+        if (String.equals(fnName, "vex_matmul_f32_rows") && argCount == 6) {
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x0", a0);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x1", a1);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x2", a2);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x3", a3);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x4", a4);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x5", a5);
+            out.append("    bl L_vex_neon_matmul_f32_rows\n");
+            return 3;
+        }
+        if (String.equals(fnName, "vex_ticks") && argCount == 0) {
+            string dstR = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+            out.append("    mrs ");
+            out.append(dstR);
+            out.append(", cntvct_el0\n");
+            Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            return 1;
+        }
+        if (String.equals(fnName, "vex_tick_freq") && argCount == 0) {
+            string dstR = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+            out.append("    mrs ");
+            out.append(dstR);
+            out.append(", cntfrq_el0\n");
+            Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            return 1;
+        }
+        if (String.equals(fnName, "vex_atomic_add_u64") && argCount == 2) {
+            string ptrR = Arm64Emitter.readGpr(out, regSlot, regCount, a0, "x0");
+            string deltaR = Arm64Emitter.readGpr(out, regSlot, regCount, a1, "x1");
+            string dstR = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x2");
+            out.append("    ldaddal ");
+            out.append(deltaR);
+            out.append(", ");
+            out.append(dstR);
+            out.append(", [");
+            out.append(ptrR);
+            out.append("]\n");
+            Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x2");
+            return 1;
+        }
+        if (String.equals(fnName, "vex_atomic_load_u64") && argCount == 1) {
+            string ptrR = Arm64Emitter.readGpr(out, regSlot, regCount, a0, "x0");
+            string dstR = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+            out.append("    ldar ");
+            out.append(dstR);
+            out.append(", [");
+            out.append(ptrR);
+            out.append("]\n");
+            Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            return 1;
+        }
+        if (String.equals(fnName, "vex_atomic_store_u64") && argCount == 2) {
+            string ptrR = Arm64Emitter.readGpr(out, regSlot, regCount, a0, "x0");
+            string valR = Arm64Emitter.readGpr(out, regSlot, regCount, a1, "x1");
+            out.append("    stlr ");
+            out.append(valR);
+            out.append(", [");
+            out.append(ptrR);
+            out.append("]\n");
+            return 1;
+        }
+        if (String.equals(fnName, "vex_atomic_cas_u64") && argCount == 3) {
+            string ptrR = Arm64Emitter.readGpr(out, regSlot, regCount, a0, "x1");
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x0", a1);
+            string desR = Arm64Emitter.readGpr(out, regSlot, regCount, a2, "x2");
+            out.append("    casal x0, ");
+            out.append(desR);
+            out.append(", [");
+            out.append(ptrR);
+            out.append("]\n");
+            Arm64Emitter.emitStoreGpr(out, regSlot, regCount, "x0", ins.dst);
+            return 1;
+        }
+        if (String.equals(fnName, "vex_u64_get") && argCount == 2) {
+            string ptrR = Arm64Emitter.readGpr(out, regSlot, regCount, a0, "x0");
+            string idxR = Arm64Emitter.readGpr(out, regSlot, regCount, a1, "x1");
+            string dstR = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+            out.append("    ldr ");
+            out.append(dstR);
+            out.append(", [");
+            out.append(ptrR);
+            out.append(", ");
+            out.append(idxR);
+            out.append(", lsl #3]\n");
+            Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            return 1;
+        }
+        if (String.equals(fnName, "vex_u64_set") && argCount == 3) {
+            string ptrR = Arm64Emitter.readGpr(out, regSlot, regCount, a0, "x0");
+            string idxR = Arm64Emitter.readGpr(out, regSlot, regCount, a1, "x1");
+            string valR = Arm64Emitter.readGpr(out, regSlot, regCount, a2, "x2");
+            out.append("    str ");
+            out.append(valR);
+            out.append(", [");
+            out.append(ptrR);
+            out.append(", ");
+            out.append(idxR);
+            out.append(", lsl #3]\n");
+            return 1;
+        }
+        if (String.equals(fnName, "vex_mtl_dispatch") && argCount == 8) {
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x0", a0);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x1", a1);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x2", a2);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x3", a3);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x4", a4);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x5", a5);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x6", a6);
+            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x7", a7);
+            out.append("    sub sp, sp, #48\n");
+            out.append("    stp x2, x3, [sp]\n");
+            out.append("    str x4, [sp, #16]\n");
+            out.append("    stp x5, x6, [sp, #24]\n");
+            out.append("    str x7, [sp, #40]\n");
+            out.append("    mov x2, sp\n");
+            out.append("    add x3, sp, #24\n");
+            out.append("    bl _objc_msgSend\n");
+            out.append("    add sp, sp, #48\n");
+            return 1;
+        }
+        return 0;
+    }
+
+    /**
+     * Emits a single compacted method into Apple Silicon ARM64 Mach-O assembly.
+     *
+     * @param out       destination assembly buffer
+     * @param unit      compacted unit
+     * @param cm        method to emit
+     * @param methodIdx 0-based index of `cm` in `unit.methods`
+     * @return true when the method calls the NEON matmul helper kernel
+     */
+    private bool emitMethod(StringBuilder out, CompUnit unit, CompMethod cm, u32 methodIdx) {
+        string prefix = Arm64Emitter.unitPrefix(unit);
+        string mname = CompUnit.nameText(unit, cm.nameIdx);
+        string rty = CompUnit.nameText(unit, cm.retTypeIdx);
+        bool retVoid = Arm64Emitter.isVoid(rty, cm.retIsSlice);
+        bool retFloat = !retVoid && Arm64Emitter.isFloat(rty);
+        bool retF32 = !retVoid && Arm64Emitter.isF32(rty);
+        bool scrubFrame = (cm.flags & VexcFormat.CFN_SCRUB_FRAME) != 0;
+        bool needNeonMatmul = false;
+
+        ArrayList<i8> regSlot = ArrayList();
+        ArrayList<u32> useCount = ArrayList();
+        for (bytes i = 0; i < 512; i++) {
+            ArrayList.add(regSlot, -1);
+            ArrayList.add(useCount, 0);
+        }
+        u32 packed = Arm64Emitter.analyzeRegs(unit, cm, regSlot, useCount);
+        u32 gprUsed = packed & 0xFFFF;
+        u32 fprUsed = (packed >> 16) & 0xFFFF;
+
+        bytes regCountBytes = ArrayList.len(cm.regTypes);
+        u32 regCount = (u32) (regCountBytes & 0xFFFFFFFF);
+        u32 slotsBytes = regCount * 8;
+        u32 saveBase = (16 + slotsBytes + 15) & 0xFFFFFFF0;
+        u32 gprPairs = (gprUsed + 1) / 2;
+        u32 fprPairs = (fprUsed + 1) / 2;
+        u32 fpOff = saveBase + (gprPairs + fprPairs) * 16;
+        u32 frameSize = fpOff + 16;
+
+        out.append("\n    .p2align 2\n");
+        if ((cm.flags & VexcFormat.CFN_PRIVATE) == 0) {
+            out.append("    .globl ");
+            Arm64Emitter.appendSym(out, prefix, mname);
+            out.appendChar((utf8) 10);
+        }
+        Arm64Emitter.appendSym(out, prefix, mname);
+        out.append(":\n");
+
+        Arm64Emitter.emitSubSp(out, frameSize);
+        for (u32 p = 0; p < gprPairs; p++) {
+            string r0 = Arm64Emitter.savedGprName((i8) ((p * 2) & 0x7F));
+            string r1 = Arm64Emitter.savedGprName((i8) ((p * 2 + 1) & 0x7F));
+            Arm64Emitter.emitPairOp(out, "stp", r0, r1, saveBase + p * 16);
+        }
+        for (u32 p = 0; p < fprPairs; p++) {
+            string r0 = Arm64Emitter.savedFprName((i8) ((10 + p * 2) & 0x7F), false);
+            string r1 = Arm64Emitter.savedFprName((i8) ((10 + p * 2 + 1) & 0x7F), false);
+            Arm64Emitter.emitPairOp(out, "stp", r0, r1, saveBase + (gprPairs + p) * 16);
+        }
+        if (fpOff <= 504) {
+            out.append("    stp x29, x30, [sp, #");
+            out.appendU64((u64) fpOff);
+            out.append("]\n    add x29, sp, #");
+            out.appendU64((u64) fpOff);
+            out.appendChar((utf8) 10);
+        } else {
+            Arm64Emitter.emitImm64(out, "x16", (u64) fpOff);
+            out.append("    add x16, sp, x16\n");
+            out.append("    stp x29, x30, [x16]\n");
+            out.append("    mov x29, x16\n");
+        }
+
+        bytes paramCountBytes = ArrayList.len(cm.params);
+        u32 gIdx = 0;
+        u32 fIdx = 0;
+        for (bytes p = 0; p < paramCountBytes; p++) {
+            CompParam cp = (CompParam) ArrayList.get(cm.params, p);
+            string pty = CompUnit.nameText(unit, cp.typeIdx);
+            u16 p16 = (u16) (p & 0xFFFF);
+            if (Arm64Emitter.isFloat(pty) && fIdx < 8) {
+                Arm64Emitter.emitStoreFpr(out, regSlot, regCount, Arm64Emitter.argFprNum(fIdx), p16, Arm64Emitter.isF32(pty));
+                fIdx = fIdx + 1;
+            } else if (gIdx < 8) {
+                Arm64Emitter.emitStoreGpr(out, regSlot, regCount, Arm64Emitter.argGprName(gIdx), p16);
+                gIdx = gIdx + 1;
+            }
+        }
+
+        for (bytes r = paramCountBytes; r < regCountBytes; r++) {
+            Arm64Emitter.emitWipeVreg(out, regSlot, regCount, (u16) (r & 0xFFFF));
+        }
+
+        ArrayList<u16> pendingArgs = ArrayList();
+        ArrayList<u16> regStrIdx = ArrayList();
+        ArrayList<u32> invLoopCmp = ArrayList();
+        ArrayList<u16> invLoopEnd = ArrayList();
+        for (bytes i = 0; i < 16; i++) {
+            ArrayList.add(pendingArgs, 0);
+        }
+        for (bytes i = 0; i < 512; i++) {
+            ArrayList.add(regStrIdx, 0xFFFF);
+        }
+        for (bytes i = 0; i < 256; i++) {
+            ArrayList.add(invLoopCmp, 0xFFFFFFFF);
+            ArrayList.add(invLoopEnd, 0);
+        }
+
+        bytes ic = ArrayList.len(cm.instrs);
+        for (bytes k = 0; k + 2 < ic; k++) {
+            CompInstr i0 = (CompInstr) ArrayList.get(cm.instrs, k);
+            CompInstr i1 = (CompInstr) ArrayList.get(cm.instrs, k + 1);
+            CompInstr i2 = (CompInstr) ArrayList.get(cm.instrs, k + 2);
+            if (i0.op != VexcFormat.OP_LABEL || i0.dst >= 256) {
+                continue;
+            }
+            if (!Arm64Emitter.isCmpOp(i1.op) || i1.dst >= 512 || Arm64Emitter.getU32(useCount, (bytes) i1.dst) != 1) {
+                continue;
+            }
+            if (i2.op != VexcFormat.OP_BR_IF_FALSE || i2.a != i1.dst) {
+                continue;
+            }
+            u16 topLbl = i0.dst;
+            bool ok = true;
+            bool hasBack = false;
+            for (bytes j = 0; j < ic; j++) {
+                CompInstr ij = (CompInstr) ArrayList.get(cm.instrs, j);
+                if (ij.op == VexcFormat.OP_JMP && ij.dst == topLbl) {
+                    if (j <= k + 2) {
+                        ok = false;
+                        break;
+                    }
+                    hasBack = true;
+                } else if (ij.op == VexcFormat.OP_BR_IF_FALSE && ij.dst == topLbl) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && hasBack) {
+                Arm64Emitter.setU32(invLoopCmp, (bytes) topLbl, (u32) ((k + 1) & 0xFFFFFFFF));
+                Arm64Emitter.setU16(invLoopEnd, (bytes) topLbl, i2.dst);
+            }
+        }
+
+        for (bytes k = 0; k < ic; k++) {
+            CompInstr ins = (CompInstr) ArrayList.get(cm.instrs, k);
+            u8 op = ins.op;
+            if (op == VexcFormat.OP_NOP) {
+                continue;
+            } else if (op == VexcFormat.OP_CONST_I64) {
+                u64 immVal = (u64) ins.imm;
+                bool fused = false;
+                if (immVal <= 4095 && ins.dst < 512 && Arm64Emitter.getU32(useCount, (bytes) ins.dst) == 1 && k + 1 < ic) {
+                    CompInstr next = (CompInstr) ArrayList.get(cm.instrs, k + 1);
+                    bool isImmAdd = next.op == VexcFormat.OP_ADD && (next.a == ins.dst || next.b == ins.dst);
+                    bool isImmSub = next.op == VexcFormat.OP_SUB && next.b == ins.dst;
+                    if (isImmAdd || isImmSub) {
+                        string nty = Arm64Emitter.regType(unit, cm, next.dst);
+                        if (!Arm64Emitter.isFloat(nty)) {
+                            u16 otherReg = (next.a == ins.dst) ? next.b : next.a;
+                            u16 finalDst = next.dst;
+                            bytes skip = 1;
+                            if (finalDst < 512 && Arm64Emitter.getU32(useCount, (bytes) finalDst) == 1 && k + 2 < ic) {
+                                CompInstr movIns = (CompInstr) ArrayList.get(cm.instrs, k + 2);
+                                if (movIns.op == VexcFormat.OP_MOV && movIns.a == finalDst) {
+                                    string mty = Arm64Emitter.regType(unit, cm, movIns.dst);
+                                    if (!Arm64Emitter.isVoid(mty, Arm64Emitter.regIsSlice(cm, movIns.dst)) && !Arm64Emitter.isFloat(mty)) {
+                                        finalDst = movIns.dst;
+                                        skip = 2;
+                                    }
+                                }
+                            }
+                            string rO = Arm64Emitter.readGpr(out, regSlot, regCount, otherReg, "x0");
+                            string rD = Arm64Emitter.dstGpr(regSlot, regCount, finalDst, "x0");
+                            out.append("    ");
+                            out.append(isImmSub ? "sub " : "add ");
+                            out.append(rD);
+                            out.append(", ");
+                            out.append(rO);
+                            out.append(", #");
+                            out.appendU64(immVal);
+                            out.appendChar((utf8) 10);
+                            Arm64Emitter.finishGpr(out, regSlot, regCount, finalDst, "x0");
+                            k = k + skip;
+                            fused = true;
+                        }
+                    }
+                }
+                if (!fused) {
+                    string dstR = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                    Arm64Emitter.emitImm64(out, dstR, immVal);
+                    Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+                }
+            } else if (op == VexcFormat.OP_CONST_F64) {
+                string dty = Arm64Emitter.regType(unit, cm, ins.dst);
+                bool isSingle = Arm64Emitter.isF32(dty);
+                Arm64Emitter.emitImm64(out, "x0", (u64) ins.imm);
+                if (isSingle) {
+                    string dstR = Arm64Emitter.dstFpr(regSlot, regCount, ins.dst, true, "s0");
+                    out.append("    fmov d0, x0\n    fcvt ");
+                    out.append(dstR);
+                    out.append(", d0\n");
+                    Arm64Emitter.finishFpr(out, regSlot, regCount, ins.dst, true, "0");
+                } else {
+                    string dstR = Arm64Emitter.dstFpr(regSlot, regCount, ins.dst, false, "d0");
+                    out.append("    fmov ");
+                    out.append(dstR);
+                    out.append(", x0\n");
+                    Arm64Emitter.finishFpr(out, regSlot, regCount, ins.dst, false, "0");
+                }
+            } else if (op == VexcFormat.OP_CONST_STR) {
+                if (ins.dst < 512) {
+                    Arm64Emitter.setU16(regStrIdx, (bytes) ins.dst, ins.a);
+                }
+                string dstR = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                out.append("    adrp ");
+                out.append(dstR);
+                out.append(", L_vex_name_");
+                out.appendU64((u64) ins.a);
+                out.append("@PAGE\n    add ");
+                out.append(dstR);
+                out.append(", ");
+                out.append(dstR);
+                out.append(", L_vex_name_");
+                out.appendU64((u64) ins.a);
+                out.append("@PAGEOFF\n");
+                Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            } else if (op == VexcFormat.OP_CONST_BOOL) {
+                string dstR = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                out.append("    mov ");
+                out.append(dstR);
+                out.append(ins.a != 0 ? ", #1\n" : ", #0\n");
+                Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            } else if (op == VexcFormat.OP_CONST_NULL || op == VexcFormat.OP_SECURE_ALLOC) {
+                Arm64Emitter.emitWipeVreg(out, regSlot, regCount, ins.dst);
+            } else if (op == VexcFormat.OP_SECURE_WIPE) {
+                Arm64Emitter.emitWipeVreg(out, regSlot, regCount, ins.a);
+            } else if (op == VexcFormat.OP_MOV || op == VexcFormat.OP_SECURE_READ || op == VexcFormat.OP_SECURE_WRITE) {
+                if (op == VexcFormat.OP_MOV && ins.dst < 512 && ins.a < 512) {
+                    Arm64Emitter.setU16(regStrIdx, (bytes) ins.dst, Arm64Emitter.getU16(regStrIdx, (bytes) ins.a));
+                }
+                string dty = Arm64Emitter.regType(unit, cm, ins.dst);
+                string sty = Arm64Emitter.regType(unit, cm, ins.a);
+                if (!Arm64Emitter.isVoid(dty, Arm64Emitter.regIsSlice(cm, ins.dst))) {
+                    if (Arm64Emitter.isFloat(dty) != Arm64Emitter.isFloat(sty)) {
+                        Arm64Emitter.emitBitcast(out, unit, cm, regSlot, regCount, ins.dst, ins.a);
+                    } else if (Arm64Emitter.isFloat(dty)) {
+                        bool sf32 = Arm64Emitter.isF32(sty);
+                        bool df32 = Arm64Emitter.isF32(dty);
+                        string srcR = Arm64Emitter.readFpr(out, regSlot, regCount, ins.a, sf32, "0", sf32 ? "s0" : "d0");
+                        string dstR = Arm64Emitter.dstFpr(regSlot, regCount, ins.dst, df32, df32 ? "s0" : "d0");
+                        if (sf32 != df32) {
+                            out.append("    fcvt ");
+                            out.append(dstR);
+                            out.append(", ");
+                            out.append(srcR);
+                            out.appendChar((utf8) 10);
+                        } else if (!String.equals(dstR, srcR)) {
+                            out.append("    fmov ");
+                            out.append(dstR);
+                            out.append(", ");
+                            out.append(srcR);
+                            out.appendChar((utf8) 10);
+                        }
+                        Arm64Emitter.finishFpr(out, regSlot, regCount, ins.dst, df32, "0");
+                    } else {
+                        string srcR = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                        string dstR = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                        if (!String.equals(dstR, srcR)) {
+                            out.append("    mov ");
+                            out.append(dstR);
+                            out.append(", ");
+                            out.append(srcR);
+                            out.appendChar((utf8) 10);
+                        }
+                        Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+                    }
+                }
+            } else if (op == VexcFormat.OP_ADD || op == VexcFormat.OP_SUB ||
+                       op == VexcFormat.OP_MUL || op == VexcFormat.OP_DIV ||
+                       op == VexcFormat.OP_MOD || op == VexcFormat.OP_BAND ||
+                       op == VexcFormat.OP_BOR || op == VexcFormat.OP_BXOR ||
+                       op == VexcFormat.OP_SHL || op == VexcFormat.OP_SHR) {
+                string dty = Arm64Emitter.regType(unit, cm, ins.dst);
+                bool didFma = false;
+                if (op == VexcFormat.OP_MUL && ins.dst < 512 && Arm64Emitter.getU32(useCount, (bytes) ins.dst) == 1 && k + 1 < ic) {
+                    CompInstr next = (CompInstr) ArrayList.get(cm.instrs, k + 1);
+                    bool canFma = false;
+                    bool isSub = false;
+                    u16 cReg = 0;
+                    if (next.op == VexcFormat.OP_ADD) {
+                        if (next.a == ins.dst && next.b != ins.dst) {
+                            canFma = true;
+                            cReg = next.b;
+                        } else if (next.b == ins.dst && next.a != ins.dst) {
+                            canFma = true;
+                            cReg = next.a;
+                        }
+                    } else if (next.op == VexcFormat.OP_SUB && next.b == ins.dst && next.a != ins.dst) {
+                        canFma = true;
+                        isSub = true;
+                        cReg = next.a;
+                    }
+                    if (canFma) {
+                        string nty = Arm64Emitter.regType(unit, cm, next.dst);
+                        if (Arm64Emitter.isFloat(dty) == Arm64Emitter.isFloat(nty) &&
+                            Arm64Emitter.isF32(dty) == Arm64Emitter.isF32(nty)) {
+                            u16 fmaDst = next.dst;
+                            bytes fmaSkip = 1;
+                            if (fmaDst < 512 && Arm64Emitter.getU32(useCount, (bytes) fmaDst) == 1 && k + 2 < ic) {
+                                CompInstr movIns = (CompInstr) ArrayList.get(cm.instrs, k + 2);
+                                if (movIns.op == VexcFormat.OP_MOV && movIns.a == fmaDst) {
+                                    string mty = Arm64Emitter.regType(unit, cm, movIns.dst);
+                                    if (!Arm64Emitter.isVoid(mty, Arm64Emitter.regIsSlice(cm, movIns.dst)) &&
+                                        Arm64Emitter.isFloat(mty) == Arm64Emitter.isFloat(nty) &&
+                                        Arm64Emitter.isF32(mty) == Arm64Emitter.isF32(nty)) {
+                                        fmaDst = movIns.dst;
+                                        fmaSkip = 2;
+                                    }
+                                }
+                            }
+                            if (Arm64Emitter.isFloat(nty)) {
+                                bool isSingle = Arm64Emitter.isF32(nty);
+                                string rA = Arm64Emitter.readFpr(out, regSlot, regCount, ins.a, isSingle, "0", isSingle ? "s0" : "d0");
+                                string rB = Arm64Emitter.readFpr(out, regSlot, regCount, ins.b, isSingle, "1", isSingle ? "s1" : "d1");
+                                string rC = Arm64Emitter.readFpr(out, regSlot, regCount, cReg, isSingle, "2", isSingle ? "s2" : "d2");
+                                string rD = Arm64Emitter.dstFpr(regSlot, regCount, fmaDst, isSingle, isSingle ? "s0" : "d0");
+                                out.append(isSub ? "    fmsub " : "    fmadd ");
+                                out.append(rD);
+                                out.append(", ");
+                                out.append(rA);
+                                out.append(", ");
+                                out.append(rB);
+                                out.append(", ");
+                                out.append(rC);
+                                out.appendChar((utf8) 10);
+                                Arm64Emitter.finishFpr(out, regSlot, regCount, fmaDst, isSingle, "0");
+                            } else {
+                                string rA = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                                string rB = Arm64Emitter.readGpr(out, regSlot, regCount, ins.b, "x1");
+                                string rC = Arm64Emitter.readGpr(out, regSlot, regCount, cReg, "x2");
+                                string rD = Arm64Emitter.dstGpr(regSlot, regCount, fmaDst, "x0");
+                                out.append(isSub ? "    msub " : "    madd ");
+                                out.append(rD);
+                                out.append(", ");
+                                out.append(rA);
+                                out.append(", ");
+                                out.append(rB);
+                                out.append(", ");
+                                out.append(rC);
+                                out.appendChar((utf8) 10);
+                                Arm64Emitter.finishGpr(out, regSlot, regCount, fmaDst, "x0");
+                            }
+                            k = k + fmaSkip;
+                            didFma = true;
+                        }
+                    }
+                }
+                if (!didFma) {
+                    u16 opDst = ins.dst;
+                    bytes opSkip = 0;
+                    if (opDst < 512 && Arm64Emitter.getU32(useCount, (bytes) opDst) == 1 && k + 1 < ic) {
+                        CompInstr movIns = (CompInstr) ArrayList.get(cm.instrs, k + 1);
+                        if (movIns.op == VexcFormat.OP_MOV && movIns.a == opDst) {
+                            string mty = Arm64Emitter.regType(unit, cm, movIns.dst);
+                            if (!Arm64Emitter.isVoid(mty, Arm64Emitter.regIsSlice(cm, movIns.dst)) &&
+                                Arm64Emitter.isFloat(mty) == Arm64Emitter.isFloat(dty) &&
+                                Arm64Emitter.isF32(mty) == Arm64Emitter.isF32(dty)) {
+                                opDst = movIns.dst;
+                                opSkip = 1;
+                            }
+                        }
+                    }
+                    if (Arm64Emitter.isFloat(dty)) {
+                        bool isSingle = Arm64Emitter.isF32(dty);
+                        string rA = Arm64Emitter.readFpr(out, regSlot, regCount, ins.a, isSingle, "0", isSingle ? "s0" : "d0");
+                        string rB = Arm64Emitter.readFpr(out, regSlot, regCount, ins.b, isSingle, "1", isSingle ? "s1" : "d1");
+                        string rD = Arm64Emitter.dstFpr(regSlot, regCount, opDst, isSingle, isSingle ? "s0" : "d0");
+                        if (op == VexcFormat.OP_ADD) {
+                            out.append("    fadd ");
+                        } else if (op == VexcFormat.OP_SUB) {
+                            out.append("    fsub ");
+                        } else if (op == VexcFormat.OP_MUL) {
+                            out.append("    fmul ");
+                        } else if (op == VexcFormat.OP_DIV) {
+                            out.append("    fdiv ");
+                        }
+                        if (op == VexcFormat.OP_ADD || op == VexcFormat.OP_SUB ||
+                            op == VexcFormat.OP_MUL || op == VexcFormat.OP_DIV) {
+                            out.append(rD);
+                            out.append(", ");
+                            out.append(rA);
+                            out.append(", ");
+                            out.append(rB);
+                            out.appendChar((utf8) 10);
+                        }
+                        Arm64Emitter.finishFpr(out, regSlot, regCount, opDst, isSingle, "0");
+                    } else {
+                        bool isU = Arm64Emitter.isUnsigned(dty);
+                        string rA = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                        string rB = Arm64Emitter.readGpr(out, regSlot, regCount, ins.b, "x1");
+                        string rD = Arm64Emitter.dstGpr(regSlot, regCount, opDst, "x0");
+                        if (op == VexcFormat.OP_MOD) {
+                            out.append(isU ? "    udiv x2, " : "    sdiv x2, ");
+                            out.append(rA);
+                            out.append(", ");
+                            out.append(rB);
+                            out.append("\n    msub ");
+                            out.append(rD);
+                            out.append(", x2, ");
+                            out.append(rB);
+                            out.append(", ");
+                            out.append(rA);
+                            out.appendChar((utf8) 10);
+                        } else {
+                            if (op == VexcFormat.OP_ADD) {
+                                out.append("    add ");
+                            } else if (op == VexcFormat.OP_SUB) {
+                                out.append("    sub ");
+                            } else if (op == VexcFormat.OP_MUL) {
+                                out.append("    mul ");
+                            } else if (op == VexcFormat.OP_DIV) {
+                                out.append(isU ? "    udiv " : "    sdiv ");
+                            } else if (op == VexcFormat.OP_BAND) {
+                                out.append("    and ");
+                            } else if (op == VexcFormat.OP_BOR) {
+                                out.append("    orr ");
+                            } else if (op == VexcFormat.OP_BXOR) {
+                                out.append("    eor ");
+                            } else if (op == VexcFormat.OP_SHL) {
+                                out.append("    lsl ");
+                            } else {
+                                out.append(isU ? "    lsr " : "    asr ");
+                            }
+                            out.append(rD);
+                            out.append(", ");
+                            out.append(rA);
+                            out.append(", ");
+                            out.append(rB);
+                            out.appendChar((utf8) 10);
+                        }
+                        Arm64Emitter.finishGpr(out, regSlot, regCount, opDst, "x0");
+                    }
+                    k = k + opSkip;
+                }
+            } else if (op == VexcFormat.OP_NEG) {
+                string dty = Arm64Emitter.regType(unit, cm, ins.dst);
+                if (Arm64Emitter.isFloat(dty)) {
+                    bool isSingle = Arm64Emitter.isF32(dty);
+                    string rA = Arm64Emitter.readFpr(out, regSlot, regCount, ins.a, isSingle, "0", isSingle ? "s0" : "d0");
+                    string rD = Arm64Emitter.dstFpr(regSlot, regCount, ins.dst, isSingle, isSingle ? "s0" : "d0");
+                    out.append("    fneg ");
+                    out.append(rD);
+                    out.append(", ");
+                    out.append(rA);
+                    out.appendChar((utf8) 10);
+                    Arm64Emitter.finishFpr(out, regSlot, regCount, ins.dst, isSingle, "0");
+                } else {
+                    string rA = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                    string rD = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                    out.append("    neg ");
+                    out.append(rD);
+                    out.append(", ");
+                    out.append(rA);
+                    out.appendChar((utf8) 10);
+                    Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+                }
+            } else if (op == VexcFormat.OP_NOT) {
+                string rA = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                string rD = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                out.append("    cmp ");
+                out.append(rA);
+                out.append(", #0\n    cset ");
+                out.append(rD);
+                out.append(", eq\n");
+                Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            } else if (op == VexcFormat.OP_BNOT) {
+                string rA = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                string rD = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                out.append("    mvn ");
+                out.append(rD);
+                out.append(", ");
+                out.append(rA);
+                out.appendChar((utf8) 10);
+                Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            } else if (op == VexcFormat.OP_BIT_WINDOW) {
+                u32 ku = (u32) (k & 0xFFFFFFFF);
+                Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x0", ins.a);
+                Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x1", ins.b);
+                Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x2", ins.c);
+                if ((ins.flags & VexcFormat.CIFLAG_PROVED_BOUNDS) == 0) {
+                    out.append("    cmp x1, #0\n    b.lt L_vex_m");
+                    out.appendU64((u64) methodIdx);
+                    out.append("_bwt_");
+                    out.appendU64((u64) ku);
+                    out.append("\n    cmp x2, x1\n    b.lt L_vex_m");
+                    out.appendU64((u64) methodIdx);
+                    out.append("_bwt_");
+                    out.appendU64((u64) ku);
+                    out.appendChar((utf8) 10);
+                    Arm64Emitter.emitImm64(out, "x3", (u64) ins.d);
+                    out.append("    cmp x2, x3\n    b.le L_vex_m");
+                    out.appendU64((u64) methodIdx);
+                    out.append("_bwo_");
+                    out.appendU64((u64) ku);
+                    out.append("\nL_vex_m");
+                    out.appendU64((u64) methodIdx);
+                    out.append("_bwt_");
+                    out.appendU64((u64) ku);
+                    out.append(":\n    bl _abort\nL_vex_m");
+                    out.appendU64((u64) methodIdx);
+                    out.append("_bwo_");
+                    out.appendU64((u64) ku);
+                    out.append(":\n");
+                }
+                out.append("    sub x3, x2, x1\n");
+                out.append("    cmp x3, #0\n    b.le L_vex_m");
+                out.appendU64((u64) methodIdx);
+                out.append("_bwz_");
+                out.appendU64((u64) ku);
+                out.append("\n    lsr x4, x0, x1\n");
+                out.append("    cmp x3, #64\n    b.ge L_vex_m");
+                out.appendU64((u64) methodIdx);
+                out.append("_bws_");
+                out.appendU64((u64) ku);
+                out.append("\n    mov x5, #1\n");
+                out.append("    lsl x5, x5, x3\n");
+                out.append("    sub x5, x5, #1\n");
+                out.append("    and x4, x4, x5\n    b L_vex_m");
+                out.appendU64((u64) methodIdx);
+                out.append("_bws_");
+                out.appendU64((u64) ku);
+                out.append("\nL_vex_m");
+                out.appendU64((u64) methodIdx);
+                out.append("_bwz_");
+                out.appendU64((u64) ku);
+                out.append(":\n    mov x4, #0\nL_vex_m");
+                out.appendU64((u64) methodIdx);
+                out.append("_bws_");
+                out.appendU64((u64) ku);
+                out.append(":\n");
+                Arm64Emitter.emitStoreGpr(out, regSlot, regCount, "x4", ins.dst);
+            } else if (Arm64Emitter.isCmpOp(op)) {
+                string aty = Arm64Emitter.regType(unit, cm, ins.a);
+                bool isF = Arm64Emitter.isFloat(aty);
+                bool isU = Arm64Emitter.isUnsigned(aty);
+                string cond = Arm64Emitter.cmpCondCode(op, isF, isU, false);
+                string invCond = Arm64Emitter.cmpCondCode(op, isF, isU, true);
+                Arm64Emitter.emitCmpInstr(out, unit, cm, regSlot, regCount, ins);
+                if (ins.dst < 512 && Arm64Emitter.getU32(useCount, (bytes) ins.dst) == 1 && k + 1 < ic) {
+                    CompInstr next = (CompInstr) ArrayList.get(cm.instrs, k + 1);
+                    if (next.op == VexcFormat.OP_BR_IF_FALSE && next.a == ins.dst) {
+                        out.append("    b.");
+                        out.append(invCond);
+                        out.appendChar((utf8) 32);
+                        Arm64Emitter.appendLocalLabel(out, methodIdx, (u32) next.dst);
+                        out.appendChar((utf8) 10);
+                        k = k + 1;
+                        continue;
+                    }
+                }
+                string rD = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                out.append("    cset ");
+                out.append(rD);
+                out.append(", ");
+                out.append(cond);
+                out.appendChar((utf8) 10);
+                Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            } else if (op == VexcFormat.OP_AND) {
+                string rA = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                string rB = Arm64Emitter.readGpr(out, regSlot, regCount, ins.b, "x1");
+                string rD = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                out.append("    cmp ");
+                out.append(rA);
+                out.append(", #0\n    cset x0, ne\n    cmp ");
+                out.append(rB);
+                out.append(", #0\n    cset x1, ne\n    and ");
+                out.append(rD);
+                out.append(", x0, x1\n");
+                Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            } else if (op == VexcFormat.OP_OR) {
+                string rA = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                string rB = Arm64Emitter.readGpr(out, regSlot, regCount, ins.b, "x1");
+                string rD = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                out.append("    orr x0, ");
+                out.append(rA);
+                out.append(", ");
+                out.append(rB);
+                out.append("\n    cmp x0, #0\n    cset ");
+                out.append(rD);
+                out.append(", ne\n");
+                Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            } else if (op == VexcFormat.OP_CAST) {
+                string dty = CompUnit.nameText(unit, ins.b);
+                string sty = Arm64Emitter.regType(unit, cm, ins.a);
+                bool dstFloat = Arm64Emitter.isFloat(dty);
+                bool srcFloat = Arm64Emitter.isFloat(sty);
+                if (dstFloat && srcFloat) {
+                    bool sf32 = Arm64Emitter.isF32(sty);
+                    bool df32 = Arm64Emitter.isF32(dty);
+                    string rA = Arm64Emitter.readFpr(out, regSlot, regCount, ins.a, sf32, "0", sf32 ? "s0" : "d0");
+                    string rD = Arm64Emitter.dstFpr(regSlot, regCount, ins.dst, df32, df32 ? "s0" : "d0");
+                    if (sf32 != df32) {
+                        out.append("    fcvt ");
+                        out.append(rD);
+                        out.append(", ");
+                        out.append(rA);
+                        out.appendChar((utf8) 10);
+                    } else if (!String.equals(rD, rA)) {
+                        out.append("    fmov ");
+                        out.append(rD);
+                        out.append(", ");
+                        out.append(rA);
+                        out.appendChar((utf8) 10);
+                    }
+                    Arm64Emitter.finishFpr(out, regSlot, regCount, ins.dst, df32, "0");
+                } else if (dstFloat && !srcFloat) {
+                    bool df32 = Arm64Emitter.isF32(dty);
+                    bool srcU = Arm64Emitter.isUnsigned(sty);
+                    string rA = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                    string rD = Arm64Emitter.dstFpr(regSlot, regCount, ins.dst, df32, df32 ? "s0" : "d0");
+                    out.append(srcU ? "    ucvtf " : "    scvtf ");
+                    out.append(rD);
+                    out.append(", ");
+                    out.append(rA);
+                    out.appendChar((utf8) 10);
+                    Arm64Emitter.finishFpr(out, regSlot, regCount, ins.dst, df32, "0");
+                } else if (!dstFloat && srcFloat) {
+                    bool sf32 = Arm64Emitter.isF32(sty);
+                    bool dstU = Arm64Emitter.isUnsigned(dty);
+                    string rA = Arm64Emitter.readFpr(out, regSlot, regCount, ins.a, sf32, "0", sf32 ? "s0" : "d0");
+                    string rD = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                    out.append(dstU ? "    fcvtzu " : "    fcvtzs ");
+                    out.append(rD);
+                    out.append(", ");
+                    out.append(rA);
+                    out.appendChar((utf8) 10);
+                    Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+                } else {
+                    Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x0", ins.a);
+                    if (String.equals(dty, "u8") || String.equals(dty, "utf8")) {
+                        out.append("    and x0, x0, #255\n");
+                    } else if (String.equals(dty, "u16")) {
+                        out.append("    and x0, x0, #65535\n");
+                    } else if (String.equals(dty, "u32")) {
+                        out.append("    mov w0, w0\n");
+                    } else if (String.equals(dty, "i8")) {
+                        out.append("    sxtb x0, w0\n");
+                    } else if (String.equals(dty, "i16")) {
+                        out.append("    sxth x0, w0\n");
+                    } else if (String.equals(dty, "i32") || String.equals(dty, "int")) {
+                        out.append("    sxtw x0, w0\n");
+                    }
+                    Arm64Emitter.emitStoreGpr(out, regSlot, regCount, "x0", ins.dst);
+                }
+            } else if (op == VexcFormat.OP_BITCAST) {
+                Arm64Emitter.emitBitcast(out, unit, cm, regSlot, regCount, ins.dst, ins.a);
+            } else if (op == VexcFormat.OP_GET_FIELD) {
+                i32 fieldIdx = Arm64Emitter.findFieldIndex(unit, ins.b);
+                u32 off = 0;
+                u32 sz = 8;
+                if (fieldIdx >= 0) {
+                    CompField cf = (CompField) ArrayList.get(unit.fields, (bytes) fieldIdx);
+                    off = cf.offsetBytes;
+                    sz = (cf.sizeBytes > 0) ? cf.sizeBytes : 8;
+                }
+                string dty = Arm64Emitter.regType(unit, cm, ins.dst);
+                string baseR = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x1");
+                if (Arm64Emitter.isFloat(dty)) {
+                    bool isSingle = Arm64Emitter.isF32(dty);
+                    string rD = Arm64Emitter.dstFpr(regSlot, regCount, ins.dst, isSingle, isSingle ? "s0" : "d0");
+                    u32 lim = isSingle ? 16380 : 32760;
+                    u32 aln = isSingle ? 4 : 8;
+                    if (Arm64Emitter.canUseFieldImm(off, lim, aln)) {
+                        out.append("    ldr ");
+                        out.append(rD);
+                        out.append(", [");
+                        out.append(baseR);
+                        out.append(", #");
+                        out.appendU64((u64) off);
+                        out.append("]\n");
+                    } else {
+                        Arm64Emitter.emitImm64(out, "x16", (u64) off);
+                        out.append("    ldr ");
+                        out.append(rD);
+                        out.append(", [");
+                        out.append(baseR);
+                        out.append(", x16]\n");
+                    }
+                    Arm64Emitter.finishFpr(out, regSlot, regCount, ins.dst, isSingle, "0");
+                } else {
+                    string ldOp = "ldr ";
+                    string dstReg = "x0";
+                    u32 lim = 32760;
+                    u32 aln = 8;
+                    if (sz == 1) {
+                        ldOp = "ldrb ";
+                        dstReg = "w0";
+                        lim = 4095;
+                        aln = 1;
+                    } else if (sz == 2) {
+                        ldOp = "ldrh ";
+                        dstReg = "w0";
+                        lim = 8190;
+                        aln = 2;
+                    } else if (sz == 4) {
+                        ldOp = "ldr ";
+                        dstReg = "w0";
+                        lim = 16380;
+                        aln = 4;
+                    }
+                    if (Arm64Emitter.canUseFieldImm(off, lim, aln)) {
+                        out.append("    ");
+                        out.append(ldOp);
+                        out.append(dstReg);
+                        out.append(", [");
+                        out.append(baseR);
+                        out.append(", #");
+                        out.appendU64((u64) off);
+                        out.append("]\n");
+                    } else {
+                        Arm64Emitter.emitImm64(out, "x16", (u64) off);
+                        out.append("    ");
+                        out.append(ldOp);
+                        out.append(dstReg);
+                        out.append(", [");
+                        out.append(baseR);
+                        out.append(", x16]\n");
+                    }
+                    Arm64Emitter.emitStoreGpr(out, regSlot, regCount, "x0", ins.dst);
+                }
+            } else if (op == VexcFormat.OP_SET_FIELD) {
+                i32 fieldIdx = Arm64Emitter.findFieldIndex(unit, ins.a);
+                u32 off = 0;
+                u32 sz = 8;
+                if (fieldIdx >= 0) {
+                    CompField cf = (CompField) ArrayList.get(unit.fields, (bytes) fieldIdx);
+                    off = cf.offsetBytes;
+                    sz = (cf.sizeBytes > 0) ? cf.sizeBytes : 8;
+                }
+                string vty = Arm64Emitter.regType(unit, cm, ins.b);
+                string baseR = Arm64Emitter.readGpr(out, regSlot, regCount, ins.dst, "x1");
+                if (Arm64Emitter.isFloat(vty)) {
+                    bool isSingle = Arm64Emitter.isF32(vty);
+                    string rV = Arm64Emitter.readFpr(out, regSlot, regCount, ins.b, isSingle, "0", isSingle ? "s0" : "d0");
+                    u32 lim = isSingle ? 16380 : 32760;
+                    u32 aln = isSingle ? 4 : 8;
+                    if (Arm64Emitter.canUseFieldImm(off, lim, aln)) {
+                        out.append("    str ");
+                        out.append(rV);
+                        out.append(", [");
+                        out.append(baseR);
+                        out.append(", #");
+                        out.appendU64((u64) off);
+                        out.append("]\n");
+                    } else {
+                        Arm64Emitter.emitImm64(out, "x16", (u64) off);
+                        out.append("    str ");
+                        out.append(rV);
+                        out.append(", [");
+                        out.append(baseR);
+                        out.append(", x16]\n");
+                    }
+                } else {
+                    Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x0", ins.b);
+                    string stOp = "str ";
+                    string srcReg = "x0";
+                    u32 lim = 32760;
+                    u32 aln = 8;
+                    if (sz == 1) {
+                        stOp = "strb ";
+                        srcReg = "w0";
+                        lim = 4095;
+                        aln = 1;
+                    } else if (sz == 2) {
+                        stOp = "strh ";
+                        srcReg = "w0";
+                        lim = 8190;
+                        aln = 2;
+                    } else if (sz == 4) {
+                        stOp = "str ";
+                        srcReg = "w0";
+                        lim = 16380;
+                        aln = 4;
+                    }
+                    if (Arm64Emitter.canUseFieldImm(off, lim, aln)) {
+                        out.append("    ");
+                        out.append(stOp);
+                        out.append(srcReg);
+                        out.append(", [");
+                        out.append(baseR);
+                        out.append(", #");
+                        out.appendU64((u64) off);
+                        out.append("]\n");
+                    } else {
+                        Arm64Emitter.emitImm64(out, "x16", (u64) off);
+                        out.append("    ");
+                        out.append(stOp);
+                        out.append(srcReg);
+                        out.append(", [");
+                        out.append(baseR);
+                        out.append(", x16]\n");
+                    }
+                }
+            } else if (op == VexcFormat.OP_ALLOC_OBJ) {
+                u32 objSize = (unit.structSize > 0) ? unit.structSize : 8;
+                out.append("    mov x0, #1\n");
+                Arm64Emitter.emitImm64(out, "x1", (u64) objSize);
+                out.append("    bl _calloc\n");
+                Arm64Emitter.emitStoreGpr(out, regSlot, regCount, "x0", ins.dst);
+            } else if (op == VexcFormat.OP_DECONSTRUCT) {
+                Arm64Emitter.emitWipeVreg(out, regSlot, regCount, ins.a);
+            } else if (op == VexcFormat.OP_ALLOC_SLICE) {
+                string ety = CompUnit.nameText(unit, ins.a);
+                if (ety.len == 0) {
+                    ety = Arm64Emitter.regType(unit, cm, ins.dst);
+                }
+                u32 esz = Arm64Emitter.elemByteSize(ety);
+                Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x0", ins.b);
+                Arm64Emitter.emitImm64(out, "x1", (u64) esz);
+                out.append("    bl _calloc\n");
+                Arm64Emitter.emitStoreGpr(out, regSlot, regCount, "x0", ins.dst);
+            } else if (op == VexcFormat.OP_INDEX_GET) {
+                string aty = Arm64Emitter.regType(unit, cm, ins.a);
+                string dty = Arm64Emitter.regType(unit, cm, ins.dst);
+                bool isStr = !Arm64Emitter.regIsSlice(cm, ins.a) && String.equals(aty, "string");
+                u32 esz = isStr ? 1 : Arm64Emitter.elemByteSize(dty);
+                u32 sh = Arm64Emitter.sizeShift(esz);
+                string ptrR = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                string idxR = Arm64Emitter.readGpr(out, regSlot, regCount, ins.b, "x1");
+                if (Arm64Emitter.isFloat(dty)) {
+                    bool isSingle = Arm64Emitter.isF32(dty);
+                    string rD = Arm64Emitter.dstFpr(regSlot, regCount, ins.dst, isSingle, isSingle ? "s0" : "d0");
+                    out.append("    ldr ");
+                    out.append(rD);
+                    out.append(", [");
+                    out.append(ptrR);
+                    out.append(", ");
+                    out.append(idxR);
+                    out.append(isSingle ? ", lsl #2]\n" : ", lsl #3]\n");
+                    Arm64Emitter.finishFpr(out, regSlot, regCount, ins.dst, isSingle, "0");
+                } else {
+                    if (esz == 1) {
+                        out.append("    ldrb w0, [");
+                    } else if (esz == 2) {
+                        out.append("    ldrh w0, [");
+                    } else if (esz == 4) {
+                        out.append("    ldr w0, [");
+                    } else {
+                        out.append("    ldr x0, [");
+                    }
+                    out.append(ptrR);
+                    out.append(", ");
+                    out.append(idxR);
+                    if (sh > 0) {
+                        out.append(", lsl #");
+                        out.appendU64((u64) sh);
+                    }
+                    out.append("]\n");
+                    Arm64Emitter.emitStoreGpr(out, regSlot, regCount, "x0", ins.dst);
+                }
+            } else if (op == VexcFormat.OP_INDEX_SET) {
+                string vty = Arm64Emitter.regType(unit, cm, ins.b);
+                u32 esz = Arm64Emitter.elemByteSize(vty);
+                u32 sh = Arm64Emitter.sizeShift(esz);
+                string ptrR = Arm64Emitter.readGpr(out, regSlot, regCount, ins.dst, "x0");
+                string idxR = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x1");
+                if (Arm64Emitter.isFloat(vty)) {
+                    bool isSingle = Arm64Emitter.isF32(vty);
+                    string rV = Arm64Emitter.readFpr(out, regSlot, regCount, ins.b, isSingle, "0", isSingle ? "s0" : "d0");
+                    out.append("    str ");
+                    out.append(rV);
+                    out.append(", [");
+                    out.append(ptrR);
+                    out.append(", ");
+                    out.append(idxR);
+                    out.append(isSingle ? ", lsl #2]\n" : ", lsl #3]\n");
+                } else {
+                    Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x2", ins.b);
+                    if (esz == 1) {
+                        out.append("    strb w2, [");
+                    } else if (esz == 2) {
+                        out.append("    strh w2, [");
+                    } else if (esz == 4) {
+                        out.append("    str w2, [");
+                    } else {
+                        out.append("    str x2, [");
+                    }
+                    out.append(ptrR);
+                    out.append(", ");
+                    out.append(idxR);
+                    if (sh > 0) {
+                        out.append(", lsl #");
+                        out.appendU64((u64) sh);
+                    }
+                    out.append("]\n");
+                }
+            } else if (op == VexcFormat.OP_SLICE_SUB) {
+                string aty = Arm64Emitter.regType(unit, cm, ins.a);
+                bool isStr = !Arm64Emitter.regIsSlice(cm, ins.a) && String.equals(aty, "string");
+                u32 esz = isStr ? 1 : Arm64Emitter.elemByteSize(aty);
+                u32 sh = Arm64Emitter.sizeShift(esz);
+                string ptrR = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                string startR = Arm64Emitter.readGpr(out, regSlot, regCount, ins.b, "x1");
+                string dstR = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                out.append("    add ");
+                out.append(dstR);
+                out.append(", ");
+                out.append(ptrR);
+                out.append(", ");
+                out.append(startR);
+                if (sh > 0) {
+                    out.append(", lsl #");
+                    out.appendU64((u64) sh);
+                }
+                out.appendChar((utf8) 10);
+                Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            } else if (op == VexcFormat.OP_SLICE_LEN) {
+                string aty = Arm64Emitter.regType(unit, cm, ins.a);
+                if (!Arm64Emitter.regIsSlice(cm, ins.a) && String.equals(aty, "string")) {
+                    Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x0", ins.a);
+                    out.append("    bl _strlen\n");
+                    Arm64Emitter.emitStoreGpr(out, regSlot, regCount, "x0", ins.dst);
+                } else {
+                    out.append("    ; single-register slice ABI has no inline length field\n");
+                    Arm64Emitter.emitStoreGpr(out, regSlot, regCount, "xzr", ins.dst);
+                }
+            } else if (op == VexcFormat.OP_GET_MODVAR) {
+                if ((bytes) ins.a < ArrayList.len(unit.modVars)) {
+                    out.append("    adrp x16, L_vex_mv_");
+                    out.appendU64((u64) ins.a);
+                    out.append("@PAGE\n    add x16, x16, L_vex_mv_");
+                    out.appendU64((u64) ins.a);
+                    out.append("@PAGEOFF\n");
+                    string dty = Arm64Emitter.regType(unit, cm, ins.dst);
+                    if (Arm64Emitter.isFloat(dty)) {
+                        bool isSingle = Arm64Emitter.isF32(dty);
+                        string rD = Arm64Emitter.dstFpr(regSlot, regCount, ins.dst, isSingle, isSingle ? "s0" : "d0");
+                        out.append("    ldr ");
+                        out.append(rD);
+                        out.append(", [x16]\n");
+                        Arm64Emitter.finishFpr(out, regSlot, regCount, ins.dst, isSingle, "0");
+                    } else {
+                        string rD = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                        out.append("    ldr ");
+                        out.append(rD);
+                        out.append(", [x16]\n");
+                        Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+                    }
+                }
+            } else if (op == VexcFormat.OP_SET_MODVAR) {
+                if ((bytes) ins.dst < ArrayList.len(unit.modVars)) {
+                    out.append("    adrp x16, L_vex_mv_");
+                    out.appendU64((u64) ins.dst);
+                    out.append("@PAGE\n    add x16, x16, L_vex_mv_");
+                    out.appendU64((u64) ins.dst);
+                    out.append("@PAGEOFF\n");
+                    string sty = Arm64Emitter.regType(unit, cm, ins.a);
+                    if (Arm64Emitter.isFloat(sty)) {
+                        bool isSingle = Arm64Emitter.isF32(sty);
+                        string rS = Arm64Emitter.readFpr(out, regSlot, regCount, ins.a, isSingle, "0", isSingle ? "s0" : "d0");
+                        out.append("    str ");
+                        out.append(rS);
+                        out.append(", [x16]\n");
+                    } else {
+                        string rS = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                        out.append("    str ");
+                        out.append(rS);
+                        out.append(", [x16]\n");
+                    }
+                }
+            } else if (op == VexcFormat.OP_RANGE_MAKE) {
+                string rA = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                string rB = Arm64Emitter.readGpr(out, regSlot, regCount, ins.b, "x1");
+                string rD = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                out.append("    mov ");
+                out.append(Arm64Emitter.gpr32From64(rD));
+                out.append(", ");
+                out.append(Arm64Emitter.gpr32From64(rA));
+                out.append("\n    bfi ");
+                out.append(rD);
+                out.append(", ");
+                out.append(rB);
+                out.append(", #32, #32\n");
+                Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            } else if (op == VexcFormat.OP_RANGE_START) {
+                string rA = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                string rD = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                out.append("    sxtw ");
+                out.append(rD);
+                out.append(", ");
+                out.append(Arm64Emitter.gpr32From64(rA));
+                out.appendChar((utf8) 10);
+                Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            } else if (op == VexcFormat.OP_RANGE_END) {
+                string rA = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                string rD = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                out.append("    asr ");
+                out.append(rD);
+                out.append(", ");
+                out.append(rA);
+                out.append(", #32\n");
+                Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+            } else if (op == VexcFormat.OP_CONST_FN) {
+                if ((bytes) ins.b < ArrayList.len(unit.methods)) {
+                    CompMethod targetMethod = (CompMethod) ArrayList.get(unit.methods, (bytes) ins.b);
+                    string targetName = CompUnit.nameText(unit, targetMethod.nameIdx);
+                    string dstR = Arm64Emitter.dstGpr(regSlot, regCount, ins.dst, "x0");
+                    out.append("    adrp ");
+                    out.append(dstR);
+                    out.append(", ");
+                    Arm64Emitter.appendSym(out, prefix, targetName);
+                    out.append("@PAGE\n    add ");
+                    out.append(dstR);
+                    out.append(", ");
+                    out.append(dstR);
+                    out.append(", ");
+                    Arm64Emitter.appendSym(out, prefix, targetName);
+                    out.append("@PAGEOFF\n");
+                    Arm64Emitter.finishGpr(out, regSlot, regCount, ins.dst, "x0");
+                }
+            } else if (op == VexcFormat.OP_CALL_INDIRECT) {
+                Arm64Emitter.emitLoadCallArgs(out, unit, cm, regSlot, regCount, pendingArgs, ins.c);
+                Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x16", ins.a);
+                out.append("    blr x16\n");
+                Arm64Emitter.emitStoreCallResult(out, unit, cm, regSlot, regCount, ins.dst);
+            } else if (op == VexcFormat.OP_CALL_CAP) {
+                out.append("    ; OP_CALL_CAP checked statically\n");
+            } else if (op == VexcFormat.OP_GPU_FROM_DISCRETE) {
+                out.append("    ; OP_GPU_FROM_DISCRETE handled by host driver\n");
+            } else if (op == VexcFormat.OP_ARG) {
+                if (ins.dst < 16) {
+                    Arm64Emitter.setU16(pendingArgs, (bytes) ins.dst, ins.a);
+                }
+            } else if (op == VexcFormat.OP_CALL_LOCAL || op == VexcFormat.OP_CALL_EXTERN || op == VexcFormat.OP_CALL_CLASS) {
+                u16 argCount = (op == VexcFormat.OP_CALL_CLASS) ? ins.d : ins.c;
+                bool handled = false;
+                if (op == VexcFormat.OP_CALL_EXTERN) {
+                    string fnName = CompUnit.nameText(unit, ins.a);
+                    u8 res = Arm64Emitter.emitExternIntrinsic(out, unit, cm, prefix, regSlot, regCount, regStrIdx, pendingArgs, ins, fnName, argCount);
+                    if ((res & 2) != 0) {
+                        needNeonMatmul = true;
+                    }
+                    handled = (res & 1) != 0;
+                }
+                if (!handled) {
+                    Arm64Emitter.emitLoadCallArgs(out, unit, cm, regSlot, regCount, pendingArgs, argCount);
+                    bool captureRect = false;
+                    if (op == VexcFormat.OP_CALL_EXTERN) {
+                        string fnName = CompUnit.nameText(unit, ins.a);
+                        if (String.startsWith(fnName, "objc_msgSend_")) {
+                            out.append("    bl _objc_msgSend\n");
+                            if (String.endsWith(fnName, "_rect_ret")) {
+                                captureRect = true;
+                            }
+                        } else {
+                            out.append("    bl _");
+                            out.append(fnName);
+                            out.appendChar((utf8) 10);
+                        }
+                    } else if (op == VexcFormat.OP_CALL_LOCAL) {
+                        string fnName = CompUnit.nameText(unit, ins.a);
+                        out.append("    bl ");
+                        Arm64Emitter.appendSym(out, prefix, fnName);
+                        out.appendChar((utf8) 10);
+                    } else {
+                        string objName = CompUnit.nameText(unit, ins.a);
+                        string mName = CompUnit.nameText(unit, ins.b);
+                        out.append("    bl ");
+                        Arm64Emitter.appendSym(out, objName, mName);
+                        out.appendChar((utf8) 10);
+                    }
+                    if (captureRect) {
+                        out.append("    adrp x16, L_vex_ret_rect@PAGE\n");
+                        out.append("    add x16, x16, L_vex_ret_rect@PAGEOFF\n");
+                        out.append("    stp d0, d1, [x16]\n");
+                        out.append("    stp d2, d3, [x16, #16]\n");
+                    }
+                    Arm64Emitter.emitStoreCallResult(out, unit, cm, regSlot, regCount, ins.dst);
+                }
+            } else if (op == VexcFormat.OP_CALL_BUILTIN) {
+                string clsName = CompUnit.nameText(unit, ins.a);
+                string mName = CompUnit.nameText(unit, ins.b);
+                u16 a0 = Arm64Emitter.getU16(pendingArgs, 0);
+                u16 a1 = Arm64Emitter.getU16(pendingArgs, 1);
+                if (String.equals(clsName, "Console") && (String.equals(mName, "print") || String.equals(mName, "println"))) {
+                    if (ins.d == 1) {
+                        string aty = Arm64Emitter.regType(unit, cm, a0);
+                        if (String.equals(aty, "string")) {
+                            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x0", a0);
+                            out.append("    bl _puts\n");
+                        } else if (Arm64Emitter.isFloat(aty)) {
+                            bool isSingle = Arm64Emitter.isF32(aty);
+                            Arm64Emitter.emitLoadFpr(out, regSlot, regCount, "0", a0, isSingle);
+                            if (isSingle) {
+                                out.append("    fcvt d0, s0\n");
+                            }
+                            out.append("    str d0, [sp]\n");
+                            out.append("    adrp x0, L_vex_fmt_f64@PAGE\n");
+                            out.append("    add x0, x0, L_vex_fmt_f64@PAGEOFF\n");
+                            out.append("    bl _printf\n");
+                        } else if (String.equals(aty, "bool")) {
+                            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x2", a0);
+                            out.append("    adrp x0, L_vex_str_true@PAGE\n");
+                            out.append("    add x0, x0, L_vex_str_true@PAGEOFF\n");
+                            out.append("    adrp x1, L_vex_str_false@PAGE\n");
+                            out.append("    add x1, x1, L_vex_str_false@PAGEOFF\n");
+                            out.append("    cmp x2, #0\n");
+                            out.append("    csel x0, x0, x1, ne\n");
+                            out.append("    bl _puts\n");
+                        } else {
+                            Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x1", a0);
+                            out.append("    str x1, [sp]\n");
+                            if (Arm64Emitter.isUnsigned(aty)) {
+                                out.append("    adrp x0, L_vex_fmt_u64@PAGE\n");
+                                out.append("    add x0, x0, L_vex_fmt_u64@PAGEOFF\n");
+                            } else {
+                                out.append("    adrp x0, L_vex_fmt_i64@PAGE\n");
+                                out.append("    add x0, x0, L_vex_fmt_i64@PAGEOFF\n");
+                            }
+                            out.append("    bl _printf\n");
+                        }
+                    } else {
+                        out.append("    mov w0, #10\n    bl _putchar\n");
+                    }
+                } else if (String.equals(clsName, "System") && String.equals(mName, "exit") && ins.d == 1) {
+                    Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x0", a0);
+                    out.append("    bl _exit\n");
+                } else if (String.equals(clsName, "String") && ins.d == 2 &&
+                           (String.equals(mName, "equals") || String.equals(mName, "equalsIgnoreCase"))) {
+                    bool isIcase = String.equals(mName, "equalsIgnoreCase");
+                    u32 ku = (u32) (k & 0xFFFFFFFF);
+                    Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x0", a0);
+                    Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x1", a1);
+                    out.append("    cmp x0, x1\n    b.ne L_vex_m");
+                    out.appendU64((u64) methodIdx);
+                    out.append("_seq_c_");
+                    out.appendU64((u64) ku);
+                    out.append("\n    mov x0, #1\n    b L_vex_m");
+                    out.appendU64((u64) methodIdx);
+                    out.append("_seq_d_");
+                    out.appendU64((u64) ku);
+                    out.append("\nL_vex_m");
+                    out.appendU64((u64) methodIdx);
+                    out.append("_seq_c_");
+                    out.appendU64((u64) ku);
+                    out.append(":\n    cbz x0, L_vex_m");
+                    out.appendU64((u64) methodIdx);
+                    out.append("_seq_f_");
+                    out.appendU64((u64) ku);
+                    out.append("\n    cbz x1, L_vex_m");
+                    out.appendU64((u64) methodIdx);
+                    out.append("_seq_f_");
+                    out.appendU64((u64) ku);
+                    out.appendChar((utf8) 10);
+                    out.append(isIcase ? "    bl _strcasecmp\n" : "    bl _strcmp\n");
+                    out.append("    cmp w0, #0\n    cset x0, eq\n    b L_vex_m");
+                    out.appendU64((u64) methodIdx);
+                    out.append("_seq_d_");
+                    out.appendU64((u64) ku);
+                    out.append("\nL_vex_m");
+                    out.appendU64((u64) methodIdx);
+                    out.append("_seq_f_");
+                    out.appendU64((u64) ku);
+                    out.append(":\n    mov x0, #0\nL_vex_m");
+                    out.appendU64((u64) methodIdx);
+                    out.append("_seq_d_");
+                    out.appendU64((u64) ku);
+                    out.append(":\n");
+                    Arm64Emitter.emitStoreGpr(out, regSlot, regCount, "x0", ins.dst);
+                }
+            } else if (op == VexcFormat.OP_LABEL) {
+                u32 ku = (u32) (k & 0xFFFFFFFF);
+                if (ins.dst < 256 && Arm64Emitter.getU32(invLoopCmp, (bytes) ins.dst) == ku + 1 && k + 1 < ic) {
+                    CompInstr cmpIns = (CompInstr) ArrayList.get(cm.instrs, k + 1);
+                    string aty = Arm64Emitter.regType(unit, cm, cmpIns.a);
+                    string invCond = Arm64Emitter.cmpCondCode(cmpIns.op, Arm64Emitter.isFloat(aty), Arm64Emitter.isUnsigned(aty), true);
+                    Arm64Emitter.emitCmpInstr(out, unit, cm, regSlot, regCount, cmpIns);
+                    out.append("    b.");
+                    out.append(invCond);
+                    out.appendChar((utf8) 32);
+                    Arm64Emitter.appendLocalLabel(out, methodIdx, (u32) Arm64Emitter.getU16(invLoopEnd, (bytes) ins.dst));
+                    out.appendChar((utf8) 10);
+                    Arm64Emitter.appendLocalLabel(out, methodIdx, (u32) ins.dst);
+                    out.append(":\n");
+                    k = k + 2;
+                } else {
+                    Arm64Emitter.appendLocalLabel(out, methodIdx, (u32) ins.dst);
+                    out.append(":\n");
+                }
+            } else if (op == VexcFormat.OP_JMP) {
+                if (ins.dst < 256 && Arm64Emitter.getU32(invLoopCmp, (bytes) ins.dst) != 0xFFFFFFFF) {
+                    u32 cmpIdx = Arm64Emitter.getU32(invLoopCmp, (bytes) ins.dst);
+                    if ((bytes) cmpIdx < ic) {
+                        CompInstr cmpIns = (CompInstr) ArrayList.get(cm.instrs, (bytes) cmpIdx);
+                        string aty = Arm64Emitter.regType(unit, cm, cmpIns.a);
+                        string cond = Arm64Emitter.cmpCondCode(cmpIns.op, Arm64Emitter.isFloat(aty), Arm64Emitter.isUnsigned(aty), false);
+                        Arm64Emitter.emitCmpInstr(out, unit, cm, regSlot, regCount, cmpIns);
+                        out.append("    b.");
+                        out.append(cond);
+                        out.appendChar((utf8) 32);
+                        Arm64Emitter.appendLocalLabel(out, methodIdx, (u32) ins.dst);
+                        out.appendChar((utf8) 10);
+                    } else {
+                        out.append("    b ");
+                        Arm64Emitter.appendLocalLabel(out, methodIdx, (u32) ins.dst);
+                        out.appendChar((utf8) 10);
+                    }
+                } else {
+                    out.append("    b ");
+                    Arm64Emitter.appendLocalLabel(out, methodIdx, (u32) ins.dst);
+                    out.appendChar((utf8) 10);
+                }
+            } else if (op == VexcFormat.OP_BR_IF_FALSE) {
+                string rA = Arm64Emitter.readGpr(out, regSlot, regCount, ins.a, "x0");
+                out.append("    cbz ");
+                out.append(rA);
+                out.append(", ");
+                Arm64Emitter.appendLocalLabel(out, methodIdx, (u32) ins.dst);
+                out.appendChar((utf8) 10);
+            } else if (op == VexcFormat.OP_RET) {
+                if (retFloat) {
+                    Arm64Emitter.emitLoadFpr(out, regSlot, regCount, "0", ins.a, retF32);
+                } else {
+                    Arm64Emitter.emitLoadGpr(out, regSlot, regCount, "x0", ins.a);
+                }
+                out.append("    b L_vex_m");
+                out.appendU64((u64) methodIdx);
+                out.append("_ret\n");
+            } else if (op == VexcFormat.OP_RET_VOID) {
+                if (!retVoid) {
+                    if (retFloat) {
+                        out.append("    fmov d0, xzr\n");
+                    } else {
+                        out.append("    mov x0, #0\n");
+                    }
+                }
+                out.append("    b L_vex_m");
+                out.appendU64((u64) methodIdx);
+                out.append("_ret\n");
+            } else if (op == VexcFormat.OP_TRAP) {
+                out.append("    bl _abort\n");
+            }
+        }
+
+        out.append("L_vex_m");
+        out.appendU64((u64) methodIdx);
+        out.append("_ret:\n");
+        if (fpOff <= 504) {
+            out.append("    ldp x29, x30, [sp, #");
+            out.appendU64((u64) fpOff);
+            out.append("]\n");
+        } else {
+            Arm64Emitter.emitImm64(out, "x16", (u64) fpOff);
+            out.append("    add x16, sp, x16\n");
+            out.append("    ldp x29, x30, [x16]\n");
+        }
+        for (u32 p = 0; p < fprPairs; p++) {
+            string r0 = Arm64Emitter.savedFprName((i8) ((10 + p * 2) & 0x7F), false);
+            string r1 = Arm64Emitter.savedFprName((i8) ((10 + p * 2 + 1) & 0x7F), false);
+            Arm64Emitter.emitPairOp(out, "ldp", r0, r1, saveBase + (gprPairs + p) * 16);
+        }
+        for (u32 p = 0; p < gprPairs; p++) {
+            string r0 = Arm64Emitter.savedGprName((i8) ((p * 2) & 0x7F));
+            string r1 = Arm64Emitter.savedGprName((i8) ((p * 2 + 1) & 0x7F));
+            Arm64Emitter.emitPairOp(out, "ldp", r0, r1, saveBase + p * 16);
+        }
+        if (scrubFrame) {
+            Arm64Emitter.emitScrubEpilogue(out, methodIdx, frameSize, retVoid, retFloat);
+        }
+        Arm64Emitter.emitAddSp(out, frameSize);
+        out.append("    ret\n");
+
+        ArrayList.close(regSlot);
+        deconstruct(regSlot);
+        ArrayList.close(useCount);
+        deconstruct(useCount);
+        ArrayList.close(pendingArgs);
+        deconstruct(pendingArgs);
+        ArrayList.close(regStrIdx);
+        deconstruct(regStrIdx);
+        ArrayList.close(invLoopCmp);
+        deconstruct(invLoopCmp);
+        ArrayList.close(invLoopEnd);
+        deconstruct(invLoopEnd);
+        return needNeonMatmul;
+    }
+
+    /**
+     * Lowers `unit` directly into Apple Silicon ARM64 macOS Mach-O assembly
+     * appended to `out`.
+     *
+     * @param unit     loaded `CompUnit` to emit
+     * @param out      destination `StringBuilder` buffer
+     * @param emitMain true to emit `_main` entry point when `main()` exists
+     * @return true on success
+     */
+    bool emitArm64Macos(CompUnit unit, StringBuilder out, bool emitMain) {
+        string prefix = Arm64Emitter.unitPrefix(unit);
+        out.append("    .section __TEXT,__text,regular,pure_instructions\n");
+
+        bool hasMain = false;
+        bool needNeonMatmul = false;
+        bytes mc = ArrayList.len(unit.methods);
+        for (bytes m = 0; m < mc; m++) {
+            CompMethod cm = (CompMethod) ArrayList.get(unit.methods, m);
+            if ((cm.flags & (VexcFormat.CFN_EXTERN | VexcFormat.CFN_INTRINSIC)) != 0) {
+                continue;
+            }
+            string mname = CompUnit.nameText(unit, cm.nameIdx);
+            if (String.equals(mname, "main") && ArrayList.len(cm.params) == 0) {
+                hasMain = true;
+            }
+            if (Arm64Emitter.emitMethod(out, unit, cm, (u32) (m & 0xFFFFFFFF))) {
+                needNeonMatmul = true;
+            }
+        }
+
+        if (needNeonMatmul) {
+            Arm64Emitter.emitNeonMatmulF32(out);
+        }
+
+        if (emitMain && hasMain) {
+            out.append("\n    .p2align 2\n");
+            out.append("    .globl _main\n");
+            out.append("_main:\n");
+            out.append("    stp x29, x30, [sp, #-16]!\n");
+            out.append("    mov x29, sp\n");
+            out.append("    bl ");
+            Arm64Emitter.appendSym(out, prefix, "main");
+            out.append("\n    mov w0, #0\n");
+            out.append("    ldp x29, x30, [sp], #16\n");
+            out.append("    ret\n");
+        }
+
+        out.append("\n    .section __TEXT,__cstring,cstring_literals\n");
+        out.append("L_vex_fmt_i64:\n    .asciz \"%lld\\n\"\n");
+        out.append("L_vex_fmt_u64:\n    .asciz \"%llu\\n\"\n");
+        out.append("L_vex_fmt_f64:\n    .asciz \"%g\\n\"\n");
+        out.append("L_vex_str_true:\n    .asciz \"true\"\n");
+        out.append("L_vex_str_false:\n    .asciz \"false\"\n");
+
+        bytes nc = ArrayList.len(unit.names);
+        for (bytes i = 0; i < nc; i++) {
+            CompNameEntry ne = (CompNameEntry) ArrayList.get(unit.names, i);
+            if (ne.kind == VexcFormat.CNAME_STR) {
+                out.append("L_vex_name_");
+                out.appendU64((u64) i);
+                out.append(":\n");
+                Arm64Emitter.emitEscapedAsciz(out, ne.text);
+            }
+        }
+
+        bytes mvc = ArrayList.len(unit.modVars);
+        if (mvc > 0) {
+            out.append("\n    .section __DATA,__data\n");
+            out.append("    .p2align 3\n");
+            for (bytes i = 0; i < mvc; i++) {
+                CompModVar mv = (CompModVar) ArrayList.get(unit.modVars, i);
+                out.append("L_vex_mv_");
+                out.appendU64((u64) i);
+                out.append(":\n    .quad ");
+                out.appendI64(mv.initImm);
+                out.appendChar((utf8) 10);
+            }
+        }
+
+        out.append("\n    .zerofill __DATA,__bss,L_vex_state,128,3\n");
+        out.append("    .zerofill __DATA,__bss,L_vex_ret_rect,32,3\n");
+        out.append("\n.subsections_via_symbols\n");
+        return true;
+    }
+
+    /**
+     * Lowers `unit` directly into Apple Silicon ARM64 macOS Mach-O assembly
+     * appended to `out`, recording diagnostics into `diags` on failure.
+     *
+     * @param unit     loaded `CompUnit` to emit
+     * @param out      destination `StringBuilder` buffer
+     * @param emitMain true to emit `_main` entry point when `main()` exists
+     * @param diags    diagnostic collector for emitter errors
+     * @return true on success
+     */
+    bool emitArm64Macos(CompUnit unit, StringBuilder out, bool emitMain, DiagBag diags) {
+        bytes mc = ArrayList.len(unit.methods);
+        if (mc == 0 && unit.className.len == 0 && unit.symbolPrefix.len == 0) {
+            SourceSpan sp = SourceSpan.none();
+            diags.error("COMPACTOR", "compactor", sp, "cannot emit ARM64 assembly for empty unit");
+            deconstruct(sp);
+            return false;
+        }
+        return Arm64Emitter.emitArm64Macos(unit, out, emitMain);
+    }
+
+    /**
+     * Lowers `unit` into Apple Silicon ARM64 macOS Mach-O assembly and writes
+     * the result to `outPath`, recording diagnostics into `diags` on failure.
+     *
+     * @param unit     loaded `CompUnit` to emit
+     * @param outPath  destination `.s` file path
+     * @param emitMain true to emit `_main` entry point when `main()` exists
+     * @param diags    diagnostic collector for validation or I/O errors
+     * @return true when assembly generation and file write succeed
+     */
+    bool emitArm64MacosToFile(CompUnit unit, string outPath, bool emitMain, DiagBag diags) {
+        if (outPath.len == 0) {
+            SourceSpan sp = SourceSpan.none();
+            diags.error("COMPACTOR", "compactor", sp, "output path is empty");
+            deconstruct(sp);
+            return false;
+        }
+        StringBuilder sb = StringBuilder(1024);
+        bool ok = Arm64Emitter.emitArm64Macos(unit, sb, emitMain, diags);
+        if (!ok) {
+            deconstruct(sb);
+            return false;
+        }
+        string text = sb.toString();
+        deconstruct(sb);
+
+        bool wrote = false;
+        coexist<File, IoError> res = File.create(outPath);
+        switch (res) {
+            case File f: {
+                i64 n = File.writeString(f, text);
+                bool synced = File.sync(f);
+                File.close(f);
+                deconstruct(f);
+                if (n >= 0 && synced) {
+                    wrote = true;
+                } else {
+                    SourceSpan sp = SourceSpan.fromPoint(outPath, 0, 0, DiagSeverity.LOC_FILE);
+                    diags.error("COMPACTOR", "compactor", sp, "failed writing ARM64 assembly output");
+                    deconstruct(sp);
+                }
+            }
+            case IoError err: {
+                deconstruct(err);
+                SourceSpan sp = SourceSpan.fromPoint(outPath, 0, 0, DiagSeverity.LOC_FILE);
+                diags.error("COMPACTOR", "compactor", sp, "cannot open ARM64 assembly output file for writing");
+                deconstruct(sp);
+            }
+        }
+        return wrote;
+    }
+}

@@ -1,0 +1,222 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.compactor
+
+#import compiler.vex.compactor.CompAnnotEntry
+#import compiler.vex.compactor.CompDep
+#import compiler.vex.compactor.CompField
+#import compiler.vex.compactor.CompMethod
+#import compiler.vex.compactor.CompModVar
+#import compiler.vex.compactor.CompNameEntry
+#import compiler.vex.compactor.CompShader
+#import compiler.vex.compactor.VexcFormat
+#import vex.structures.ArrayList
+
+/**
+ * Complete in-memory representation of a compacted `.vexc` v0.2 unit.
+ *
+ * How it works: mirrors `VexCompUnit` in `compiler/c23/compactor/compactor.h`.
+ * Holds header version/flags/ABI hash/caps/layout, identity strings, and typed
+ * `ArrayList` tables for dependencies, names, fields, module variables, GPU
+ * shaders, methods, documentation, and retained annotations.
+ *
+ * Memory, Ownership & `#hotcode`: owns every table list and all contained
+ * entry handles. Call `CompUnit.close(u)` (idempotent via `closed`) before
+ * `deconstruct(u)`.
+ *
+ * Scope and Limitations:
+ * - Names table indices are bounded by `u16` (`0..65535`).
+ * - Single-threaded builder/reader container.
+ *
+ * Example:
+ * ```vex
+ * CompUnit u = CompUnit();
+ * u.className = "Demo";
+ * string s = CompUnit.nameText(u, 0);
+ * CompUnit.close(u);
+ * deconstruct(u);
+ * ```
+ *
+ * @field versionMajor   `.vexc` major format version
+ * @field versionMinor   `.vexc` minor format version
+ * @field flags          `VexcFormat.CUNIT_*` unit flags bitmask
+ * @field abiHash        64-bit structural ABI hash
+ * @field requiredCaps   union of `VexcFormat.CAP_*` bits across methods
+ * @field structSize     computed instance struct byte size
+ * @field structAlign    computed instance struct alignment
+ * @field structPadding  total internal and tail padding bytes
+ * @field parentTypeIdx  index of parent class type in `names` (`0xFFFF` if none)
+ * @field className      unqualified class name
+ * @field packageName    dotted `#package` name
+ * @field symbolPrefix   emitted C symbol prefix
+ * @field sourceFilename original `.vex` filename stored in `LINE` section
+ * @field deps           dependency table entries
+ * @field names          flat interned names table
+ * @field fields         instance struct field descriptors
+ * @field modVars        module-level variable descriptors
+ * @field shaders        embedded GPU compute shader descriptors
+ * @field methods        compacted method descriptors and bytecode streams
+ * @field packageDoc     optional package Javadoc string (`DOCS`)
+ * @field classDoc       optional class Javadoc string (`DOCS`)
+ * @field annots         retained annotation metadata entries (`ANNT`)
+ * @field closed         idempotency guard for `close(self)`
+ */
+class CompUnit {
+    struct {
+        u16 versionMajor,
+        u16 versionMinor,
+        u32 flags,
+        u64 abiHash,
+        u64 requiredCaps,
+        u32 structSize,
+        u16 structAlign,
+        u16 structPadding,
+        u16 parentTypeIdx,
+        string className,
+        string packageName,
+        string symbolPrefix,
+        string sourceFilename,
+        ArrayList<CompDep> deps,
+        ArrayList<CompNameEntry> names,
+        ArrayList<CompField> fields,
+        ArrayList<CompModVar> modVars,
+        ArrayList<CompShader> shaders,
+        ArrayList<CompMethod> methods,
+        string packageDoc,
+        string classDoc,
+        ArrayList<CompAnnotEntry> annots,
+        bool closed
+    }
+
+    /**
+     * Constructs an empty `.vexc` v0.2 unit with initialized section tables.
+     */
+    construct() {
+        self.versionMajor = VexcFormat.COMP_VERSION_MAJOR;
+        self.versionMinor = VexcFormat.COMP_VERSION_MINOR;
+        self.flags = 0;
+        self.abiHash = 0;
+        self.requiredCaps = 0;
+        self.structSize = 0;
+        self.structAlign = 0;
+        self.structPadding = 0;
+        self.parentTypeIdx = 0;
+        self.className = "";
+        self.packageName = "";
+        self.symbolPrefix = "";
+        self.sourceFilename = "";
+        ArrayList<CompDep> ds = ArrayList();
+        ArrayList<CompNameEntry> ns = ArrayList();
+        ArrayList<CompField> fs = ArrayList();
+        ArrayList<CompModVar> mvs = ArrayList();
+        ArrayList<CompShader> shs = ArrayList();
+        ArrayList<CompMethod> ms = ArrayList();
+        ArrayList<CompAnnotEntry> ans = ArrayList();
+        self.deps = ds;
+        self.names = ns;
+        self.fields = fs;
+        self.modVars = mvs;
+        self.shaders = shs;
+        self.methods = ms;
+        self.packageDoc = "";
+        self.classDoc = "";
+        self.annots = ans;
+        self.closed = false;
+    }
+
+    /**
+     * Returns the string text of `names[idx]`, or `""` when out of bounds.
+     *
+     * @param self compacted unit handle
+     * @param idx  0-based names-table index
+     * @return entry text or `""` if `idx` is out of range
+     */
+    string nameText(self, u16 idx) {
+        bytes bi = (bytes) idx;
+        if (bi >= ArrayList.len(self.names)) {
+            return "";
+        }
+        CompNameEntry ne = (CompNameEntry) ArrayList.get(self.names, bi);
+        return ne.text;
+    }
+
+    /**
+     * Releases all owned tables and child handles idempotently.
+     *
+     * @param self compacted unit handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        bytes dc = ArrayList.len(self.deps);
+        for (bytes i = 0; i < dc; i++) {
+            CompDep d = (CompDep) ArrayList.get(self.deps, i);
+            deconstruct(d);
+        }
+        ArrayList.close(self.deps);
+        deconstruct(self.deps);
+        bytes nc = ArrayList.len(self.names);
+        for (bytes i = 0; i < nc; i++) {
+            CompNameEntry ne = (CompNameEntry) ArrayList.get(self.names, i);
+            deconstruct(ne);
+        }
+        ArrayList.close(self.names);
+        deconstruct(self.names);
+        bytes fc = ArrayList.len(self.fields);
+        for (bytes i = 0; i < fc; i++) {
+            CompField f = (CompField) ArrayList.get(self.fields, i);
+            deconstruct(f);
+        }
+        ArrayList.close(self.fields);
+        deconstruct(self.fields);
+        bytes mvc = ArrayList.len(self.modVars);
+        for (bytes i = 0; i < mvc; i++) {
+            CompModVar mv = (CompModVar) ArrayList.get(self.modVars, i);
+            deconstruct(mv);
+        }
+        ArrayList.close(self.modVars);
+        deconstruct(self.modVars);
+        bytes shc = ArrayList.len(self.shaders);
+        for (bytes i = 0; i < shc; i++) {
+            CompShader sh = (CompShader) ArrayList.get(self.shaders, i);
+            CompShader.close(sh);
+            deconstruct(sh);
+        }
+        ArrayList.close(self.shaders);
+        deconstruct(self.shaders);
+        bytes mc = ArrayList.len(self.methods);
+        for (bytes i = 0; i < mc; i++) {
+            CompMethod cm = (CompMethod) ArrayList.get(self.methods, i);
+            CompMethod.close(cm);
+            deconstruct(cm);
+        }
+        ArrayList.close(self.methods);
+        deconstruct(self.methods);
+        bytes ac = ArrayList.len(self.annots);
+        for (bytes i = 0; i < ac; i++) {
+            CompAnnotEntry ae = (CompAnnotEntry) ArrayList.get(self.annots, i);
+            CompAnnotEntry.close(ae);
+            deconstruct(ae);
+        }
+        ArrayList.close(self.annots);
+        deconstruct(self.annots);
+    }
+}

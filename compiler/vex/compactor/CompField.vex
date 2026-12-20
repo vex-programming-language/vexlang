@@ -1,0 +1,94 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.compactor
+
+#import compiler.vex.compactor.VexcFormat
+
+/**
+ * Instance struct field descriptor stored in a `.vexc` unit.
+ *
+ * How it works: mirrors `VexCompField` in `compiler/c23/compactor/compactor.h`.
+ * Records names-table indices, `VexcFormat.CFLD_*` flags, computed ABI offset,
+ * byte size, alignment, optional fixed array length, convenience boolean flags,
+ * and optional Javadoc comment text (serialized in the `DOCS` trailing section).
+ *
+ * Memory, Ownership & `#hotcode`: holds only scalar fields and an immutable
+ * `string` doc comment; zero owned child handles.
+ *
+ * Scope and Limitations:
+ * - Pure data carrier; layout values are filled by `Substrate.computeClassLayout`.
+ *
+ * Example:
+ * ```vex
+ * CompField f = CompField(0, 1, 0, 0, 8, 8, 0);
+ * deconstruct(f);
+ * ```
+ *
+ * @field nameIdx     index of field name in `CompUnit.names`
+ * @field typeIdx     index of field type in `CompUnit.names`
+ * @field flags       `VexcFormat.CFLD_*` modifier bitmask
+ * @field offsetBytes byte offset from start of enclosing struct
+ * @field sizeBytes   field byte size
+ * @field alignBytes  field alignment in bytes
+ * @field arrayLen    fixed inline array element count (`0` if not fixed array)
+ * @field isSlice     true when field is a slice `T[]`
+ * @field isPrivate   true when field has `private` visibility
+ * @field isFinal     true when field has `#final`
+ * @field docComment  optional Javadoc comment string from `DOCS`
+ */
+class CompField {
+    struct {
+        u16 nameIdx,
+        u16 typeIdx,
+        u16 flags,
+        u32 offsetBytes,
+        u32 sizeBytes,
+        u16 alignBytes,
+        u32 arrayLen,
+        bool isSlice,
+        bool isPrivate,
+        bool isFinal,
+        string docComment
+    }
+
+    /**
+     * Constructs a struct field descriptor.
+     *
+     * @param nameIdx     index of field name in `CompUnit.names`
+     * @param typeIdx     index of field type in `CompUnit.names`
+     * @param flags       `VexcFormat.CFLD_*` modifier bitmask
+     * @param offsetBytes byte offset in enclosing struct
+     * @param sizeBytes   field byte size
+     * @param alignBytes  field alignment in bytes
+     * @param arrayLen    fixed inline array length (`0` if scalar/handle)
+     */
+    construct(u16 nameIdx, u16 typeIdx, u16 flags, u32 offsetBytes, u32 sizeBytes, u16 alignBytes, u32 arrayLen) {
+        self.nameIdx = nameIdx;
+        self.typeIdx = typeIdx;
+        self.flags = flags;
+        self.offsetBytes = offsetBytes;
+        self.sizeBytes = sizeBytes;
+        self.alignBytes = alignBytes;
+        self.arrayLen = arrayLen;
+        self.isSlice = (flags & VexcFormat.CFLD_SLICE) != 0;
+        self.isPrivate = (flags & VexcFormat.CFLD_PRIVATE) != 0;
+        self.isFinal = (flags & VexcFormat.CFLD_FINAL) != 0;
+        self.docComment = "";
+    }
+}

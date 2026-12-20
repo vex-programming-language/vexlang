@@ -1,0 +1,113 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.compactor
+
+/**
+ * Embedded GPU compute shader descriptor stored in a `.vexc` unit.
+ *
+ * How it works: mirrors `VexCompShader` in
+ * `compiler/c23/compactor/compactor.h`. Captures symbol/entry-point indices,
+ * buffer and uniform metadata, workgroup dimensions, generated Metal (MSL) and
+ * GLSL 450 source text, and optional compiled SPIR-V bytes.
+ *
+ * Memory, Ownership & `#hotcode`: owns `spvBytes` when non-empty. `close(self)`
+ * releases `spvBytes` idempotently via `closed`.
+ *
+ * Scope and Limitations:
+ * - SPIR-V bytecode is populated only when external compilation succeeds; source
+ *   text (`mslSrc`, `glslSrc`) is always preserved.
+ *
+ * Example:
+ * ```vex
+ * CompShader sh = CompShader(0, 1, 2);
+ * CompShader.close(sh);
+ * deconstruct(sh);
+ * ```
+ *
+ * @field symNameIdx       index of shader symbol name in `CompUnit.names`
+ * @field mslEntryIdx      index of Metal entry-point name in `CompUnit.names`
+ * @field vkEntryIdx       index of Vulkan entry-point name in `CompUnit.names`
+ * @field sliceBufCount    number of bound slice storage buffers
+ * @field hasUniforms      `1` when shader takes a uniform buffer, else `0`
+ * @field uniformSizeBytes uniform struct byte size
+ * @field localX           workgroup local size X
+ * @field localY           workgroup local size Y
+ * @field localZ           workgroup local size Z
+ * @field mslSrc           generated Metal Shading Language source
+ * @field glslSrc          generated GLSL 450 compute shader source
+ * @field spvBytes         optional owned SPIR-V bytecode slice
+ * @field closed           idempotency guard for `close(self)`
+ */
+class CompShader {
+    struct {
+        u16 symNameIdx,
+        u16 mslEntryIdx,
+        u16 vkEntryIdx,
+        u8 sliceBufCount,
+        u8 hasUniforms,
+        u16 uniformSizeBytes,
+        u32 localX,
+        u32 localY,
+        u32 localZ,
+        string mslSrc,
+        string glslSrc,
+        u8[] spvBytes,
+        bool closed
+    }
+
+    /**
+     * Constructs an empty GPU compute shader descriptor.
+     *
+     * @param symNameIdx  index of shader symbol name in `CompUnit.names`
+     * @param mslEntryIdx index of Metal entry-point name in `CompUnit.names`
+     * @param vkEntryIdx  index of Vulkan entry-point name in `CompUnit.names`
+     */
+    construct(u16 symNameIdx, u16 mslEntryIdx, u16 vkEntryIdx) {
+        self.symNameIdx = symNameIdx;
+        self.mslEntryIdx = mslEntryIdx;
+        self.vkEntryIdx = vkEntryIdx;
+        self.sliceBufCount = 0;
+        self.hasUniforms = 0;
+        self.uniformSizeBytes = 0;
+        self.localX = 0;
+        self.localY = 0;
+        self.localZ = 0;
+        self.mslSrc = "";
+        self.glslSrc = "";
+        self.spvBytes = {};
+        self.closed = false;
+    }
+
+    /**
+     * Releases any owned SPIR-V byte slice idempotently.
+     *
+     * @param self shader descriptor handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        if (self.spvBytes.len > 0) {
+            u8[] spv = self.spvBytes;
+            self.spvBytes = {};
+            deconstruct(spv);
+        }
+    }
+}

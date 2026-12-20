@@ -1,0 +1,95 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.compactor
+
+/**
+ * Local variable to virtual register binding used during AST-to-bytecode lowering.
+ *
+ * How it works: mirrors `VexCompLocal` in `compiler/c23/compactor/compactor.h`.
+ * Maps a scoped local identifier to its allocated virtual register, type and
+ * element type indices, function-variable return type, register flags, and
+ * optional `param` tagged-union metadata.
+ *
+ * Memory, Ownership & `#hotcode`: holds only scalars and immutable `string`
+ * fields; zero owned child handles.
+ *
+ * Scope and Limitations:
+ * - Active only during method lowering inside `CompLowerer`.
+ *
+ * Example:
+ * ```vex
+ * CompLocal loc = CompLocal("x", 0, 1, 0, 0, 0, false, false, "", "");
+ * deconstruct(loc);
+ * ```
+ *
+ * @field name          local variable identifier
+ * @field reg           assigned virtual register index
+ * @field typeIdx       index of variable type in `CompUnit.names`
+ * @field elemTypeIdx   index of slice element type in `CompUnit.names`
+ * @field fnRetTypeIdx  return type index when `isFnVar` is true
+ * @field regFlags      `VexcFormat.CREG_*` register flags
+ * @field isSlice       true when local holds a slice `T[]`
+ * @field isFnVar       true when local holds a function value
+ * @field paramDeclName enclosing `param` declaration name when applicable
+ * @field paramVariant  narrowed `param` variant name when applicable
+ * @field autoDrop      true when Doctor proved this local safe for scope-exit auto-drop
+ */
+class CompLocal {
+    struct {
+        string name,
+        u16 reg,
+        u16 typeIdx,
+        u16 elemTypeIdx,
+        u16 fnRetTypeIdx,
+        u8 regFlags,
+        bool isSlice,
+        bool isFnVar,
+        string paramDeclName,
+        string paramVariant,
+        bool autoDrop
+    }
+
+    /**
+     * Constructs a local-to-register binding record.
+     *
+     * @param name          local variable identifier
+     * @param reg           assigned virtual register index
+     * @param typeIdx       type index in `CompUnit.names`
+     * @param elemTypeIdx   slice element type index in `CompUnit.names`
+     * @param fnRetTypeIdx  function return type index when `isFnVar` is true
+     * @param regFlags      `VexcFormat.CREG_*` flags
+     * @param isSlice       true when local holds a slice `T[]`
+     * @param isFnVar       true when local holds a function value
+     * @param paramDeclName optional `param` declaration name
+     * @param paramVariant  optional narrowed `param` variant name
+     */
+    construct(string name, u16 reg, u16 typeIdx, u16 elemTypeIdx, u16 fnRetTypeIdx, u8 regFlags, bool isSlice, bool isFnVar, string paramDeclName, string paramVariant) {
+        self.name = name;
+        self.reg = reg;
+        self.typeIdx = typeIdx;
+        self.elemTypeIdx = elemTypeIdx;
+        self.fnRetTypeIdx = fnRetTypeIdx;
+        self.regFlags = regFlags;
+        self.isSlice = isSlice;
+        self.isFnVar = isFnVar;
+        self.paramDeclName = paramDeclName;
+        self.paramVariant = paramVariant;
+        self.autoDrop = false;
+    }
+}
