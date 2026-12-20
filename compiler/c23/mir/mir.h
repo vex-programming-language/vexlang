@@ -61,7 +61,8 @@ typedef enum VexMirCheckKind {
     VEX_CHECK_DIV = 2,
     VEX_CHECK_SHIFT = 3,
     VEX_CHECK_NULL = 4,
-    VEX_CHECK_LIVE = 5
+    VEX_CHECK_LIVE = 5,
+    VEX_CHECK_AUTO_DROP = 6
 } VexMirCheckKind;
 
 /**
