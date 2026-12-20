@@ -1,0 +1,123 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.overseer
+
+#import compiler.vex.overseer.ResolvedType
+
+/**
+ * Per-expression resolved metadata entry populated during checking and stored
+ * inside `Overseer`, matching `VexExprMeta` in `compiler/c23/overseer/overseer.h`.
+ *
+ * How it works: identifies the AST node by `(fileIdx, exprId)` (1-based pool
+ * ID) and records owner class, callee method, and resolved field as `i32`
+ * indices (`-1` when absent) instead of raw pointers, plus optional folded
+ * integer or boolean constants.
+ *
+ * Memory, Ownership & `#hotcode`: owns its `type` `ResolvedType` handle; callers
+ * transferring an `ExprMeta` into `Overseer.recordExpr` transfer ownership to
+ * `Overseer`. `close(self)` releases `type` idempotently via `closed`.
+ *
+ * Scope and Limitations:
+ * - Single-threaded metadata record.
+ * - Do not share one `ResolvedType` instance across multiple `ExprMeta` nodes.
+ *
+ * Example:
+ * ```vex
+ * ResolvedType rt = ResolvedType("i32", false, true, false);
+ * ExprMeta meta = ExprMeta(0, 1, rt);
+ * meta.hasConstInt = true;
+ * meta.constInt = 42;
+ * ExprMeta.close(meta);
+ * deconstruct(meta);
+ * ```
+ *
+ * @field fileIdx               program-table index of the owning `AstFile`
+ * @field exprId                1-based expression pool ID within `fileIdx`
+ * @field type                  owned resolved static type descriptor
+ * @field ownerClassIdx         resolved owning class index, or `-1`
+ * @field calleeMethodIdx       resolved callee method index in `ownerClassIdx`, or `-1`
+ * @field resolvedFieldIdx      resolved field index in `resolvedFieldOwnerIdx`, or `-1`
+ * @field resolvedFieldOwnerIdx declaring class index for `resolvedFieldIdx`, or `-1`
+ * @field hasConstInt           true when `constInt` holds a folded constant
+ * @field constInt              folded signed 64-bit integer constant
+ * @field hasConstBool          true when `constBool` holds a folded constant
+ * @field constBool             folded boolean constant
+ * @field closed                idempotency guard for `close(self)`
+ */
+class ExprMeta {
+    struct {
+        u32 fileIdx,
+        u32 exprId,
+        ResolvedType type,
+        i32 ownerClassIdx,
+        i32 calleeMethodIdx,
+        i32 resolvedFieldIdx,
+        i32 resolvedFieldOwnerIdx,
+        bool hasConstInt,
+        i64 constInt,
+        bool hasConstBool,
+        bool constBool,
+        bool closed
+    }
+
+    /**
+     * Constructs an expression metadata entry with absent symbol indices.
+     *
+     * @param fileIdx program-table index of the owning `AstFile`
+     * @param exprId  1-based expression pool ID
+     * @param type    owned resolved static type descriptor
+     */
+    construct(u32 fileIdx, u32 exprId, ResolvedType type) {
+        self.fileIdx = fileIdx;
+        self.exprId = exprId;
+        self.type = type;
+        self.ownerClassIdx = -1;
+        self.calleeMethodIdx = -1;
+        self.resolvedFieldIdx = -1;
+        self.resolvedFieldOwnerIdx = -1;
+        self.hasConstInt = false;
+        self.constInt = 0;
+        self.hasConstBool = false;
+        self.constBool = false;
+        self.closed = false;
+    }
+
+    /**
+     * Returns an empty sentinel metadata record (`fileIdx = 0`, `exprId = 0`).
+     *
+     * @return sentinel `ExprMeta` with an unknown `ResolvedType`
+     */
+    ExprMeta empty() {
+        ResolvedType rt = ResolvedType.unknown();
+        return ExprMeta(0, 0, rt);
+    }
+
+    /**
+     * Releases the owned `ResolvedType` handle idempotently.
+     *
+     * @param self metadata record handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        deconstruct(self.type);
+    }
+}
