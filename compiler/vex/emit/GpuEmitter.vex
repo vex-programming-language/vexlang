@@ -1,0 +1,1862 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.emit
+
+#import compiler.vex.ast.AstExpr
+#import compiler.vex.ast.AstExternBlock
+#import compiler.vex.ast.AstExternFn
+#import compiler.vex.ast.AstField
+#import compiler.vex.ast.AstFile
+#import compiler.vex.ast.AstForInitVar
+#import compiler.vex.ast.AstKinds
+#import compiler.vex.ast.AstMethod
+#import compiler.vex.ast.AstModVar
+#import compiler.vex.ast.AstParam
+#import compiler.vex.ast.AstStmt
+#import compiler.vex.ast.AstWalk
+#import compiler.vex.diag.DiagBag
+#import compiler.vex.diag.DiagSeverity
+#import compiler.vex.diag.SourceSpan
+#import compiler.vex.instance.OpTable
+#import compiler.vex.instance.PrimRule
+#import compiler.vex.instance.PrimTable
+#import compiler.vex.instance.TokenKind
+#import compiler.vex.overseer.Overseer
+#import vex.io.Directory
+#import vex.io.File
+#import vex.error.IoError
+#import vex.re.StringBuilder
+#import vex.structures.ArrayList
+
+/**
+ * Lowers `#discrete` compute methods referenced via `GpuCompute.fromDiscrete(...)`
+ * into Metal Shading Language (`.metal`) and Vulkan GLSL 450 (`.comp`), and emits
+ * `<outDir>/vex_gpu_shaders.h`.
+ *
+ * How it works: scans every method body with `AstWalk.collectStmtIds` for
+ * `GpuCompute.fromDiscrete(_, fnRef)` call sites, transitively collects referenced
+ * `#scalar` structs, `#final` module constants, and helper functions in post-order,
+ * then lowers each shader AST into MSL (`TARGET_METAL`) or GLSL 450 (`TARGET_GLSL`)
+ * with optional `fix64` / `vec*q` arithmetic helpers and `StrictMath` precision guards.
+ *
+ * Memory, Ownership & `#hotcode`: holds transient per-shader emission state (local
+ * name/type tables, indent depth, active class/method/entry indices). Callers own
+ * `outSrc` and `diags`. All internal scratch `ArrayList` and `StringBuilder` buffers
+ * are explicitly closed and deconstructed before returning. Not `#hotcode`-safe.
+ *
+ * Scope and Limitations:
+ * - Mirrors `compiler/c23/emit/emit_gpu.c` shader lowering.
+ * - `core.*` currently lacks a subprocess-spawn / `system()` primitive, so invoking
+ *   `glslangValidator` to assemble `.comp` into `.spv` cannot execute from pure Vex;
+ *   `.metal`, `.comp`, and `vex_gpu_shaders.h` are still emitted completely and a
+ *   diagnostic note is recorded when shaders are emitted outside `--software-only`.
+ * - Statements outside the GPU kernel subset (`switch`, `for-in`, `deconstruct`) are
+ *   omitted in shader output, matching `emit_gpu.c`.
+ *
+ * Example:
+ * ```vex
+ * u8 metalTarget = GpuEmitter.TARGET_METAL;
+ * u8 glslTarget = GpuEmitter.TARGET_GLSL;
+ * ```
+ *
+ * @field TARGET_METAL Metal Shading Language (`.metal`) backend tag (`0`)
+ * @field TARGET_GLSL  Vulkan GLSL 450 compute shader (`.comp`) backend tag (`1`)
+ * @field ov           validated program overseer
+ * @field target       active shader backend (`TARGET_METAL` or `TARGET_GLSL`)
+ * @field curClsIdx    active class file index
+ * @field curMethIdx   active method index (`-1` when emitting module constants)
+ * @field entryClsIdx  entry kernel class file index
+ * @field entryMethIdx entry kernel method index
+ * @field inEntry      true while lowering the entry kernel body
+ * @field out          destination `StringBuilder` buffer
+ * @field indent       current indentation depth in 4-space steps
+ * @field localNames   declared local variable names in active function
+ * @field localTypes   declared local variable type spellings aligned with `localNames`
+ * @field closed       idempotency guard for `close(self)`
+ */
+class GpuEmitter {
+    #final u8 TARGET_METAL = 0;
+    #final u8 TARGET_GLSL = 1;
+
+    struct {
+        Overseer ov,
+        u8 target,
+        i32 curClsIdx,
+        i32 curMethIdx,
+        i32 entryClsIdx,
+        i32 entryMethIdx,
+        bool inEntry,
+        StringBuilder out,
+        u32 indent,
+        ArrayList<string> localNames,
+        ArrayList<string> localTypes,
+        bool closed
+    }
+
+    /**
+     * Private constructor allocating transient emitter state for one shader emission pass.
+     *
+     * @param ov           validated program overseer
+     * @param target       backend tag (`TARGET_METAL` or `TARGET_GLSL`)
+     * @param entryClsIdx  entry kernel class file index
+     * @param entryMethIdx entry kernel method index
+     * @param out          destination `StringBuilder` buffer
+     */
+    private construct(Overseer ov, u8 target, i32 entryClsIdx, i32 entryMethIdx, StringBuilder out) {
+        self.ov = ov;
+        self.target = target;
+        self.curClsIdx = entryClsIdx;
+        self.curMethIdx = entryMethIdx;
+        self.entryClsIdx = entryClsIdx;
+        self.entryMethIdx = entryMethIdx;
+        self.inEntry = false;
+        self.out = out;
+        self.indent = 0;
+        ArrayList<string> lnames = ArrayList();
+        ArrayList<string> ltypes = ArrayList();
+        self.localNames = lnames;
+        self.localTypes = ltypes;
+        self.closed = false;
+    }
+
+    /**
+     * Releases internal local-type tracking lists idempotently.
+     *
+     * @param self emitter context handle
+     */
+    private fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        ArrayList.close(self.localNames);
+        deconstruct(self.localNames);
+        ArrayList.close(self.localTypes);
+        deconstruct(self.localTypes);
+    }
+
+    private fn emitIndent(StringBuilder out, u32 level) {
+        for (u32 i = 0; i < level; i++) {
+            StringBuilder.append(out, "    ");
+        }
+    }
+
+    private bool pairListContains(ArrayList<i32> clsList, ArrayList<i32> itemList, i32 clsIdx, i32 itemIdx) {
+        bytes n = ArrayList.len(clsList);
+        if (n > ArrayList.len(itemList)) {
+            n = ArrayList.len(itemList);
+        }
+        for (bytes i = 0; i < n; i++) {
+            i32 c = (i32) ArrayList.get(clsList, i);
+            i32 m = (i32) ArrayList.get(itemList, i);
+            if (c == clsIdx && m == itemIdx) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private fn pairListPush(ArrayList<i32> clsList, ArrayList<i32> itemList, i32 clsIdx, i32 itemIdx) {
+        if (pairListContains(clsList, itemList, clsIdx, itemIdx)) {
+            return;
+        }
+        ArrayList.add(clsList, clsIdx);
+        ArrayList.add(itemList, itemIdx);
+    }
+
+    private bool intListContains(ArrayList<i32> list, i32 val) {
+        bytes n = ArrayList.len(list);
+        for (bytes i = 0; i < n; i++) {
+            if ((i32) ArrayList.get(list, i) == val) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool isValidFileIdx(Overseer ov, i32 idx) {
+        if (idx < 0) {
+            return false;
+        }
+        return (bytes) idx < ov.fileCount();
+    }
+
+    private i32 findMethodIdxInClass(AstFile cls, string name) {
+        bytes n = ArrayList.len(cls.methods);
+        for (bytes i = 0; i < n; i++) {
+            AstMethod m = (AstMethod) ArrayList.get(cls.methods, i);
+            if (!m.isConstruct && !m.isDeconstruct && m.name == name) {
+                return (i32) (i & 0x7FFFFFFF);
+            }
+        }
+        return -1;
+    }
+
+    private bool classHasExtern(AstFile cls, string name) {
+        bytes nb = ArrayList.len(cls.externs);
+        for (bytes b = 0; b < nb; b++) {
+            AstExternBlock blk = (AstExternBlock) ArrayList.get(cls.externs, b);
+            bytes nf = ArrayList.len(blk.fns);
+            for (bytes f = 0; f < nf; f++) {
+                AstExternFn ef = (AstExternFn) ArrayList.get(blk.fns, f);
+                if (ef.name == name) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private i32 findModVarIdxInClass(AstFile cls, string name) {
+        bytes n = ArrayList.len(cls.modVars);
+        for (bytes i = 0; i < n; i++) {
+            AstModVar mv = (AstModVar) ArrayList.get(cls.modVars, i);
+            if (mv.name == name) {
+                return (i32) (i & 0x7FFFFFFF);
+            }
+        }
+        return -1;
+    }
+
+    private fn collectScalarType(Overseer ov, string typeName, ArrayList<i32> structs, u32 depth) {
+        if (typeName.len == 0 || depth > 32) {
+            return;
+        }
+        i32 clsIdx = ov.findClassIdx(typeName);
+        if (!isValidFileIdx(ov, clsIdx)) {
+            return;
+        }
+        AstFile cls = ov.fileAt((bytes) clsIdx);
+        if (!cls.isScalar) {
+            return;
+        }
+        if (intListContains(structs, clsIdx)) {
+            return;
+        }
+        bytes nf = ArrayList.len(cls.fields);
+        for (bytes f = 0; f < nf; f++) {
+            AstField fld = (AstField) ArrayList.get(cls.fields, f);
+            collectScalarType(ov, fld.typeName, structs, depth + 1);
+        }
+        ArrayList.add(structs, clsIdx);
+    }
+
+    private fn scanStmtsForEntries(Overseer ov, i32 curClsIdx, ArrayList<u32> stmtIds, ArrayList<i32> entryCls, ArrayList<i32> entryMeth) {
+        if (!isValidFileIdx(ov, curClsIdx)) {
+            return;
+        }
+        AstFile curCls = ov.fileAt((bytes) curClsIdx);
+        ArrayList<u32> exprIds = ArrayList();
+        ArrayList<u32> visitedStmts = ArrayList();
+        AstWalk.collectStmtIds(curCls, stmtIds, exprIds, visitedStmts);
+        bytes ec = ArrayList.len(exprIds);
+        for (bytes i = 0; i < ec; i++) {
+            u32 eid = (u32) ArrayList.get(exprIds, i);
+            if (!AstFile.hasExpr(curCls, eid)) {
+                continue;
+            }
+            AstExpr e = AstFile.exprAt(curCls, eid);
+            if (e.kind != AstKinds.EXPR_CALL) {
+                continue;
+            }
+            if (!AstFile.hasExpr(curCls, e.calleeExprId)) {
+                continue;
+            }
+            AstExpr cal = AstFile.exprAt(curCls, e.calleeExprId);
+            if (cal.kind != AstKinds.EXPR_MEMBER || cal.field != "fromDiscrete") {
+                continue;
+            }
+            if (!AstFile.hasExpr(curCls, cal.objectId)) {
+                continue;
+            }
+            AstExpr obj = AstFile.exprAt(curCls, cal.objectId);
+            if (obj.kind != AstKinds.EXPR_IDENT || obj.lit != "GpuCompute") {
+                continue;
+            }
+            if (ArrayList.len(e.argIds) != 2) {
+                continue;
+            }
+            u32 arg1Id = (u32) ArrayList.get(e.argIds, 1);
+            if (!AstFile.hasExpr(curCls, arg1Id)) {
+                continue;
+            }
+            AstExpr arg1 = AstFile.exprAt(curCls, arg1Id);
+            if (arg1.kind != AstKinds.EXPR_FN_REF) {
+                continue;
+            }
+            i32 refClsIdx = curClsIdx;
+            if (arg1.owner.len > 0) {
+                refClsIdx = ov.findClassIdx(arg1.owner);
+            }
+            if (!isValidFileIdx(ov, refClsIdx)) {
+                continue;
+            }
+            AstFile refCls = ov.fileAt((bytes) refClsIdx);
+            i32 refMethIdx = findMethodIdxInClass(refCls, arg1.target);
+            if (refMethIdx < 0) {
+                continue;
+            }
+            AstMethod refMeth = (AstMethod) ArrayList.get(refCls.methods, (bytes) refMethIdx);
+            if (refCls.isDiscrete || refMeth.isDiscrete) {
+                pairListPush(entryCls, entryMeth, refClsIdx, refMethIdx);
+            }
+        }
+        ArrayList.close(exprIds);
+        deconstruct(exprIds);
+        ArrayList.close(visitedStmts);
+        deconstruct(visitedStmts);
+    }
+
+    private fn collectDepsFromMethod(Overseer ov, i32 clsIdx, i32 methIdx, ArrayList<i32> visCls, ArrayList<i32> visMeth, ArrayList<i32> helperCls, ArrayList<i32> helperMeth, ArrayList<i32> mvCls, ArrayList<i32> mvIdxList, ArrayList<i32> structs) {
+        if (!isValidFileIdx(ov, clsIdx) || methIdx < 0) {
+            return;
+        }
+        if (pairListContains(visCls, visMeth, clsIdx, methIdx)) {
+            return;
+        }
+        AstFile cls = ov.fileAt((bytes) clsIdx);
+        if ((bytes) methIdx >= ArrayList.len(cls.methods)) {
+            return;
+        }
+        AstMethod meth = (AstMethod) ArrayList.get(cls.methods, (bytes) methIdx);
+        pairListPush(visCls, visMeth, clsIdx, methIdx);
+        collectScalarType(ov, meth.returnType, structs, 0);
+        bytes pc = ArrayList.len(meth.params);
+        for (bytes p = 0; p < pc; p++) {
+            AstParam prm = (AstParam) ArrayList.get(meth.params, p);
+            collectScalarType(ov, prm.typeName, structs, 0);
+        }
+        ArrayList<u32> exprIds = ArrayList();
+        ArrayList<u32> stmtIds = ArrayList();
+        AstWalk.collectStmtIds(cls, meth.bodyStmtIds, exprIds, stmtIds);
+        bytes sc = ArrayList.len(stmtIds);
+        for (bytes si = 0; si < sc; si++) {
+            u32 sid = (u32) ArrayList.get(stmtIds, si);
+            if (!AstFile.hasStmt(cls, sid)) {
+                continue;
+            }
+            AstStmt s = AstFile.stmtAt(cls, sid);
+            if (s.kind == AstKinds.STMT_VAR_DECL) {
+                collectScalarType(ov, s.typeName, structs, 0);
+            } else if (s.kind == AstKinds.STMT_FOR_C) {
+                bytes ic = ArrayList.len(s.inits);
+                for (bytes k = 0; k < ic; k++) {
+                    AstForInitVar iv = (AstForInitVar) ArrayList.get(s.inits, k);
+                    collectScalarType(ov, iv.typeName, structs, 0);
+                }
+            }
+        }
+        bytes ec = ArrayList.len(exprIds);
+        for (bytes ei = 0; ei < ec; ei++) {
+            u32 eid = (u32) ArrayList.get(exprIds, ei);
+            if (!AstFile.hasExpr(cls, eid)) {
+                continue;
+            }
+            AstExpr e = AstFile.exprAt(cls, eid);
+            if (e.kind == AstKinds.EXPR_IDENT) {
+                i32 mvi = findModVarIdxInClass(cls, e.lit);
+                if (mvi >= 0) {
+                    AstModVar mv = (AstModVar) ArrayList.get(cls.modVars, (bytes) mvi);
+                    if (mv.isFinal && AstFile.hasExpr(cls, mv.initExprId)) {
+                        pairListPush(mvCls, mvIdxList, clsIdx, mvi);
+                        collectScalarType(ov, mv.typeName, structs, 0);
+                    }
+                }
+            } else if (e.kind == AstKinds.EXPR_MEMBER) {
+                if (AstFile.hasExpr(cls, e.objectId)) {
+                    AstExpr obj = AstFile.exprAt(cls, e.objectId);
+                    if (obj.kind == AstKinds.EXPR_IDENT) {
+                        i32 tClsIdx = ov.findClassIdx(obj.lit);
+                        if (isValidFileIdx(ov, tClsIdx)) {
+                            AstFile tcls = ov.fileAt((bytes) tClsIdx);
+                            i32 mvi = findModVarIdxInClass(tcls, e.field);
+                            if (mvi >= 0) {
+                                AstModVar mv = (AstModVar) ArrayList.get(tcls.modVars, (bytes) mvi);
+                                if (mv.isFinal && AstFile.hasExpr(tcls, mv.initExprId)) {
+                                    pairListPush(mvCls, mvIdxList, tClsIdx, mvi);
+                                    collectScalarType(ov, mv.typeName, structs, 0);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (e.kind == AstKinds.EXPR_CALL) {
+                i32 targetClsIdx = -1;
+                string mname = "";
+                if (AstFile.hasExpr(cls, e.calleeExprId)) {
+                    AstExpr cal = AstFile.exprAt(cls, e.calleeExprId);
+                    if (cal.kind == AstKinds.EXPR_IDENT) {
+                        i32 scClsIdx = ov.findClassIdx(cal.lit);
+                        bool isSc = false;
+                        if (isValidFileIdx(ov, scClsIdx)) {
+                            AstFile scCls = ov.fileAt((bytes) scClsIdx);
+                            isSc = scCls.isScalar;
+                        }
+                        if (isSc) {
+                            collectScalarType(ov, cal.lit, structs, 0);
+                        } else if (!classHasExtern(cls, cal.lit)) {
+                            targetClsIdx = clsIdx;
+                            mname = cal.lit;
+                        }
+                    } else if (cal.kind == AstKinds.EXPR_MEMBER && AstFile.hasExpr(cls, cal.objectId)) {
+                        AstExpr obj = AstFile.exprAt(cls, cal.objectId);
+                        if (obj.kind == AstKinds.EXPR_IDENT) {
+                            if (obj.lit != "F32" && obj.lit != "F64") {
+                                targetClsIdx = ov.findClassIdx(obj.lit);
+                                mname = cal.field;
+                            }
+                        }
+                    }
+                }
+                if (isValidFileIdx(ov, targetClsIdx) && mname.len > 0) {
+                    AstFile tcls = ov.fileAt((bytes) targetClsIdx);
+                    bytes mc = ArrayList.len(tcls.methods);
+                    bytes argc = ArrayList.len(e.argIds);
+                    for (bytes mi = 0; mi < mc; mi++) {
+                        AstMethod tm = (AstMethod) ArrayList.get(tcls.methods, mi);
+                        if (!tm.isConstruct && !tm.isDeconstruct && !tm.isIntrinsic && ArrayList.len(tm.params) == argc && tm.name == mname) {
+                            collectDepsFromMethod(ov, targetClsIdx, (i32) (mi & 0x7FFFFFFF), visCls, visMeth, helperCls, helperMeth, mvCls, mvIdxList, structs);
+                        }
+                    }
+                }
+            } else if (e.kind == AstKinds.EXPR_CAST) {
+                collectScalarType(ov, e.typeName, structs, 0);
+            }
+        }
+        ArrayList.close(exprIds);
+        deconstruct(exprIds);
+        ArrayList.close(stmtIds);
+        deconstruct(stmtIds);
+        pairListPush(helperCls, helperMeth, clsIdx, methIdx);
+    }
+
+    private string mapType(u8 target, string t) {
+        if (t == "fn" || t == "void" || t.len == 0) {
+            return "void";
+        }
+        PrimRule r = PrimTable.find(t);
+        if (r.isValid()) {
+            string mapped = (target == TARGET_METAL) ? r.msl : r.glsl;
+            deconstruct(r);
+            if (mapped.len > 0) {
+                return mapped;
+            }
+        }
+        return "float";
+    }
+
+    private fn emitType(Overseer ov, u8 target, StringBuilder out, string t) {
+        if (t.len > 0) {
+            i32 clsIdx = ov.findClassIdx(t);
+            if (isValidFileIdx(ov, clsIdx)) {
+                AstFile cls = ov.fileAt((bytes) clsIdx);
+                if (cls.isScalar) {
+                    StringBuilder.append(out, cls.className);
+                    return;
+                }
+            }
+        }
+        StringBuilder.append(out, mapType(target, t));
+    }
+
+    private string mapExternMath(u8 target, string fnName) {
+        bool m = target == TARGET_METAL;
+        if (fnName == "sinf" || fnName == "sin") { return "sin"; }
+        if (fnName == "cosf" || fnName == "cos") { return "cos"; }
+        if (fnName == "tanf" || fnName == "tan") { return "tan"; }
+        if (fnName == "tanhf" || fnName == "tanh") { return "tanh"; }
+        if (fnName == "asinf" || fnName == "asin") { return "asin"; }
+        if (fnName == "acosf" || fnName == "acos") { return "acos"; }
+        if (fnName == "atanf" || fnName == "atan") { return "atan"; }
+        if (fnName == "atan2f" || fnName == "atan2") { return m ? "atan2" : "atan"; }
+        if (fnName == "sqrtf" || fnName == "sqrt") { return "sqrt"; }
+        if (fnName == "powf" || fnName == "pow") { return "pow"; }
+        if (fnName == "expf" || fnName == "exp") { return "exp"; }
+        if (fnName == "logf" || fnName == "log") { return "log"; }
+        if (fnName == "fabsf" || fnName == "fabs") { return m ? "fabs" : "abs"; }
+        if (fnName == "floorf" || fnName == "floor") { return "floor"; }
+        if (fnName == "ceilf" || fnName == "ceil") { return "ceil"; }
+        if (fnName == "roundf" || fnName == "round") { return "round"; }
+        if (fnName == "truncf" || fnName == "trunc") { return "trunc"; }
+        if (fnName == "rintf" || fnName == "rint") { return m ? "rint" : "roundEven"; }
+        if (fnName == "nearbyintf" || fnName == "nearbyint") { return m ? "rint" : "roundEven"; }
+        return "";
+    }
+
+    private string mapMathIntrinsic(u8 target, string fnName) {
+        bool m = target == TARGET_METAL;
+        if (fnName == "sin") { return "sin"; }
+        if (fnName == "cos") { return "cos"; }
+        if (fnName == "tan") { return "tan"; }
+        if (fnName == "tanh") { return "tanh"; }
+        if (fnName == "asin") { return "asin"; }
+        if (fnName == "acos") { return "acos"; }
+        if (fnName == "atan") { return "atan"; }
+        if (fnName == "atan2") { return m ? "atan2" : "atan"; }
+        if (fnName == "sqrt") { return "sqrt"; }
+        if (fnName == "invSqrt") { return m ? "rsqrt" : "inversesqrt"; }
+        if (fnName == "pow") { return "pow"; }
+        if (fnName == "exp") { return "exp"; }
+        if (fnName == "log") { return "log"; }
+        if (fnName == "abs") { return m ? "fabs" : "abs"; }
+        if (fnName == "floor") { return "floor"; }
+        if (fnName == "ceil") { return "ceil"; }
+        if (fnName == "round") { return "round"; }
+        if (fnName == "trunc") { return "trunc"; }
+        if (fnName == "min") { return "min"; }
+        if (fnName == "max") { return "max"; }
+        if (fnName == "clamp") { return "clamp"; }
+        if (fnName == "lerp") { return "mix"; }
+        if (fnName == "sign") { return "sign"; }
+        if (fnName == "smoothstep") { return "smoothstep"; }
+        return "";
+    }
+
+    private bool isUniformParam(self, string name) {
+        if (!self.inEntry || !isValidFileIdx(self.ov, self.entryClsIdx) || self.entryMethIdx < 0) {
+            return false;
+        }
+        AstFile ecls = self.ov.fileAt((bytes) self.entryClsIdx);
+        if ((bytes) self.entryMethIdx >= ArrayList.len(ecls.methods)) {
+            return false;
+        }
+        AstMethod em = (AstMethod) ArrayList.get(ecls.methods, (bytes) self.entryMethIdx);
+        bytes pc = ArrayList.len(em.params);
+        for (bytes i = 0; i < pc; i++) {
+            AstParam p = (AstParam) ArrayList.get(em.params, i);
+            if (!p.isSlice && p.name != "gid" && p.name == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private i32 findSliceParamBindIdx(self, string name) {
+        if (!self.inEntry || !isValidFileIdx(self.ov, self.entryClsIdx) || self.entryMethIdx < 0) {
+            return -1;
+        }
+        AstFile ecls = self.ov.fileAt((bytes) self.entryClsIdx);
+        if ((bytes) self.entryMethIdx >= ArrayList.len(ecls.methods)) {
+            return -1;
+        }
+        AstMethod em = (AstMethod) ArrayList.get(ecls.methods, (bytes) self.entryMethIdx);
+        i32 bindIdx = 0;
+        bytes pc = ArrayList.len(em.params);
+        for (bytes i = 0; i < pc; i++) {
+            AstParam p = (AstParam) ArrayList.get(em.params, i);
+            if (p.isSlice) {
+                if (p.name == name) {
+                    return bindIdx;
+                }
+                bindIdx = bindIdx + 1;
+            }
+        }
+        return -1;
+    }
+
+    private string findSliceParamElemType(self, string name) {
+        if (!self.inEntry || !isValidFileIdx(self.ov, self.entryClsIdx) || self.entryMethIdx < 0) {
+            return "";
+        }
+        AstFile ecls = self.ov.fileAt((bytes) self.entryClsIdx);
+        if ((bytes) self.entryMethIdx >= ArrayList.len(ecls.methods)) {
+            return "";
+        }
+        AstMethod em = (AstMethod) ArrayList.get(ecls.methods, (bytes) self.entryMethIdx);
+        bytes pc = ArrayList.len(em.params);
+        for (bytes i = 0; i < pc; i++) {
+            AstParam p = (AstParam) ArrayList.get(em.params, i);
+            if (p.isSlice && p.name == name) {
+                return p.typeName;
+            }
+        }
+        return "";
+    }
+
+    private fn emitFloatLit(self, string lit) {
+        bytes n = lit.len;
+        if (n > 0) {
+            bytes lastIdx = n - 1;
+            if (lastIdx < lit.len) {
+                u8 last = (u8) lit[lastIdx];
+                if (last == (u8) 'f' || last == (u8) 'F' || last == (u8) 'd' || last == (u8) 'D') {
+                    n = n - 1;
+                }
+            }
+        }
+        for (bytes i = 0; i < n; i++) {
+            if (i < lit.len) {
+                StringBuilder.appendChar(self.out, lit[i]);
+            }
+        }
+        if (self.target == TARGET_METAL) {
+            StringBuilder.appendChar(self.out, (utf8) 'f');
+        }
+    }
+
+    private fn emitIntLit(self, string lit) {
+        StringBuilder.append(self.out, lit);
+        if (lit.len > 2 && lit[0] == (utf8) '0' && (lit[1] == (utf8) 'x' || lit[1] == (utf8) 'X')) {
+            StringBuilder.appendChar(self.out, (utf8) 'u');
+        }
+    }
+
+    private bool isFix64Type(string ty) {
+        return ty == "fix64" || ty == "vec2q" || ty == "vec3q" || ty == "vec4q";
+    }
+
+    private string inferExprType(self, AstFile cls, u32 exprId) {
+        if (!AstFile.hasExpr(cls, exprId)) {
+            return "";
+        }
+        AstExpr e = AstFile.exprAt(cls, exprId);
+        if (e.kind == AstKinds.EXPR_IDENT) {
+            string nm = e.lit;
+            bytes lc = ArrayList.len(self.localNames);
+            if (lc > ArrayList.len(self.localTypes)) {
+                lc = ArrayList.len(self.localTypes);
+            }
+            bytes i = lc;
+            while (i > 0) {
+                i = i - 1;
+                string ln = (string) ArrayList.get(self.localNames, i);
+                if (ln == nm) {
+                    return (string) ArrayList.get(self.localTypes, i);
+                }
+            }
+            if (self.curMethIdx >= 0 && (bytes) self.curMethIdx < ArrayList.len(cls.methods)) {
+                AstMethod cm = (AstMethod) ArrayList.get(cls.methods, (bytes) self.curMethIdx);
+                bytes pc = ArrayList.len(cm.params);
+                for (bytes p = 0; p < pc; p++) {
+                    AstParam prm = (AstParam) ArrayList.get(cm.params, p);
+                    if (prm.name == nm) {
+                        return prm.typeName;
+                    }
+                }
+            }
+            if (isValidFileIdx(self.ov, self.entryClsIdx) && self.entryMethIdx >= 0) {
+                AstFile ecls = self.ov.fileAt((bytes) self.entryClsIdx);
+                if ((bytes) self.entryMethIdx < ArrayList.len(ecls.methods)) {
+                    AstMethod em = (AstMethod) ArrayList.get(ecls.methods, (bytes) self.entryMethIdx);
+                    bytes epc = ArrayList.len(em.params);
+                    for (bytes p = 0; p < epc; p++) {
+                        AstParam prm = (AstParam) ArrayList.get(em.params, p);
+                        if (prm.name == nm) {
+                            return prm.typeName;
+                        }
+                    }
+                }
+            }
+            return "";
+        }
+        if (e.kind == AstKinds.EXPR_INDEX && AstFile.hasExpr(cls, e.objectId)) {
+            AstExpr obj = AstFile.exprAt(cls, e.objectId);
+            if (obj.kind == AstKinds.EXPR_IDENT) {
+                if (findSliceParamBindIdx(self, obj.lit) >= 0) {
+                    return findSliceParamElemType(self, obj.lit);
+                }
+            }
+            return inferExprType(self, cls, e.objectId);
+        }
+        if (e.kind == AstKinds.EXPR_CAST) {
+            return e.typeName;
+        }
+        if (e.kind == AstKinds.EXPR_UNARY) {
+            return inferExprType(self, cls, e.operandExprId);
+        }
+        if (e.kind == AstKinds.EXPR_BINARY) {
+            string lt = inferExprType(self, cls, e.leftExprId);
+            if (lt.len > 0) {
+                return lt;
+            }
+            return inferExprType(self, cls, e.rightExprId);
+        }
+        if (e.kind == AstKinds.EXPR_CALL && AstFile.hasExpr(cls, e.calleeExprId)) {
+            AstExpr cal = AstFile.exprAt(cls, e.calleeExprId);
+            if (cal.kind == AstKinds.EXPR_IDENT && PrimTable.isVec(cal.lit)) {
+                return cal.lit;
+            }
+        }
+        return "";
+    }
+
+    private fn emitExpr(self, AstFile cls, u32 exprId) {
+        if (!AstFile.hasExpr(cls, exprId)) {
+            return;
+        }
+        AstExpr e = AstFile.exprAt(cls, exprId);
+        u8 k = e.kind;
+        if (k == AstKinds.EXPR_INT) {
+            emitIntLit(self, e.lit);
+        } else if (k == AstKinds.EXPR_FLOAT) {
+            emitFloatLit(self, e.lit);
+        } else if (k == AstKinds.EXPR_BOOL) {
+            StringBuilder.append(self.out, e.boolVal ? "true" : "false");
+        } else if (k == AstKinds.EXPR_IDENT) {
+            string name = e.lit;
+            if (isUniformParam(self, name)) {
+                StringBuilder.append(self.out, "_vp.");
+                StringBuilder.append(self.out, name);
+            } else if (self.target == TARGET_GLSL && findSliceParamBindIdx(self, name) >= 0) {
+                StringBuilder.append(self.out, "_buf_");
+                StringBuilder.append(self.out, name);
+                StringBuilder.append(self.out, ".data");
+            } else {
+                i32 mvi = findModVarIdxInClass(cls, name);
+                bool emitQual = false;
+                if (mvi >= 0) {
+                    AstModVar mv = (AstModVar) ArrayList.get(cls.modVars, (bytes) mvi);
+                    if (mv.isFinal && AstFile.hasExpr(cls, mv.initExprId)) {
+                        emitQual = true;
+                    }
+                }
+                if (emitQual) {
+                    StringBuilder.append(self.out, cls.className);
+                    StringBuilder.appendChar(self.out, (utf8) '_');
+                    StringBuilder.append(self.out, name);
+                } else {
+                    StringBuilder.append(self.out, name);
+                }
+            }
+        } else if (k == AstKinds.EXPR_MEMBER) {
+            if (AstFile.hasExpr(cls, e.objectId)) {
+                AstExpr obj = AstFile.exprAt(cls, e.objectId);
+                if (obj.kind == AstKinds.EXPR_IDENT) {
+                    if (e.field == "len") {
+                        i32 sliceBind = findSliceParamBindIdx(self, obj.lit);
+                        if (sliceBind >= 0) {
+                            string elemTy = findSliceParamElemType(self, obj.lit);
+                            if (self.target == TARGET_GLSL) {
+                                StringBuilder.append(self.out, "uint(_buf_");
+                                StringBuilder.append(self.out, obj.lit);
+                                StringBuilder.append(self.out, ".data.length())");
+                            } else {
+                                StringBuilder.append(self.out, "(_vex_buf_bytes[");
+                                StringBuilder.appendU64(self.out, (u64) sliceBind);
+                                StringBuilder.append(self.out, "] / sizeof(");
+                                emitType(self.ov, self.target, self.out, elemTy);
+                                StringBuilder.append(self.out, "))");
+                            }
+                            return;
+                        }
+                    }
+                    i32 tClsIdx = self.ov.findClassIdx(obj.lit);
+                    if (isValidFileIdx(self.ov, tClsIdx)) {
+                        AstFile tcls = self.ov.fileAt((bytes) tClsIdx);
+                        if (findModVarIdxInClass(tcls, e.field) >= 0) {
+                            StringBuilder.append(self.out, tcls.className);
+                            StringBuilder.appendChar(self.out, (utf8) '_');
+                            StringBuilder.append(self.out, e.field);
+                            return;
+                        }
+                    }
+                }
+            }
+            emitExpr(self, cls, e.objectId);
+            StringBuilder.appendChar(self.out, (utf8) '.');
+            StringBuilder.append(self.out, e.field);
+        } else if (k == AstKinds.EXPR_INDEX) {
+            emitExpr(self, cls, e.objectId);
+            StringBuilder.appendChar(self.out, (utf8) '[');
+            emitExpr(self, cls, e.indexExprId);
+            StringBuilder.appendChar(self.out, (utf8) ']');
+        } else if (k == AstKinds.EXPR_CAST) {
+            string dstTy = e.typeName;
+            u32 opId = e.operandExprId;
+            u32 innerId = opId;
+            u32 guard = 0;
+            while (AstFile.hasExpr(cls, innerId) && guard < 64) {
+                AstExpr ie = AstFile.exprAt(cls, innerId);
+                if (ie.kind == AstKinds.EXPR_UNARY && (ie.op == TokenKind.TOK_MINUS || ie.op == TokenKind.TOK_PLUS)) {
+                    innerId = ie.operandExprId;
+                    guard = guard + 1;
+                } else {
+                    break;
+                }
+            }
+            bool innerIsInt = false;
+            bool innerIsFloat = false;
+            if (AstFile.hasExpr(cls, innerId)) {
+                AstExpr ie = AstFile.exprAt(cls, innerId);
+                innerIsInt = ie.kind == AstKinds.EXPR_INT;
+                innerIsFloat = ie.kind == AstKinds.EXPR_FLOAT;
+            }
+            if (PrimTable.isBits(dstTy)) {
+                if (self.target == TARGET_METAL) {
+                    if (innerIsInt) {
+                        StringBuilder.append(self.out, "((");
+                        emitType(self.ov, self.target, self.out, dstTy);
+                        StringBuilder.append(self.out, ")(");
+                        emitExpr(self, cls, opId);
+                        StringBuilder.append(self.out, "))");
+                    } else {
+                        StringBuilder.append(self.out, "as_type<");
+                        emitType(self.ov, self.target, self.out, dstTy);
+                        StringBuilder.append(self.out, ">(");
+                        if (innerIsFloat && dstTy == "bit32") {
+                            StringBuilder.append(self.out, "float(");
+                            emitExpr(self, cls, opId);
+                            StringBuilder.appendChar(self.out, (utf8) ')');
+                        } else {
+                            emitExpr(self, cls, opId);
+                        }
+                        StringBuilder.appendChar(self.out, (utf8) ')');
+                    }
+                } else {
+                    if (dstTy == "bit32" && AstFile.hasExpr(cls, innerId) && !innerIsInt) {
+                        StringBuilder.append(self.out, "floatBitsToUint(");
+                        emitExpr(self, cls, opId);
+                        StringBuilder.appendChar(self.out, (utf8) ')');
+                    } else {
+                        emitType(self.ov, self.target, self.out, dstTy);
+                        StringBuilder.appendChar(self.out, (utf8) '(');
+                        emitExpr(self, cls, opId);
+                        StringBuilder.appendChar(self.out, (utf8) ')');
+                    }
+                }
+                return;
+            }
+            if (dstTy == "f32" && AstFile.hasExpr(cls, opId)) {
+                AstExpr oe = AstFile.exprAt(cls, opId);
+                if (oe.kind == AstKinds.EXPR_CAST && PrimTable.isBits(oe.typeName)) {
+                    StringBuilder.append(self.out, (self.target == TARGET_METAL) ? "as_type<float>(" : "uintBitsToFloat(");
+                    emitExpr(self, cls, opId);
+                    StringBuilder.appendChar(self.out, (utf8) ')');
+                    return;
+                }
+            }
+            string srcTy = inferExprType(self, cls, opId);
+            if (srcTy == "fix64" && dstTy == "f32") {
+                StringBuilder.append(self.out, "_vex_fix64_to_f32(");
+                emitExpr(self, cls, opId);
+                StringBuilder.appendChar(self.out, (utf8) ')');
+                return;
+            }
+            if (srcTy == "vec2q" && dstTy == "vec2f") {
+                StringBuilder.append(self.out, "_vex_vec2q_to_f32(");
+                emitExpr(self, cls, opId);
+                StringBuilder.appendChar(self.out, (utf8) ')');
+                return;
+            }
+            if (srcTy == "vec3q" && dstTy == "vec3f") {
+                StringBuilder.append(self.out, "_vex_vec3q_to_f32(");
+                emitExpr(self, cls, opId);
+                StringBuilder.appendChar(self.out, (utf8) ')');
+                return;
+            }
+            if (srcTy == "vec4q" && dstTy == "vec4f") {
+                StringBuilder.append(self.out, "_vex_vec4q_to_f32(");
+                emitExpr(self, cls, opId);
+                StringBuilder.appendChar(self.out, (utf8) ')');
+                return;
+            }
+            if (self.target == TARGET_METAL) {
+                StringBuilder.append(self.out, "((");
+                emitType(self.ov, self.target, self.out, dstTy);
+                StringBuilder.append(self.out, ")(");
+                emitExpr(self, cls, opId);
+                StringBuilder.append(self.out, "))");
+            } else {
+                emitType(self.ov, self.target, self.out, dstTy);
+                StringBuilder.appendChar(self.out, (utf8) '(');
+                emitExpr(self, cls, opId);
+                StringBuilder.appendChar(self.out, (utf8) ')');
+            }
+        } else if (k == AstKinds.EXPR_UNARY) {
+            StringBuilder.appendChar(self.out, (utf8) '(');
+            StringBuilder.append(self.out, OpTable.emitSpelling(e.op));
+            emitExpr(self, cls, e.operandExprId);
+            StringBuilder.appendChar(self.out, (utf8) ')');
+        } else if (k == AstKinds.EXPR_POSTFIX) {
+            StringBuilder.appendChar(self.out, (utf8) '(');
+            emitExpr(self, cls, e.operandExprId);
+            StringBuilder.append(self.out, OpTable.emitSpelling(e.op));
+            StringBuilder.appendChar(self.out, (utf8) ')');
+        } else if (k == AstKinds.EXPR_BINARY) {
+            string lTy = inferExprType(self, cls, e.leftExprId);
+            string rTy = inferExprType(self, cls, e.rightExprId);
+            bool isFix64Op = (lTy == "fix64") || (rTy == "fix64");
+            if (isFix64Op && e.op == TokenKind.TOK_STAR) {
+                StringBuilder.append(self.out, "_vex_fix64_mul(");
+                emitExpr(self, cls, e.leftExprId);
+                StringBuilder.append(self.out, ", ");
+                emitExpr(self, cls, e.rightExprId);
+                StringBuilder.appendChar(self.out, (utf8) ')');
+                return;
+            }
+            if (isFix64Op && e.op == TokenKind.TOK_SLASH) {
+                StringBuilder.append(self.out, "_vex_fix64_div(");
+                emitExpr(self, cls, e.leftExprId);
+                StringBuilder.append(self.out, ", ");
+                emitExpr(self, cls, e.rightExprId);
+                StringBuilder.appendChar(self.out, (utf8) ')');
+                return;
+            }
+            StringBuilder.appendChar(self.out, (utf8) '(');
+            emitExpr(self, cls, e.leftExprId);
+            StringBuilder.appendChar(self.out, (utf8) ' ');
+            StringBuilder.append(self.out, OpTable.emitSpelling(e.op));
+            StringBuilder.appendChar(self.out, (utf8) ' ');
+            emitExpr(self, cls, e.rightExprId);
+            StringBuilder.appendChar(self.out, (utf8) ')');
+        } else if (k == AstKinds.EXPR_TERNARY) {
+            StringBuilder.appendChar(self.out, (utf8) '(');
+            emitExpr(self, cls, e.condExprId);
+            StringBuilder.append(self.out, " ? ");
+            emitExpr(self, cls, e.thenExprId);
+            StringBuilder.append(self.out, " : ");
+            emitExpr(self, cls, e.elseExprId);
+            StringBuilder.appendChar(self.out, (utf8) ')');
+        } else if (k == AstKinds.EXPR_CALL) {
+            bool isScalarCtor = false;
+            if (AstFile.hasExpr(cls, e.calleeExprId)) {
+                AstExpr cal = AstFile.exprAt(cls, e.calleeExprId);
+                if (cal.kind == AstKinds.EXPR_IDENT) {
+                    string fnName = cal.lit;
+                    i32 scClsIdx = self.ov.findClassIdx(fnName);
+                    bool isSc = false;
+                    string scName = "";
+                    if (isValidFileIdx(self.ov, scClsIdx)) {
+                        AstFile scCls = self.ov.fileAt((bytes) scClsIdx);
+                        if (scCls.isScalar) {
+                            isSc = true;
+                            scName = scCls.className;
+                        }
+                    }
+                    if (isSc) {
+                        StringBuilder.append(self.out, scName);
+                        isScalarCtor = true;
+                    } else if (PrimTable.isVec(fnName)) {
+                        emitType(self.ov, self.target, self.out, fnName);
+                    } else if (classHasExtern(cls, fnName)) {
+                        string mapped = mapExternMath(self.target, fnName);
+                        if (mapped.len > 0) {
+                            StringBuilder.append(self.out, mapped);
+                        } else {
+                            StringBuilder.append(self.out, fnName);
+                        }
+                    } else {
+                        StringBuilder.append(self.out, cls.className);
+                        StringBuilder.appendChar(self.out, (utf8) '_');
+                        StringBuilder.append(self.out, fnName);
+                    }
+                } else if (cal.kind == AstKinds.EXPR_MEMBER && AstFile.hasExpr(cls, cal.objectId)) {
+                    AstExpr obj = AstFile.exprAt(cls, cal.objectId);
+                    if (obj.kind == AstKinds.EXPR_IDENT) {
+                        string objName = obj.lit;
+                        string fnName = cal.field;
+                        if (objName == "F32" && fnName == "toBits") {
+                            StringBuilder.append(self.out, (self.target == TARGET_METAL) ? "as_type<uint>" : "floatBitsToUint");
+                        } else if (objName == "F32" && fnName == "fromBits") {
+                            StringBuilder.append(self.out, (self.target == TARGET_METAL) ? "as_type<float>" : "uintBitsToFloat");
+                        } else if (objName == "Math" && fnName == "roundi" && ArrayList.len(e.argIds) == 1) {
+                            u32 a0 = (u32) ArrayList.get(e.argIds, 0);
+                            StringBuilder.append(self.out, "int(round(");
+                            emitExpr(self, cls, a0);
+                            StringBuilder.append(self.out, "))");
+                            return;
+                        } else if (objName == "Math") {
+                            string mi = mapMathIntrinsic(self.target, fnName);
+                            if (mi.len > 0) {
+                                StringBuilder.append(self.out, mi);
+                            } else {
+                                StringBuilder.append(self.out, objName);
+                                StringBuilder.appendChar(self.out, (utf8) '_');
+                                StringBuilder.append(self.out, fnName);
+                            }
+                        } else {
+                            StringBuilder.append(self.out, objName);
+                            StringBuilder.appendChar(self.out, (utf8) '_');
+                            StringBuilder.append(self.out, fnName);
+                        }
+                    } else {
+                        emitExpr(self, cls, e.calleeExprId);
+                    }
+                } else {
+                    emitExpr(self, cls, e.calleeExprId);
+                }
+            }
+            utf8 openCh = (isScalarCtor && self.target == TARGET_METAL) ? (utf8) '{' : (utf8) '(';
+            utf8 closeCh = (isScalarCtor && self.target == TARGET_METAL) ? (utf8) '}' : (utf8) ')';
+            StringBuilder.appendChar(self.out, openCh);
+            bytes argc = ArrayList.len(e.argIds);
+            for (bytes i = 0; i < argc; i++) {
+                if (i > 0) {
+                    StringBuilder.append(self.out, ", ");
+                }
+                u32 aid = (u32) ArrayList.get(e.argIds, i);
+                emitExpr(self, cls, aid);
+            }
+            StringBuilder.appendChar(self.out, closeCh);
+        } else {
+            StringBuilder.appendChar(self.out, (utf8) '0');
+        }
+    }
+
+    private fn emitStmt(self, AstFile cls, u32 stmtId) {
+        if (!AstFile.hasStmt(cls, stmtId)) {
+            return;
+        }
+        AstStmt s = AstFile.stmtAt(cls, stmtId);
+        u8 k = s.kind;
+        if (k == AstKinds.STMT_VAR_DECL) {
+            ArrayList.add(self.localNames, s.varName);
+            ArrayList.add(self.localTypes, s.typeName);
+            emitIndent(self.out, self.indent);
+            emitType(self.ov, self.target, self.out, s.typeName);
+            StringBuilder.appendChar(self.out, (utf8) ' ');
+            StringBuilder.append(self.out, s.varName);
+            if (AstFile.hasExpr(cls, s.initExprId)) {
+                StringBuilder.append(self.out, " = ");
+                emitExpr(self, cls, s.initExprId);
+            }
+            StringBuilder.append(self.out, ";\n");
+        } else if (k == AstKinds.STMT_ASSIGN) {
+            emitIndent(self.out, self.indent);
+            emitExpr(self, cls, s.targetExprId);
+            StringBuilder.appendChar(self.out, (utf8) ' ');
+            StringBuilder.append(self.out, OpTable.emitSpelling(s.op));
+            StringBuilder.appendChar(self.out, (utf8) ' ');
+            emitExpr(self, cls, s.valueExprId);
+            StringBuilder.append(self.out, ";\n");
+        } else if (k == AstKinds.STMT_RETURN) {
+            emitIndent(self.out, self.indent);
+            if (AstFile.hasExpr(cls, s.valueExprId)) {
+                if (self.target == TARGET_GLSL && self.curMethIdx >= 0 && cls.className == "StrictMath" && (bytes) self.curMethIdx < ArrayList.len(cls.methods)) {
+                    AstMethod cm = (AstMethod) ArrayList.get(cls.methods, (bytes) self.curMethIdx);
+                    StringBuilder.append(self.out, "precise ");
+                    StringBuilder.append(self.out, mapType(self.target, cm.returnType));
+                    StringBuilder.append(self.out, " _vex_strict = ");
+                    emitExpr(self, cls, s.valueExprId);
+                    StringBuilder.append(self.out, ";\n");
+                    emitIndent(self.out, self.indent);
+                    StringBuilder.append(self.out, "return _vex_strict;\n");
+                } else {
+                    StringBuilder.append(self.out, "return ");
+                    emitExpr(self, cls, s.valueExprId);
+                    StringBuilder.append(self.out, ";\n");
+                }
+            } else {
+                StringBuilder.append(self.out, "return;\n");
+            }
+        } else if (k == AstKinds.STMT_IF) {
+            emitIndent(self.out, self.indent);
+            StringBuilder.append(self.out, "if (");
+            emitExpr(self, cls, s.condExprId);
+            StringBuilder.append(self.out, ") {\n");
+            self.indent = self.indent + 1;
+            emitStmts(self, cls, s.thenStmtIds);
+            self.indent = self.indent - 1;
+            if (ArrayList.len(s.elseStmtIds) > 0) {
+                emitIndent(self.out, self.indent);
+                StringBuilder.append(self.out, "} else {\n");
+                self.indent = self.indent + 1;
+                emitStmts(self, cls, s.elseStmtIds);
+                self.indent = self.indent - 1;
+            }
+            emitIndent(self.out, self.indent);
+            StringBuilder.append(self.out, "}\n");
+        } else if (k == AstKinds.STMT_WHILE) {
+            emitIndent(self.out, self.indent);
+            StringBuilder.append(self.out, "while (");
+            emitExpr(self, cls, s.condExprId);
+            StringBuilder.append(self.out, ") {\n");
+            self.indent = self.indent + 1;
+            emitStmts(self, cls, s.bodyStmtIds);
+            self.indent = self.indent - 1;
+            emitIndent(self.out, self.indent);
+            StringBuilder.append(self.out, "}\n");
+        } else if (k == AstKinds.STMT_FOR_C) {
+            emitIndent(self.out, self.indent);
+            StringBuilder.append(self.out, "for (");
+            bytes ic = ArrayList.len(s.inits);
+            if (ic > 0) {
+                AstForInitVar iv0 = (AstForInitVar) ArrayList.get(s.inits, 0);
+                emitType(self.ov, self.target, self.out, iv0.typeName);
+                StringBuilder.appendChar(self.out, (utf8) ' ');
+                for (bytes i = 0; i < ic; i++) {
+                    if (i > 0) {
+                        StringBuilder.append(self.out, ", ");
+                    }
+                    AstForInitVar iv = (AstForInitVar) ArrayList.get(s.inits, i);
+                    StringBuilder.append(self.out, iv.varName);
+                    if (AstFile.hasExpr(cls, iv.initExprId)) {
+                        StringBuilder.append(self.out, " = ");
+                        emitExpr(self, cls, iv.initExprId);
+                    }
+                }
+            }
+            StringBuilder.append(self.out, "; ");
+            if (AstFile.hasExpr(cls, s.condExprId)) {
+                emitExpr(self, cls, s.condExprId);
+            }
+            StringBuilder.append(self.out, "; ");
+            if (AstFile.hasExpr(cls, s.stepExprId)) {
+                emitExpr(self, cls, s.stepExprId);
+            } else if (AstFile.hasStmt(cls, s.stepStmtId)) {
+                AstStmt stepSt = AstFile.stmtAt(cls, s.stepStmtId);
+                if (stepSt.kind == AstKinds.STMT_ASSIGN) {
+                    emitExpr(self, cls, stepSt.targetExprId);
+                    StringBuilder.appendChar(self.out, (utf8) ' ');
+                    StringBuilder.append(self.out, OpTable.emitSpelling(stepSt.op));
+                    StringBuilder.appendChar(self.out, (utf8) ' ');
+                    emitExpr(self, cls, stepSt.valueExprId);
+                }
+            }
+            StringBuilder.append(self.out, ") {\n");
+            self.indent = self.indent + 1;
+            emitStmts(self, cls, s.bodyStmtIds);
+            self.indent = self.indent - 1;
+            emitIndent(self.out, self.indent);
+            StringBuilder.append(self.out, "}\n");
+        } else if (k == AstKinds.STMT_BREAK) {
+            emitIndent(self.out, self.indent);
+            StringBuilder.append(self.out, "break;\n");
+        } else if (k == AstKinds.STMT_CONTINUE) {
+            emitIndent(self.out, self.indent);
+            StringBuilder.append(self.out, "continue;\n");
+        } else if (k == AstKinds.STMT_EXPR) {
+            emitIndent(self.out, self.indent);
+            emitExpr(self, cls, s.exprId);
+            StringBuilder.append(self.out, ";\n");
+        } else if (k == AstKinds.STMT_BLOCK) {
+            emitIndent(self.out, self.indent);
+            StringBuilder.append(self.out, "{\n");
+            self.indent = self.indent + 1;
+            emitStmts(self, cls, s.bodyStmtIds);
+            self.indent = self.indent - 1;
+            emitIndent(self.out, self.indent);
+            StringBuilder.append(self.out, "}\n");
+        }
+    }
+
+    private fn emitStmts(self, AstFile cls, ArrayList<u32> stmtIds) {
+        bytes n = ArrayList.len(stmtIds);
+        for (bytes i = 0; i < n; i++) {
+            u32 sid = (u32) ArrayList.get(stmtIds, i);
+            emitStmt(self, cls, sid);
+        }
+    }
+
+    private bool methodUsesFix64(AstMethod m) {
+        if (isFix64Type(m.returnType)) {
+            return true;
+        }
+        bytes pc = ArrayList.len(m.params);
+        for (bytes p = 0; p < pc; p++) {
+            AstParam prm = (AstParam) ArrayList.get(m.params, p);
+            if (isFix64Type(prm.typeName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private fn emitFix64HelpersMetal(StringBuilder out) {
+        StringBuilder.append(out, "static inline long _vex_fix64_mul(long a, long b) {\n");
+        StringBuilder.append(out, "    long hi = mulhi(a, b);\n");
+        StringBuilder.append(out, "    ulong lo = ulong(a) * ulong(b);\n");
+        StringBuilder.append(out, "    return (hi << 32) | long(lo >> 32);\n");
+        StringBuilder.append(out, "}\n");
+        StringBuilder.append(out, "static inline long _vex_fix64_div(long a, long b) {\n");
+        StringBuilder.append(out, "    if (b == 0L) { return 0L; }\n");
+        StringBuilder.append(out, "    bool neg = (a < 0L) != (b < 0L);\n");
+        StringBuilder.append(out, "    ulong ua = a < 0L ? ulong(-a) : ulong(a);\n");
+        StringBuilder.append(out, "    ulong ub = b < 0L ? ulong(-b) : ulong(b);\n");
+        StringBuilder.append(out, "    ulong rem = ua >> 32;\n");
+        StringBuilder.append(out, "    ulong lo = ua << 32;\n");
+        StringBuilder.append(out, "    ulong q = 0UL;\n");
+        StringBuilder.append(out, "    for (int i = 0; i < 64; i++) {\n");
+        StringBuilder.append(out, "        rem = (rem << 1) | ((lo >> 63) & 1UL);\n");
+        StringBuilder.append(out, "        lo <<= 1;\n");
+        StringBuilder.append(out, "        q <<= 1;\n");
+        StringBuilder.append(out, "        if (rem >= ub) { rem -= ub; q |= 1UL; }\n");
+        StringBuilder.append(out, "    }\n");
+        StringBuilder.append(out, "    return neg ? -long(q) : long(q);\n");
+        StringBuilder.append(out, "}\n");
+        StringBuilder.append(out, "static inline float _vex_fix64_to_f32(long v) { return float(v) * (1.0f / 4294967296.0f); }\n");
+        StringBuilder.append(out, "static inline float2 _vex_vec2q_to_f32(long2 v) { return float2(v) * (1.0f / 4294967296.0f); }\n");
+        StringBuilder.append(out, "static inline float3 _vex_vec3q_to_f32(long3 v) { return float3(v) * (1.0f / 4294967296.0f); }\n");
+        StringBuilder.append(out, "static inline float4 _vex_vec4q_to_f32(long4 v) { return float4(v) * (1.0f / 4294967296.0f); }\n\n");
+    }
+
+    private fn emitFix64HelpersGlsl(StringBuilder out) {
+        StringBuilder.append(out, "int64_t _vex_fix64_mul(int64_t a, int64_t b) {\n");
+        StringBuilder.append(out, "    bool neg = (a < 0L) != (b < 0L);\n");
+        StringBuilder.append(out, "    uint64_t ua = a < 0L ? uint64_t(-a) : uint64_t(a);\n");
+        StringBuilder.append(out, "    uint64_t ub = b < 0L ? uint64_t(-b) : uint64_t(b);\n");
+        StringBuilder.append(out, "    uint64_t aLo = ua & 0xFFFFFFFFUL; uint64_t aHi = ua >> 32;\n");
+        StringBuilder.append(out, "    uint64_t bLo = ub & 0xFFFFFFFFUL; uint64_t bHi = ub >> 32;\n");
+        StringBuilder.append(out, "    uint64_t res = ((aLo * bLo) >> 32) + (aLo * bHi) + (aHi * bLo) + ((aHi * bHi) << 32);\n");
+        StringBuilder.append(out, "    return neg ? -int64_t(res) : int64_t(res);\n");
+        StringBuilder.append(out, "}\n");
+        StringBuilder.append(out, "int64_t _vex_fix64_div(int64_t a, int64_t b) {\n");
+        StringBuilder.append(out, "    if (b == 0L) { return 0L; }\n");
+        StringBuilder.append(out, "    bool neg = (a < 0L) != (b < 0L);\n");
+        StringBuilder.append(out, "    uint64_t ua = a < 0L ? uint64_t(-a) : uint64_t(a);\n");
+        StringBuilder.append(out, "    uint64_t ub = b < 0L ? uint64_t(-b) : uint64_t(b);\n");
+        StringBuilder.append(out, "    uint64_t rem = ua >> 32; uint64_t lo = ua << 32; uint64_t q = 0UL;\n");
+        StringBuilder.append(out, "    for (int i = 0; i < 64; i++) {\n");
+        StringBuilder.append(out, "        rem = (rem << 1) | ((lo >> 63) & 1UL); lo <<= 1; q <<= 1;\n");
+        StringBuilder.append(out, "        if (rem >= ub) { rem -= ub; q |= 1UL; }\n");
+        StringBuilder.append(out, "    }\n");
+        StringBuilder.append(out, "    return neg ? -int64_t(q) : int64_t(q);\n");
+        StringBuilder.append(out, "}\n");
+        StringBuilder.append(out, "float _vex_fix64_to_f32(int64_t v) { return float(v) * (1.0 / 4294967296.0); }\n");
+        StringBuilder.append(out, "vec2 _vex_vec2q_to_f32(i64vec2 v) { return vec2(v) * (1.0 / 4294967296.0); }\n");
+        StringBuilder.append(out, "vec3 _vex_vec3q_to_f32(i64vec3 v) { return vec3(v) * (1.0 / 4294967296.0); }\n");
+        StringBuilder.append(out, "vec4 _vex_vec4q_to_f32(i64vec4 v) { return vec4(v) * (1.0 / 4294967296.0); }\n\n");
+    }
+
+    private fn emitShader(Overseer ov, i32 entryClsIdx, i32 entryMethIdx, u8 target, StringBuilder out) {
+        AstFile entryCls = ov.fileAt((bytes) entryClsIdx);
+        AstMethod entryMeth = (AstMethod) ArrayList.get(entryCls.methods, (bytes) entryMethIdx);
+
+        ArrayList<i32> visCls = ArrayList();
+        ArrayList<i32> visMeth = ArrayList();
+        ArrayList<i32> helperCls = ArrayList();
+        ArrayList<i32> helperMeth = ArrayList();
+        ArrayList<i32> mvCls = ArrayList();
+        ArrayList<i32> mvIdxList = ArrayList();
+        ArrayList<i32> structs = ArrayList();
+
+        pairListPush(visCls, visMeth, entryClsIdx, entryMethIdx);
+        collectScalarType(ov, entryMeth.returnType, structs, 0);
+        bytes epc = ArrayList.len(entryMeth.params);
+        for (bytes p = 0; p < epc; p++) {
+            AstParam prm = (AstParam) ArrayList.get(entryMeth.params, p);
+            collectScalarType(ov, prm.typeName, structs, 0);
+        }
+        ArrayList<u32> entryExprs = ArrayList();
+        ArrayList<u32> entryStmts = ArrayList();
+        AstWalk.collectStmtIds(entryCls, entryMeth.bodyStmtIds, entryExprs, entryStmts);
+        bytes esc = ArrayList.len(entryStmts);
+        for (bytes si = 0; si < esc; si++) {
+            u32 sid = (u32) ArrayList.get(entryStmts, si);
+            if (!AstFile.hasStmt(entryCls, sid)) {
+                continue;
+            }
+            AstStmt st = AstFile.stmtAt(entryCls, sid);
+            if (st.kind == AstKinds.STMT_VAR_DECL) {
+                collectScalarType(ov, st.typeName, structs, 0);
+            } else if (st.kind == AstKinds.STMT_FOR_C) {
+                bytes ic = ArrayList.len(st.inits);
+                for (bytes k = 0; k < ic; k++) {
+                    AstForInitVar iv = (AstForInitVar) ArrayList.get(st.inits, k);
+                    collectScalarType(ov, iv.typeName, structs, 0);
+                }
+            }
+        }
+        bytes eec = ArrayList.len(entryExprs);
+        for (bytes ei = 0; ei < eec; ei++) {
+            u32 eid = (u32) ArrayList.get(entryExprs, ei);
+            if (!AstFile.hasExpr(entryCls, eid)) {
+                continue;
+            }
+            AstExpr e = AstFile.exprAt(entryCls, eid);
+            if (e.kind == AstKinds.EXPR_IDENT) {
+                i32 mvi = findModVarIdxInClass(entryCls, e.lit);
+                if (mvi >= 0) {
+                    AstModVar mv = (AstModVar) ArrayList.get(entryCls.modVars, (bytes) mvi);
+                    if (mv.isFinal && AstFile.hasExpr(entryCls, mv.initExprId)) {
+                        pairListPush(mvCls, mvIdxList, entryClsIdx, mvi);
+                        collectScalarType(ov, mv.typeName, structs, 0);
+                    }
+                }
+            } else if (e.kind == AstKinds.EXPR_MEMBER && AstFile.hasExpr(entryCls, e.objectId)) {
+                AstExpr obj = AstFile.exprAt(entryCls, e.objectId);
+                if (obj.kind == AstKinds.EXPR_IDENT) {
+                    i32 tClsIdx = ov.findClassIdx(obj.lit);
+                    if (isValidFileIdx(ov, tClsIdx)) {
+                        AstFile tcls = ov.fileAt((bytes) tClsIdx);
+                        i32 mvi = findModVarIdxInClass(tcls, e.field);
+                        if (mvi >= 0) {
+                            AstModVar mv = (AstModVar) ArrayList.get(tcls.modVars, (bytes) mvi);
+                            if (mv.isFinal && AstFile.hasExpr(tcls, mv.initExprId)) {
+                                pairListPush(mvCls, mvIdxList, tClsIdx, mvi);
+                                collectScalarType(ov, mv.typeName, structs, 0);
+                            }
+                        }
+                    }
+                }
+            } else if (e.kind == AstKinds.EXPR_CALL && AstFile.hasExpr(entryCls, e.calleeExprId)) {
+                i32 targetClsIdx = -1;
+                string mname = "";
+                AstExpr cal = AstFile.exprAt(entryCls, e.calleeExprId);
+                if (cal.kind == AstKinds.EXPR_IDENT) {
+                    i32 scClsIdx = ov.findClassIdx(cal.lit);
+                    bool isSc = false;
+                    if (isValidFileIdx(ov, scClsIdx)) {
+                        AstFile scCls = ov.fileAt((bytes) scClsIdx);
+                        isSc = scCls.isScalar;
+                    }
+                    if (isSc) {
+                        collectScalarType(ov, cal.lit, structs, 0);
+                    } else if (!classHasExtern(entryCls, cal.lit)) {
+                        targetClsIdx = entryClsIdx;
+                        mname = cal.lit;
+                    }
+                } else if (cal.kind == AstKinds.EXPR_MEMBER && AstFile.hasExpr(entryCls, cal.objectId)) {
+                    AstExpr obj = AstFile.exprAt(entryCls, cal.objectId);
+                    if (obj.kind == AstKinds.EXPR_IDENT && obj.lit != "F32" && obj.lit != "F64") {
+                        targetClsIdx = ov.findClassIdx(obj.lit);
+                        mname = cal.field;
+                    }
+                }
+                if (isValidFileIdx(ov, targetClsIdx) && mname.len > 0) {
+                    AstFile tcls = ov.fileAt((bytes) targetClsIdx);
+                    bytes mc = ArrayList.len(tcls.methods);
+                    bytes argc = ArrayList.len(e.argIds);
+                    for (bytes mi = 0; mi < mc; mi++) {
+                        AstMethod tm = (AstMethod) ArrayList.get(tcls.methods, mi);
+                        if (!tm.isConstruct && !tm.isDeconstruct && !tm.isIntrinsic && ArrayList.len(tm.params) == argc && tm.name == mname) {
+                            collectDepsFromMethod(ov, targetClsIdx, (i32) (mi & 0x7FFFFFFF), visCls, visMeth, helperCls, helperMeth, mvCls, mvIdxList, structs);
+                        }
+                    }
+                }
+            } else if (e.kind == AstKinds.EXPR_CAST) {
+                collectScalarType(ov, e.typeName, structs, 0);
+            }
+        }
+        ArrayList.close(entryExprs);
+        deconstruct(entryExprs);
+        ArrayList.close(entryStmts);
+        deconstruct(entryStmts);
+
+        bool usesFix64 = methodUsesFix64(entryMeth);
+        bytes hc = ArrayList.len(helperCls);
+        for (bytes h = 0; h < hc && !usesFix64; h++) {
+            i32 hci = (i32) ArrayList.get(helperCls, h);
+            i32 hmi = (i32) ArrayList.get(helperMeth, h);
+            AstFile hcls = ov.fileAt((bytes) hci);
+            AstMethod hm = (AstMethod) ArrayList.get(hcls.methods, (bytes) hmi);
+            if (methodUsesFix64(hm)) {
+                usesFix64 = true;
+            }
+        }
+        bytes bodyLen = ArrayList.len(entryMeth.bodyStmtIds);
+        for (bytes si = 0; si < bodyLen && !usesFix64; si++) {
+            u32 sid = (u32) ArrayList.get(entryMeth.bodyStmtIds, si);
+            if (AstFile.hasStmt(entryCls, sid)) {
+                AstStmt st = AstFile.stmtAt(entryCls, sid);
+                if (st.kind == AstKinds.STMT_VAR_DECL && isFix64Type(st.typeName)) {
+                    usesFix64 = true;
+                }
+            }
+        }
+
+        if (target == TARGET_METAL) {
+            StringBuilder.append(out, "#include <metal_stdlib>\nusing namespace metal;\n\n");
+            if (usesFix64) {
+                emitFix64HelpersMetal(out);
+            }
+        } else {
+            u32 lx = (entryMeth.discreteLocalX > 0) ? entryMeth.discreteLocalX : 64;
+            u32 ly = (entryMeth.discreteLocalY > 0) ? entryMeth.discreteLocalY : 1;
+            u32 lz = (entryMeth.discreteLocalZ > 0) ? entryMeth.discreteLocalZ : 1;
+            StringBuilder.append(out, "#version 450\n");
+            if (usesFix64) {
+                StringBuilder.append(out, "#extension GL_ARB_gpu_shader_int64 : require\n");
+            }
+            StringBuilder.append(out, "layout(local_size_x = ");
+            StringBuilder.appendU64(out, (u64) lx);
+            StringBuilder.append(out, ", local_size_y = ");
+            StringBuilder.appendU64(out, (u64) ly);
+            StringBuilder.append(out, ", local_size_z = ");
+            StringBuilder.appendU64(out, (u64) lz);
+            StringBuilder.append(out, ") in;\n\n");
+            if (usesFix64) {
+                emitFix64HelpersGlsl(out);
+            }
+        }
+
+        bytes scCount = ArrayList.len(structs);
+        for (bytes i = 0; i < scCount; i++) {
+            i32 scIdx = (i32) ArrayList.get(structs, i);
+            AstFile sc = ov.fileAt((bytes) scIdx);
+            StringBuilder.append(out, "struct ");
+            StringBuilder.append(out, sc.className);
+            StringBuilder.append(out, " {\n");
+            bytes nf = ArrayList.len(sc.fields);
+            for (bytes f = 0; f < nf; f++) {
+                AstField fld = (AstField) ArrayList.get(sc.fields, f);
+                StringBuilder.append(out, "    ");
+                emitType(ov, target, out, fld.typeName);
+                StringBuilder.appendChar(out, (utf8) ' ');
+                StringBuilder.append(out, fld.name);
+                StringBuilder.append(out, ";\n");
+            }
+            StringBuilder.append(out, "};\n\n");
+        }
+
+        GpuEmitter ctx = GpuEmitter(ov, target, entryClsIdx, entryMethIdx, out);
+
+        bytes mvCount = ArrayList.len(mvCls);
+        for (bytes i = 0; i < mvCount; i++) {
+            i32 mci = (i32) ArrayList.get(mvCls, i);
+            i32 mvi = (i32) ArrayList.get(mvIdxList, i);
+            AstFile mc = ov.fileAt((bytes) mci);
+            AstModVar mv = (AstModVar) ArrayList.get(mc.modVars, (bytes) mvi);
+            ctx.curClsIdx = mci;
+            ctx.curMethIdx = -1;
+            ctx.inEntry = false;
+            ArrayList.clear(ctx.localNames);
+            ArrayList.clear(ctx.localTypes);
+            StringBuilder.append(out, (target == TARGET_METAL) ? "constant " : "const ");
+            emitType(ov, target, out, mv.typeName);
+            StringBuilder.appendChar(out, (utf8) ' ');
+            StringBuilder.append(out, mc.className);
+            StringBuilder.appendChar(out, (utf8) '_');
+            StringBuilder.append(out, mv.name);
+            StringBuilder.append(out, " = ");
+            emitExpr(ctx, mc, mv.initExprId);
+            StringBuilder.append(out, ";\n");
+        }
+        if (mvCount > 0) {
+            StringBuilder.appendChar(out, (utf8) '\n');
+        }
+
+        for (bytes i = 0; i < hc; i++) {
+            i32 hci = (i32) ArrayList.get(helperCls, i);
+            i32 hmi = (i32) ArrayList.get(helperMeth, i);
+            AstFile hcls = ov.fileAt((bytes) hci);
+            AstMethod hm = (AstMethod) ArrayList.get(hcls.methods, (bytes) hmi);
+            ctx.curClsIdx = hci;
+            ctx.curMethIdx = hmi;
+            ctx.inEntry = false;
+            ctx.indent = 1;
+            ArrayList.clear(ctx.localNames);
+            ArrayList.clear(ctx.localTypes);
+            if (target == TARGET_METAL) {
+                StringBuilder.append(out, "static inline ");
+            }
+            emitType(ov, target, out, hm.returnType);
+            StringBuilder.appendChar(out, (utf8) ' ');
+            StringBuilder.append(out, hcls.className);
+            StringBuilder.appendChar(out, (utf8) '_');
+            StringBuilder.append(out, hm.name);
+            StringBuilder.appendChar(out, (utf8) '(');
+            bytes hpc = ArrayList.len(hm.params);
+            for (bytes p = 0; p < hpc; p++) {
+                if (p > 0) {
+                    StringBuilder.append(out, ", ");
+                }
+                AstParam prm = (AstParam) ArrayList.get(hm.params, p);
+                emitType(ov, target, out, prm.typeName);
+                StringBuilder.appendChar(out, (utf8) ' ');
+                StringBuilder.append(out, prm.name);
+            }
+            StringBuilder.append(out, ") {\n");
+            emitStmts(ctx, hcls, hm.bodyStmtIds);
+            StringBuilder.append(out, "}\n\n");
+        }
+
+        bool hasUniforms = false;
+        for (bytes p = 0; p < epc; p++) {
+            AstParam prm = (AstParam) ArrayList.get(entryMeth.params, p);
+            if (!prm.isSlice && prm.name != "gid") {
+                hasUniforms = true;
+                break;
+            }
+        }
+
+        if (target == TARGET_METAL) {
+            if (hasUniforms) {
+                StringBuilder.append(out, "struct _VexParams {\n");
+                for (bytes p = 0; p < epc; p++) {
+                    AstParam prm = (AstParam) ArrayList.get(entryMeth.params, p);
+                    if (!prm.isSlice && prm.name != "gid") {
+                        StringBuilder.append(out, "    ");
+                        emitType(ov, target, out, prm.typeName);
+                        StringBuilder.appendChar(out, (utf8) ' ');
+                        StringBuilder.append(out, prm.name);
+                        StringBuilder.append(out, ";\n");
+                    }
+                }
+                StringBuilder.append(out, "};\n\n");
+            }
+            StringBuilder.append(out, "kernel void ");
+            StringBuilder.append(out, entryCls.className);
+            StringBuilder.appendChar(out, (utf8) '_');
+            StringBuilder.append(out, entryMeth.name);
+            StringBuilder.appendChar(out, (utf8) '(');
+            u32 bindIdx = 0;
+            bool firstArg = true;
+            for (bytes p = 0; p < epc; p++) {
+                AstParam prm = (AstParam) ArrayList.get(entryMeth.params, p);
+                if (prm.isSlice) {
+                    if (!firstArg) {
+                        StringBuilder.append(out, ", ");
+                    }
+                    firstArg = false;
+                    StringBuilder.append(out, "device ");
+                    emitType(ov, target, out, prm.typeName);
+                    StringBuilder.append(out, " *");
+                    StringBuilder.append(out, prm.name);
+                    StringBuilder.append(out, " [[buffer(");
+                    StringBuilder.appendU64(out, (u64) bindIdx);
+                    StringBuilder.append(out, ")]]");
+                    bindIdx = bindIdx + 1;
+                }
+            }
+            if (hasUniforms) {
+                if (!firstArg) {
+                    StringBuilder.append(out, ", ");
+                }
+                firstArg = false;
+                StringBuilder.append(out, "constant _VexParams &_vp [[buffer(");
+                StringBuilder.appendU64(out, (u64) bindIdx);
+                StringBuilder.append(out, ")]]");
+            }
+            if (!firstArg) {
+                StringBuilder.append(out, ", ");
+            }
+            StringBuilder.append(out, "constant ulong *_vex_buf_bytes [[buffer(30)]], uint gid [[thread_position_in_grid]]) {\n");
+        } else {
+            u32 bindIdx = 0;
+            for (bytes p = 0; p < epc; p++) {
+                AstParam prm = (AstParam) ArrayList.get(entryMeth.params, p);
+                if (prm.isSlice) {
+                    StringBuilder.append(out, "layout(std430, set = 0, binding = ");
+                    StringBuilder.appendU64(out, (u64) bindIdx);
+                    StringBuilder.append(out, ") buffer _VexBuf_");
+                    StringBuilder.appendU64(out, (u64) bindIdx);
+                    StringBuilder.append(out, " {\n    ");
+                    emitType(ov, target, out, prm.typeName);
+                    StringBuilder.append(out, " data[];\n} _buf_");
+                    StringBuilder.append(out, prm.name);
+                    StringBuilder.append(out, ";\n\n");
+                    bindIdx = bindIdx + 1;
+                }
+            }
+            if (hasUniforms) {
+                StringBuilder.append(out, "layout(std430, set = 0, binding = ");
+                StringBuilder.appendU64(out, (u64) bindIdx);
+                StringBuilder.append(out, ") readonly buffer _VexParams {\n");
+                for (bytes p = 0; p < epc; p++) {
+                    AstParam prm = (AstParam) ArrayList.get(entryMeth.params, p);
+                    if (!prm.isSlice && prm.name != "gid") {
+                        StringBuilder.append(out, "    ");
+                        emitType(ov, target, out, prm.typeName);
+                        StringBuilder.appendChar(out, (utf8) ' ');
+                        StringBuilder.append(out, prm.name);
+                        StringBuilder.append(out, ";\n");
+                    }
+                }
+                StringBuilder.append(out, "} _vp;\n\n");
+            }
+            StringBuilder.append(out, "void main() {\n    uint gid = gl_GlobalInvocationID.x;\n");
+        }
+
+        ctx.curClsIdx = entryClsIdx;
+        ctx.curMethIdx = entryMethIdx;
+        ctx.inEntry = true;
+        ctx.indent = 1;
+        ArrayList.clear(ctx.localNames);
+        ArrayList.clear(ctx.localTypes);
+        emitStmts(ctx, entryCls, entryMeth.bodyStmtIds);
+        StringBuilder.append(out, "}\n");
+
+        GpuEmitter.close(ctx);
+        deconstruct(ctx);
+        ArrayList.close(visCls);
+        deconstruct(visCls);
+        ArrayList.close(visMeth);
+        deconstruct(visMeth);
+        ArrayList.close(helperCls);
+        deconstruct(helperCls);
+        ArrayList.close(helperMeth);
+        deconstruct(helperMeth);
+        ArrayList.close(mvCls);
+        deconstruct(mvCls);
+        ArrayList.close(mvIdxList);
+        deconstruct(mvIdxList);
+        ArrayList.close(structs);
+        deconstruct(structs);
+    }
+
+    private bool writeTextFile(string path, string content, DiagBag diags) {
+        coexist<File, IoError> res = File.create(path);
+        switch (res) {
+            case File f: {
+                i64 n = File.writeString(f, content);
+                File.close(f);
+                deconstruct(f);
+                if (n < 0 || (bytes) n != content.len) {
+                    SourceSpan sp = SourceSpan.none();
+                    StringBuilder msg = StringBuilder(128);
+                    StringBuilder.append(msg, "vexc: failed to write GPU shader '");
+                    StringBuilder.append(msg, path);
+                    StringBuilder.appendChar(msg, (utf8) '\'');
+                    diags.error("EMIT", "emit error", sp, StringBuilder.toString(msg));
+                    deconstruct(msg);
+                    deconstruct(sp);
+                    return false;
+                }
+                return true;
+            }
+            case IoError err: {
+                deconstruct(err);
+                SourceSpan sp = SourceSpan.none();
+                StringBuilder msg = StringBuilder(128);
+                StringBuilder.append(msg, "vexc: cannot create GPU shader '");
+                StringBuilder.append(msg, path);
+                StringBuilder.appendChar(msg, (utf8) '\'');
+                diags.error("EMIT", "emit error", sp, StringBuilder.toString(msg));
+                deconstruct(msg);
+                deconstruct(sp);
+                return false;
+            }
+        }
+    }
+
+    private fn appendCStringLiteral(StringBuilder dst, string data) {
+        StringBuilder.appendChar(dst, (utf8) '"');
+        bytes n = data.len;
+        for (bytes i = 0; i < n; i++) {
+            u8 c = (u8) data[i];
+            if (c == (u8) '\\') {
+                StringBuilder.append(dst, "\\\\");
+            } else if (c == (u8) '"') {
+                StringBuilder.append(dst, "\\\"");
+            } else if (c == (u8) '\n') {
+                StringBuilder.append(dst, "\\n\"\n    \"");
+            } else if (c == (u8) '\r') {
+                StringBuilder.append(dst, "\\r");
+            } else {
+                StringBuilder.appendChar(dst, (utf8) c);
+            }
+        }
+        StringBuilder.appendChar(dst, (utf8) '"');
+    }
+
+    /**
+     * Lowers a single `#discrete` method into MSL or GLSL 450 source text inside `outSrc`.
+     *
+     * @param ov      validated program overseer
+     * @param clsIdx  owning class file index
+     * @param methIdx entry `#discrete` method index within `clsIdx`
+     * @param target  backend tag (`TARGET_METAL` or `TARGET_GLSL`)
+     * @param outSrc  destination buffer receiving emitted shader source
+     * @param diags   diagnostic collector for invalid indices or target tags
+     * @return true on success, false if arguments are invalid
+     */
+    bool emitShaderSource(Overseer ov, i32 clsIdx, i32 methIdx, u8 target, StringBuilder outSrc, DiagBag diags) {
+        if (!isValidFileIdx(ov, clsIdx) || methIdx < 0) {
+            SourceSpan sp = SourceSpan.none();
+            diags.error("EMIT", "emit error", sp, "vexc: invalid class or method index for GPU shader emission");
+            deconstruct(sp);
+            return false;
+        }
+        if (target != TARGET_METAL && target != TARGET_GLSL) {
+            SourceSpan sp = SourceSpan.none();
+            diags.error("EMIT", "emit error", sp, "vexc: unknown GPU shader target");
+            deconstruct(sp);
+            return false;
+        }
+        AstFile cls = ov.fileAt((bytes) clsIdx);
+        if ((bytes) methIdx >= ArrayList.len(cls.methods)) {
+            SourceSpan sp = SourceSpan.none();
+            diags.error("EMIT", "emit error", sp, "vexc: method index out of range for GPU shader emission");
+            deconstruct(sp);
+            return false;
+        }
+        emitShader(ov, clsIdx, methIdx, target, outSrc);
+        return true;
+    }
+
+    /**
+     * Scans all program files for `GpuCompute.fromDiscrete(...)` references, emits
+     * `.metal` and `.comp` shaders under `<outDir>/shaders/`, and generates
+     * `<outDir>/vex_gpu_shaders.h`.
+     *
+     * Because `core.*` lacks a subprocess-spawn primitive, `glslangValidator` cannot
+     * be invoked from pure Vex; `.metal`, `.comp`, and `vex_gpu_shaders.h` are still
+     * written cleanly and a diagnostic note reports the missing SPIR-V spawn step.
+     *
+     * @param ov             validated program overseer
+     * @param outDir         generated C23 output directory
+     * @param isSoftwareOnly true under `--software-only` (emits empty stubs, skips shader files)
+     * @param diags          diagnostic collector for I/O errors and SPIR-V notes
+     * @return true on success, false on shader file or header write error
+     */
+    bool emitGpuProgram(Overseer ov, string outDir, bool isSoftwareOnly, DiagBag diags) {
+        ArrayList<i32> entryCls = ArrayList();
+        ArrayList<i32> entryMeth = ArrayList();
+
+        bytes fc = ov.fileCount();
+        for (bytes i = 0; i < fc; i++) {
+            AstFile f = ov.fileAt(i);
+            bytes mc = ArrayList.len(f.methods);
+            for (bytes m = 0; m < mc; m++) {
+                AstMethod meth = (AstMethod) ArrayList.get(f.methods, m);
+                scanStmtsForEntries(ov, (i32) (i & 0x7FFFFFFF), meth.bodyStmtIds, entryCls, entryMeth);
+            }
+        }
+
+        StringBuilder hdrPathSb = StringBuilder(256);
+        StringBuilder.append(hdrPathSb, outDir);
+        StringBuilder.appendChar(hdrPathSb, (utf8) '/');
+        StringBuilder.append(hdrPathSb, "vex_gpu_shaders.h");
+        string hdrPath = StringBuilder.toString(hdrPathSb);
+        deconstruct(hdrPathSb);
+
+        StringBuilder hdr = StringBuilder(1024);
+        StringBuilder.append(hdr, "#ifndef VEX_GPU_SHADERS_H\n#define VEX_GPU_SHADERS_H\n\n");
+
+        bool ok = true;
+        bytes entryCount = ArrayList.len(entryCls);
+        if (entryCount > 0) {
+            StringBuilder shaderDirSb = StringBuilder(256);
+            StringBuilder.append(shaderDirSb, outDir);
+            StringBuilder.appendChar(shaderDirSb, (utf8) '/');
+            StringBuilder.append(shaderDirSb, "shaders");
+            string shaderDir = StringBuilder.toString(shaderDirSb);
+            deconstruct(shaderDirSb);
+
+            if (!isSoftwareOnly) {
+                Directory dir = Directory.create(shaderDir);
+                deconstruct(dir);
+            }
+
+            bool notedNoSpawn = false;
+            for (bytes i = 0; i < entryCount; i++) {
+                i32 cIdx = (i32) ArrayList.get(entryCls, i);
+                i32 mIdx = (i32) ArrayList.get(entryMeth, i);
+                AstFile cls = ov.fileAt((bytes) cIdx);
+                AstMethod meth = (AstMethod) ArrayList.get(cls.methods, (bytes) mIdx);
+
+                StringBuilder symSb = StringBuilder(128);
+                StringBuilder.append(symSb, cls.className);
+                StringBuilder.appendChar(symSb, (utf8) '_');
+                StringBuilder.append(symSb, meth.name);
+                string sym = StringBuilder.toString(symSb);
+                deconstruct(symSb);
+
+                u32 lx = (meth.discreteLocalX > 0) ? meth.discreteLocalX : 64;
+                u32 ly = (meth.discreteLocalY > 0) ? meth.discreteLocalY : 1;
+                u32 lz = (meth.discreteLocalZ > 0) ? meth.discreteLocalZ : 1;
+
+                if (isSoftwareOnly) {
+                    StringBuilder.append(hdr, "static const uint32_t vex_gpu_local_");
+                    StringBuilder.append(hdr, sym);
+                    StringBuilder.append(hdr, "[3] = { ");
+                    StringBuilder.appendU64(hdr, (u64) lx);
+                    StringBuilder.append(hdr, "u, ");
+                    StringBuilder.appendU64(hdr, (u64) ly);
+                    StringBuilder.append(hdr, "u, ");
+                    StringBuilder.appendU64(hdr, (u64) lz);
+                    StringBuilder.append(hdr, "u };\n");
+                    StringBuilder.append(hdr, "static const char vex_gpu_msl_");
+                    StringBuilder.append(hdr, sym);
+                    StringBuilder.append(hdr, "[] = \"\";\n");
+                    StringBuilder.append(hdr, "static const char vex_gpu_spv_");
+                    StringBuilder.append(hdr, sym);
+                    StringBuilder.append(hdr, "[] = \"\";\n\n");
+                    continue;
+                }
+
+                StringBuilder metalPathSb = StringBuilder(256);
+                StringBuilder.append(metalPathSb, shaderDir);
+                StringBuilder.appendChar(metalPathSb, (utf8) '/');
+                StringBuilder.append(metalPathSb, sym);
+                StringBuilder.append(metalPathSb, ".metal");
+                string metalPath = StringBuilder.toString(metalPathSb);
+                deconstruct(metalPathSb);
+
+                StringBuilder compPathSb = StringBuilder(256);
+                StringBuilder.append(compPathSb, shaderDir);
+                StringBuilder.appendChar(compPathSb, (utf8) '/');
+                StringBuilder.append(compPathSb, sym);
+                StringBuilder.append(compPathSb, ".comp");
+                string compPath = StringBuilder.toString(compPathSb);
+                deconstruct(compPathSb);
+
+                StringBuilder spvPathSb = StringBuilder(256);
+                StringBuilder.append(spvPathSb, shaderDir);
+                StringBuilder.appendChar(spvPathSb, (utf8) '/');
+                StringBuilder.append(spvPathSb, sym);
+                StringBuilder.append(spvPathSb, ".spv");
+                string spvPath = StringBuilder.toString(spvPathSb);
+                deconstruct(spvPathSb);
+
+                StringBuilder mslSb = StringBuilder(2048);
+                StringBuilder glslSb = StringBuilder(2048);
+                emitShader(ov, cIdx, mIdx, TARGET_METAL, mslSb);
+                emitShader(ov, cIdx, mIdx, TARGET_GLSL, glslSb);
+
+                string mslText = StringBuilder.toString(mslSb);
+                string glslText = StringBuilder.toString(glslSb);
+
+                bool wroteMetal = writeTextFile(metalPath, mslText, diags);
+                bool wroteComp = false;
+                if (wroteMetal) {
+                    wroteComp = writeTextFile(compPath, glslText, diags);
+                }
+                if (!wroteMetal || !wroteComp) {
+                    ok = false;
+                } else if (!notedNoSpawn) {
+                    notedNoSpawn = true;
+                    SourceSpan sp = SourceSpan.fromPoint(compPath, 1, 1, DiagSeverity.LOC_FILE);
+                    diags.note("EMIT", "gpu shader note", sp, "vexc: emitted .metal and .comp shaders; SPIR-V assembly via glslangValidator requires a subprocess-spawn primitive in core stdlib");
+                    deconstruct(sp);
+                }
+
+                StringBuilder.append(hdr, "static const uint32_t vex_gpu_local_");
+                StringBuilder.append(hdr, sym);
+                StringBuilder.append(hdr, "[3] = { ");
+                StringBuilder.appendU64(hdr, (u64) lx);
+                StringBuilder.append(hdr, "u, ");
+                StringBuilder.appendU64(hdr, (u64) ly);
+                StringBuilder.append(hdr, "u, ");
+                StringBuilder.appendU64(hdr, (u64) lz);
+                StringBuilder.append(hdr, "u };\n");
+                StringBuilder.append(hdr, "static const char vex_gpu_msl_");
+                StringBuilder.append(hdr, sym);
+                StringBuilder.append(hdr, "[] = ");
+                appendCStringLiteral(hdr, mslText);
+                StringBuilder.append(hdr, ";\n");
+                StringBuilder.append(hdr, "static const char vex_gpu_spv_");
+                StringBuilder.append(hdr, sym);
+                StringBuilder.append(hdr, "[] = \"");
+                StringBuilder.append(hdr, spvPath);
+                StringBuilder.append(hdr, "\";\n\n");
+
+                deconstruct(mslSb);
+                deconstruct(glslSb);
+                if (!ok) {
+                    break;
+                }
+            }
+        }
+
+        if (ok) {
+            StringBuilder.append(hdr, "#endif\n");
+            string hdrText = StringBuilder.toString(hdr);
+            ok = writeTextFile(hdrPath, hdrText, diags);
+        }
+
+        deconstruct(hdr);
+        ArrayList.close(entryCls);
+        deconstruct(entryCls);
+        ArrayList.close(entryMeth);
+        deconstruct(entryMeth);
+        return ok;
+    }
+}

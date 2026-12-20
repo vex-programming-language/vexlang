@@ -1,0 +1,313 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.emit
+
+#import compiler.vex.ast.AstFile
+#import compiler.vex.diag.DiagBag
+#import compiler.vex.emit.EmitLocal
+#import compiler.vex.emit.GenericInst
+#import compiler.vex.emit.ParLoopThunk
+#import compiler.vex.mir.MirProgram
+#import compiler.vex.overseer.Overseer
+#import vex.lang.System
+#import vex.re.StringBuilder
+#import vex.structures.ArrayList
+
+/**
+ * Per-file C23 code emitter state mirroring `VexEmitCtx` in
+ * `compiler/c23/emit/emit_c.h`.
+ *
+ * How it works: holds borrowed references to the program `Overseer`, optional
+ * `MirProgram`, active output `StringBuilder`, shared `GenericInst` table, and
+ * `DiagBag`, plus owned stacks for lexical locals, generic substitution bindings,
+ * arena context scope IDs, loop context depths, and hoisted `#discrete` loop
+ * thunks. All AST nodes are addressed via `curFileIdx` and 1-based pool IDs.
+ *
+ * Memory, Ownership & `#hotcode`: owns `locals` (and every `EmitLocal`),
+ * `substParams`, `substArgs`, `activeReturnGenericArgs`, `ctxIds`,
+ * `loopCtxDepths`, and `parThunks` (and every `ParLoopThunk`). Does NOT own
+ * `overseer`, `mir`, `out`, `insts`, or `diags`. Call `EmitCtx.close(ctx)`
+ * before `deconstruct(ctx)`. Not `#hotcode`-safe.
+ *
+ * Scope and Limitations:
+ * - `ctxIds` and `loopCtxDepths` grow dynamically via `ArrayList<u32>`.
+ * - `curFile(self)` traps via `System.crash` if `curFileIdx` is out of range.
+ *
+ * Example:
+ * ```vex
+ * u32 dummy = 0;
+ * ```
+ *
+ * @field overseer                borrowed validated program overseer
+ * @field mir                     borrowed whole-program MIR proof table
+ * @field hasMir                  true when `mir` holds valid proof verdicts
+ * @field curFileIdx              file table index of the class currently being emitted
+ * @field out                     borrowed destination `StringBuilder` buffer
+ * @field locals                  lexical stack of tracked `EmitLocal` entries
+ * @field insts                   borrowed shared list of monomorphized `GenericInst` records
+ * @field substParams             active generic type parameter names
+ * @field substArgs               active concrete generic type arguments aligned with `substParams`
+ * @field activePackParamName     active variadic pack parameter name, or `""`
+ * @field activePackStartIdx      starting index within `substArgs` for active variadic pack
+ * @field activeMangledClass      mangled C23 class prefix for active generic instantiation
+ * @field activeReturnType        declared return type of active method
+ * @field activeReturnMangled     mangled return type of active method
+ * @field activeReturnGenericArgs generic args of active method return type
+ * @field activeReturnIsSlice     true when active method returns a slice `T[]`
+ * @field ctxDepth                current arena-context nesting depth
+ * @field ctxIds                  active arena-context ID stack
+ * @field loopCtxDepths           saved `ctxDepth` per enclosing loop
+ * @field loopLocalDepths         saved `locals` length per enclosing loop
+ * @field breakLocalDepths        saved `locals` length per enclosing loop or switch
+ * @field loopDepth               current loop nesting depth
+ * @field nextCtxId               monotonic arena-context ID counter
+ * @field parThunks               hoisted CPU parallel `#discrete` loop thunks
+ * @field nextParThunkId          monotonic thunk ID counter for active file
+ * @field inConstruct             true while emitting a `construct` body
+ * @field inInterface             true while emitting an `#interface` default method body
+ * @field inConstInit             true while emitting a module-constant initializer
+ * @field isDebug                 true when emitting debug `#line` directives and full checks
+ * @field hadError                true if any emission error occurred
+ * @field diags                   borrowed diagnostic collector
+ * @field closed                  idempotency guard for `close(self)`
+ */
+class EmitCtx {
+    struct {
+        Overseer overseer,
+        MirProgram mir,
+        bool hasMir,
+        i32 curFileIdx,
+        StringBuilder out,
+        ArrayList<EmitLocal> locals,
+        ArrayList<GenericInst> insts,
+        ArrayList<string> substParams,
+        ArrayList<string> substArgs,
+        string activePackParamName,
+        bytes activePackStartIdx,
+        string activeMangledClass,
+        string activeReturnType,
+        string activeReturnMangled,
+        ArrayList<string> activeReturnGenericArgs,
+        bool activeReturnIsSlice,
+        u32 ctxDepth,
+        ArrayList<u32> ctxIds,
+        ArrayList<u32> loopCtxDepths,
+        ArrayList<bytes> loopLocalDepths,
+        ArrayList<bytes> breakLocalDepths,
+        u32 loopDepth,
+        u32 nextCtxId,
+        ArrayList<ParLoopThunk> parThunks,
+        u32 nextParThunkId,
+        bool inConstruct,
+        bool inInterface,
+        bool inConstInit,
+        bool isDebug,
+        bool hadError,
+        DiagBag diags,
+        bool closed
+    }
+
+    /**
+     * Constructs an emission context bound to `overseer`, `mir`, `insts`, `out`, and `diags`.
+     *
+     * @param overseer validated program overseer (borrowed)
+     * @param mir      whole-program MIR proof table (borrowed)
+     * @param hasMir   true when `mir` should be consulted for proof elision
+     * @param insts    shared monomorphized generic instantiation table (borrowed)
+     * @param out      destination buffer for generated C23 source (borrowed)
+     * @param isDebug  true to emit `#line` directives and retain all runtime checks
+     * @param diags    diagnostic collector (borrowed)
+     */
+    construct(Overseer overseer, MirProgram mir, bool hasMir, ArrayList<GenericInst> insts, StringBuilder out, bool isDebug, DiagBag diags) {
+        self.overseer = overseer;
+        self.mir = mir;
+        self.hasMir = hasMir;
+        self.curFileIdx = -1;
+        self.out = out;
+        ArrayList<EmitLocal> locs = ArrayList();
+        ArrayList<string> sparams = ArrayList();
+        ArrayList<string> sargs = ArrayList();
+        ArrayList<string> rargs = ArrayList();
+        ArrayList<u32> cids = ArrayList();
+        ArrayList<u32> ldepths = ArrayList();
+        ArrayList<bytes> llocdepths = ArrayList();
+        ArrayList<bytes> blocdepths = ArrayList();
+        ArrayList<ParLoopThunk> thunks = ArrayList();
+        self.locals = locs;
+        self.insts = insts;
+        self.substParams = sparams;
+        self.substArgs = sargs;
+        self.activePackParamName = "";
+        self.activePackStartIdx = 0;
+        self.activeMangledClass = "";
+        self.activeReturnType = "";
+        self.activeReturnMangled = "";
+        self.activeReturnGenericArgs = rargs;
+        self.activeReturnIsSlice = false;
+        self.ctxDepth = 0;
+        self.ctxIds = cids;
+        self.loopCtxDepths = ldepths;
+        self.loopLocalDepths = llocdepths;
+        self.breakLocalDepths = blocdepths;
+        self.loopDepth = 0;
+        self.nextCtxId = 0;
+        self.parThunks = thunks;
+        self.nextParThunkId = 0;
+        self.inConstruct = false;
+        self.inInterface = false;
+        self.inConstInit = false;
+        self.isDebug = isDebug;
+        self.hadError = false;
+        self.diags = diags;
+        self.closed = false;
+    }
+
+    /**
+     * Returns whether `curFileIdx` points to a valid file in `overseer`.
+     *
+     * @param self emission context handle
+     * @return true when `0 <= curFileIdx < overseer.fileCount()`
+     */
+    bool hasCurFile(self) {
+        if (self.curFileIdx < 0) {
+            return false;
+        }
+        return (bytes) self.curFileIdx < self.overseer.fileCount();
+    }
+
+    /**
+     * Returns the active `AstFile` identified by `curFileIdx`.
+     *
+     * Traps via `System.crash` if `curFileIdx` is negative or out of bounds.
+     *
+     * @param self emission context handle
+     * @return active `AstFile` handle
+     */
+    AstFile curFile(self) {
+        if (!hasCurFile(self)) {
+            System.crash("EmitCtx.curFile: curFileIdx out of bounds");
+        }
+        return self.overseer.fileAt((bytes) self.curFileIdx);
+    }
+
+    /**
+     * Pushes a local variable or parameter descriptor onto the lexical stack.
+     *
+     * @param self        emission context handle
+     * @param name        variable or parameter identifier
+     * @param typeName    declared Vex type spelling
+     * @param mangledType monomorphized C23 type name
+     * @param arrayLen    fixed-array length text, or `""`
+     * @param isSlice     true when slice type `T[]`
+     * @param isAtomic    true when `atomic` qualified
+     */
+    fn pushLocal(self, string name, string typeName, string mangledType, string arrayLen, bool isSlice, bool isAtomic) {
+        EmitLocal loc = EmitLocal(name, typeName, mangledType, arrayLen, isSlice, isAtomic);
+        ArrayList.add(self.locals, loc);
+    }
+
+    /**
+     * Releases and discards locals pushed above `savedCount`.
+     *
+     * @param self       emission context handle
+     * @param savedCount target stack length to restore
+     */
+    fn popLocalsTo(self, bytes savedCount) {
+        while (ArrayList.len(self.locals) > savedCount) {
+            EmitLocal loc = (EmitLocal) ArrayList.pop(self.locals);
+            EmitLocal.close(loc);
+            deconstruct(loc);
+        }
+    }
+
+    /**
+     * Searches `locals` from innermost to outermost for `name`.
+     *
+     * @param self emission context handle
+     * @param name identifier to look up
+     * @return 0-based index into `self.locals`, or `-1` when not found
+     */
+    i32 findLocalIdx(self, string name) {
+        bytes n = ArrayList.len(self.locals);
+        bytes i = n;
+        while (i > 0) {
+            i = i - 1;
+            EmitLocal loc = (EmitLocal) ArrayList.get(self.locals, i);
+            if (loc.name == name) {
+                return (i32) (i & 0x7FFFFFFF);
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Copies `args` into the innermost local entry's `genericArgs` list.
+     *
+     * @param self emission context handle
+     * @param args generic type argument spellings to copy
+     */
+    fn setLastLocalGenericArgs(self, ArrayList<string> args) {
+        bytes n = ArrayList.len(self.locals);
+        if (n == 0) {
+            return;
+        }
+        EmitLocal loc = (EmitLocal) ArrayList.get(self.locals, n - 1);
+        ArrayList.clear(loc.genericArgs);
+        bytes ac = ArrayList.len(args);
+        for (bytes i = 0; i < ac; i++) {
+            ArrayList.add(loc.genericArgs, (string) ArrayList.get(args, i));
+        }
+    }
+
+    /**
+     * Releases all owned scratch collections inside this context idempotently.
+     *
+     * @param self emission context handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        popLocalsTo(self, 0);
+        ArrayList.close(self.locals);
+        deconstruct(self.locals);
+        ArrayList.close(self.substParams);
+        deconstruct(self.substParams);
+        ArrayList.close(self.substArgs);
+        deconstruct(self.substArgs);
+        ArrayList.close(self.activeReturnGenericArgs);
+        deconstruct(self.activeReturnGenericArgs);
+        ArrayList.close(self.ctxIds);
+        deconstruct(self.ctxIds);
+        ArrayList.close(self.loopCtxDepths);
+        deconstruct(self.loopCtxDepths);
+        ArrayList.close(self.loopLocalDepths);
+        deconstruct(self.loopLocalDepths);
+        ArrayList.close(self.breakLocalDepths);
+        deconstruct(self.breakLocalDepths);
+        bytes tc = ArrayList.len(self.parThunks);
+        for (bytes i = 0; i < tc; i++) {
+            ParLoopThunk th = (ParLoopThunk) ArrayList.get(self.parThunks, i);
+            deconstruct(th);
+        }
+        ArrayList.close(self.parThunks);
+        deconstruct(self.parThunks);
+    }
+}
