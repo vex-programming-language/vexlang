@@ -1,0 +1,75 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.doctor
+
+/**
+ * Scaled slice-length relation recording `dstArrSlot.len >= srcArrSlot.len * scale`,
+ * mirroring `VexScaleRelFact` in `compiler/c23/doctor/doctor.h`.
+ *
+ * How it works: enables proving scaled accesses such as `dst[i * 4 + 3]` safe
+ * when `i < src.len` and `dst.len >= src.len * 4` (or `dst` was allocated with
+ * length equal to `src.len` for `scale == 1`).
+ *
+ * Memory, Ownership & `#hotcode`: scalar record owning zero heap buffers.
+ *
+ * Scope and Limitations:
+ * - Only positive integer scales (`scale >= 1`) are tracked.
+ *
+ * Example:
+ * ```vex
+ * ScaleRelFact sf = ScaleRelFact(1, 0, 4);
+ * deconstruct(sf);
+ * ```
+ *
+ * @field dstArrSlot destination slice/string slot
+ * @field srcArrSlot source slice/string slot
+ * @field scale      minimum proved multiplier (`>= 1`)
+ */
+class ScaleRelFact {
+    struct {
+        u16 dstArrSlot,
+        u16 srcArrSlot,
+        i64 scale
+    }
+
+    /**
+     * Constructs a scaled slice-length relation record.
+     *
+     * @param dstArrSlot destination slice/string slot index
+     * @param srcArrSlot source slice/string slot index
+     * @param scale      proved multiplier (`>= 1`)
+     */
+    construct(u16 dstArrSlot, u16 srcArrSlot, i64 scale) {
+        self.dstArrSlot = dstArrSlot;
+        self.srcArrSlot = srcArrSlot;
+        self.scale = scale;
+    }
+
+    /**
+     * Copies `src` into `self` in place without allocating.
+     *
+     * @param self destination fact
+     * @param src  source fact
+     */
+    fn copyFrom(self, ScaleRelFact src) {
+        self.dstArrSlot = src.dstArrSlot;
+        self.srcArrSlot = src.srcArrSlot;
+        self.scale = src.scale;
+    }
+}

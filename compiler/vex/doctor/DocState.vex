@@ -1,0 +1,1281 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.doctor
+
+#import compiler.vex.doctor.AffineFact
+#import compiler.vex.doctor.DivLenFact
+#import compiler.vex.doctor.DocInterval
+#import compiler.vex.doctor.DoctorLattice
+#import compiler.vex.doctor.RelFact
+#import compiler.vex.doctor.ScaleRelFact
+#import compiler.vex.doctor.SumRelFact
+#import vex.structures.ArrayList
+
+/**
+ * Per-program-point abstract state tracked by Doctor's forward CFG dataflow,
+ * mirroring `VexDocState` and its bitset/relational helpers in
+ * `compiler/c23/doctor/doctor.h`, `doctor_cfg.c`, `doctor.c`, and
+ * `doctor_proof.c`.
+ *
+ * How it works: stores per-slot lattice arrays (`live`, `nullSt`, `closeSt`,
+ * `closeLine`, `deconLine`, ownership/escape/burn flags), flattened `u64[]`
+ * may-alias and must-alias matrices (`slotCount * aliasWords`), per-slot
+ * `DocInterval` lists (`ival`, `sliceLen`, `rangeStart`, `rangeEnd`), and
+ * cursor-backed fact lists (`rels`, `sumRels`, `scaleRels`, `affines`,
+ * `divLenRels`). Reusing fact-list entries via `*Count` cursors avoids heap
+ * churn during fixed-point iteration.
+ *
+ * Memory, Ownership & `#hotcode`: owns all backing `Array(...)` slices and
+ * `ArrayList<...>` containers along with their element handles. Call
+ * `close(self)` before `deconstruct(self)`; `close` is idempotent via `closed`.
+ *
+ * Scope and Limitations:
+ * - Caps relational fact sets at `DoctorLattice.MAX_*` matching `doctor.h`.
+ * - All slice reads and writes pass through bounds-guarded helpers.
+ *
+ * Example:
+ * ```vex
+ * DocState st = DocState(4);
+ * DocState.setLive(st, 0, DoctorLattice.LIVENESS_ALIVE);
+ * DocState.addRel(st, 0, 1, 0, DoctorLattice.REL_LT_LEN);
+ * DocState.close(st);
+ * deconstruct(st);
+ * ```
+ *
+ * @field slotCount      number of tracked slots in this method
+ * @field aliasWords     number of 64-bit words per alias bitset row
+ * @field live           per-slot `DoctorLattice.LIVENESS_*` states
+ * @field nullSt         per-slot `DoctorLattice.NULL_*` states
+ * @field closeSt        per-slot `DoctorLattice.CLOSE_*` states
+ * @field closeLine      per-slot line where `close()` occurred
+ * @field deconLine      per-slot line where `deconstruct(...)` occurred
+ * @field aliasBits      flattened may-alias bitset matrix
+ * @field mustAliasBits  flattened must-alias bitset matrix
+ * @field ownsHandle     per-slot flag for sole heap/array ownership
+ * @field borrowsLocal   per-slot flag indicating a borrowed local view
+ * @field unreadStore    per-slot flag for dead-store detection
+ * @field escaped        per-slot flag indicating handle escaped scope
+ * @field paramModified  per-slot flag indicating parameter mutation
+ * @field nonZero        per-slot flag proving value is non-zero
+ * @field burned         per-slot flag proving `transient<T>` was consumed
+ * @field ival           per-slot integer value intervals
+ * @field sliceLen       per-slot slice/string length intervals
+ * @field rangeStart     per-slot `range` start-bound intervals
+ * @field rangeEnd       per-slot `range` end-bound intervals
+ * @field rels           pool of `RelFact` entries
+ * @field relCount       active count in `rels`
+ * @field sumRels        pool of `SumRelFact` entries
+ * @field sumRelCount    active count in `sumRels`
+ * @field scaleRels      pool of `ScaleRelFact` entries
+ * @field scaleRelCount  active count in `scaleRels`
+ * @field affines        pool of `AffineFact` entries
+ * @field affineCount    active count in `affines`
+ * @field divLenRels     pool of `DivLenFact` entries
+ * @field divLenRelCount active count in `divLenRels`
+ * @field reachable      true once this CFG point is reachable from entry
+ * @field closed         idempotency guard for `close(self)`
+ */
+class DocState {
+    struct {
+        bytes slotCount,
+        bytes aliasWords,
+        array<u8> live,
+        array<u8> nullSt,
+        array<u8> closeSt,
+        array<u32> closeLine,
+        array<u32> deconLine,
+        array<u64> aliasBits,
+        array<u64> mustAliasBits,
+        array<u8> ownsHandle,
+        array<u8> borrowsLocal,
+        array<u8> unreadStore,
+        array<u8> escaped,
+        array<u8> paramModified,
+        array<u8> nonZero,
+        array<u8> burned,
+        ArrayList<DocInterval> ival,
+        ArrayList<DocInterval> sliceLen,
+        ArrayList<DocInterval> rangeStart,
+        ArrayList<DocInterval> rangeEnd,
+        ArrayList<RelFact> rels,
+        u32 relCount,
+        ArrayList<SumRelFact> sumRels,
+        u32 sumRelCount,
+        ArrayList<ScaleRelFact> scaleRels,
+        u32 scaleRelCount,
+        ArrayList<AffineFact> affines,
+        u32 affineCount,
+        ArrayList<DivLenFact> divLenRels,
+        u32 divLenRelCount,
+        bool reachable,
+        bool closed
+    }
+
+    /**
+     * Constructs an unreachable abstract state sized for `slotCount` slots.
+     *
+     * @param slotCount total number of slots tracked in the enclosing method
+     */
+    construct(bytes slotCount) {
+        bytes words = (slotCount > 0) ? ((slotCount + 63) / 64) : 0;
+        bytes arrCap = (slotCount > 0) ? slotCount : 1;
+        bytes matCap = (slotCount > 0 && words > 0) ? (slotCount * words) : 1;
+        self.slotCount = slotCount;
+        self.aliasWords = words;
+
+        array<u8> lv = Array(arrCap);
+        array<u8> ns = Array(arrCap);
+        array<u8> cs = Array(arrCap);
+        array<u32> cl = Array(arrCap);
+        array<u32> dl = Array(arrCap);
+        array<u64> ab = Array(matCap);
+        array<u64> mab = Array(matCap);
+        array<u8> oh = Array(arrCap);
+        array<u8> bl = Array(arrCap);
+        array<u8> us = Array(arrCap);
+        array<u8> es = Array(arrCap);
+        array<u8> pm = Array(arrCap);
+        array<u8> nz = Array(arrCap);
+        array<u8> br = Array(arrCap);
+        self.live = lv;
+        self.nullSt = ns;
+        self.closeSt = cs;
+        self.closeLine = cl;
+        self.deconLine = dl;
+        self.aliasBits = ab;
+        self.mustAliasBits = mab;
+        self.ownsHandle = oh;
+        self.borrowsLocal = bl;
+        self.unreadStore = us;
+        self.escaped = es;
+        self.paramModified = pm;
+        self.nonZero = nz;
+        self.burned = br;
+
+        ArrayList<DocInterval> ivList = ArrayList();
+        ArrayList<DocInterval> slList = ArrayList();
+        ArrayList<DocInterval> rsList = ArrayList();
+        ArrayList<DocInterval> reList = ArrayList();
+        for (bytes i = 0; i < slotCount; i++) {
+            ArrayList.add(ivList, DocInterval.unknown());
+            ArrayList.add(slList, DocInterval.unknown());
+            ArrayList.add(rsList, DocInterval.unknown());
+            ArrayList.add(reList, DocInterval.unknown());
+        }
+        self.ival = ivList;
+        self.sliceLen = slList;
+        self.rangeStart = rsList;
+        self.rangeEnd = reList;
+
+        ArrayList<RelFact> rList = ArrayList();
+        ArrayList<SumRelFact> srList = ArrayList();
+        ArrayList<ScaleRelFact> scList = ArrayList();
+        ArrayList<AffineFact> afList = ArrayList();
+        ArrayList<DivLenFact> dvList = ArrayList();
+        self.rels = rList;
+        self.relCount = 0;
+        self.sumRels = srList;
+        self.sumRelCount = 0;
+        self.scaleRels = scList;
+        self.scaleRelCount = 0;
+        self.affines = afList;
+        self.affineCount = 0;
+        self.divLenRels = dvList;
+        self.divLenRelCount = 0;
+
+        self.reachable = false;
+        self.closed = false;
+
+        for (bytes i = 0; i < slotCount; i++) {
+            DocState.aliasSetBit(self.aliasBits, words, i, i);
+            DocState.aliasSetBit(self.mustAliasBits, words, i, i);
+        }
+    }
+
+    /**
+     * Bounds-checked read from a `u8[]` slice.
+     *
+     * @param a   source slice
+     * @param idx element index
+     * @return element at `idx`, or `0` if out of range
+     */
+    u8 g8(u8[] a, bytes idx) {
+        bytes i = idx;
+        if (i < a.len) {
+            return a[i];
+        }
+        return 0;
+    }
+
+    /**
+     * Bounds-checked write into a `u8[]` slice.
+     *
+     * @param a   target slice
+     * @param idx element index
+     * @param v   value to store
+     */
+    fn s8(u8[] a, bytes idx, u8 v) {
+        bytes i = idx;
+        if (i < a.len) {
+            a[i] = v;
+        }
+    }
+
+    /**
+     * Bounds-checked read from a `u32[]` slice.
+     *
+     * @param a   source slice
+     * @param idx element index
+     * @return element at `idx`, or `0` if out of range
+     */
+    u32 g32(u32[] a, bytes idx) {
+        bytes i = idx;
+        if (i < a.len) {
+            return a[i];
+        }
+        return 0;
+    }
+
+    /**
+     * Bounds-checked write into a `u32[]` slice.
+     *
+     * @param a   target slice
+     * @param idx element index
+     * @param v   value to store
+     */
+    fn s32(u32[] a, bytes idx, u32 v) {
+        bytes i = idx;
+        if (i < a.len) {
+            a[i] = v;
+        }
+    }
+
+    /**
+     * Bounds-checked read from a `u64[]` slice.
+     *
+     * @param a   source slice
+     * @param idx element index
+     * @return element at `idx`, or `0` if out of range
+     */
+    u64 g64(u64[] a, bytes idx) {
+        bytes i = idx;
+        if (i < a.len) {
+            return a[i];
+        }
+        return 0;
+    }
+
+    /**
+     * Bounds-checked write into a `u64[]` slice.
+     *
+     * @param a   target slice
+     * @param idx element index
+     * @param v   value to store
+     */
+    fn s64(u64[] a, bytes idx, u64 v) {
+        bytes i = idx;
+        if (i < a.len) {
+            a[i] = v;
+        }
+    }
+
+    /**
+     * Sets bit `bit` in matrix row `row`.
+     *
+     * @param bits  flattened bitset matrix
+     * @param words number of 64-bit words per row
+     * @param row   row index
+     * @param bit   column bit index
+     */
+    fn aliasSetBit(u64[] bits, bytes words, bytes row, bytes bit) {
+        if (words == 0) {
+            return;
+        }
+        bytes w = bit / 64;
+        if (w >= words) {
+            return;
+        }
+        bytes off = row * words + w;
+        if (off >= bits.len) {
+            return;
+        }
+        u64 sh = (u64) (bit % 64);
+        if (sh < 64) {
+            bits[off] = bits[off] | ((u64) 1 << sh);
+        }
+    }
+
+    /**
+     * Tests bit `bit` in matrix row `row`.
+     *
+     * @param bits  flattened bitset matrix
+     * @param words number of 64-bit words per row
+     * @param row   row index
+     * @param bit   column bit index
+     * @return true when the bit is set
+     */
+    bool aliasTestBit(u64[] bits, bytes words, bytes row, bytes bit) {
+        if (words == 0) {
+            return false;
+        }
+        bytes w = bit / 64;
+        if (w >= words) {
+            return false;
+        }
+        bytes off = row * words + w;
+        if (off >= bits.len) {
+            return false;
+        }
+        u64 sh = (u64) (bit % 64);
+        if (sh < 64) {
+            return (bits[off] & ((u64) 1 << sh)) != 0;
+        }
+        return false;
+    }
+
+    /**
+     * Clears every word in bitset row `row`.
+     *
+     * @param bits  flattened bitset matrix
+     * @param words number of 64-bit words per row
+     * @param row   row index
+     */
+    fn aliasClearRow(u64[] bits, bytes words, bytes row) {
+        if (words == 0) {
+            return;
+        }
+        bytes base = row * words;
+        for (bytes w = 0; w < words; w++) {
+            s64(bits, base + w, 0);
+        }
+    }
+
+    /**
+     * Copies bitset row `srcRow` into `dstRow`.
+     *
+     * @param bits   flattened bitset matrix
+     * @param words  number of 64-bit words per row
+     * @param dstRow destination row index
+     * @param srcRow source row index
+     */
+    fn aliasCopyRow(u64[] bits, bytes words, bytes dstRow, bytes srcRow) {
+        if (words == 0 || dstRow == srcRow) {
+            return;
+        }
+        bytes dstBase = dstRow * words;
+        bytes srcBase = srcRow * words;
+        for (bytes w = 0; w < words; w++) {
+            s64(bits, dstBase + w, g64(bits, srcBase + w));
+        }
+    }
+
+    /**
+     * Bitwise-ORs `srcBits[row]` into `dstBits[row]`.
+     *
+     * @param dstBits destination matrix
+     * @param srcBits source matrix
+     * @param words   number of 64-bit words per row
+     * @param row     row index
+     */
+    fn aliasOrRow(u64[] dstBits, u64[] srcBits, bytes words, bytes row) {
+        if (words == 0) {
+            return;
+        }
+        bytes base = row * words;
+        for (bytes w = 0; w < words; w++) {
+            bytes off = base + w;
+            s64(dstBits, off, g64(dstBits, off) | g64(srcBits, off));
+        }
+    }
+
+    /**
+     * Reports whether row `rowA` intersects single-row bitmask `mask`.
+     *
+     * @param bits  flattened bitset matrix
+     * @param words number of 64-bit words per row
+     * @param rowA  row index
+     * @param mask  single-row bitmask slice
+     * @return true when at least one common bit is set
+     */
+    bool aliasIntersects(u64[] bits, bytes words, bytes rowA, u64[] mask) {
+        if (words == 0) {
+            return false;
+        }
+        bytes base = rowA * words;
+        for (bytes w = 0; w < words; w++) {
+            if ((g64(bits, base + w) & g64(mask, w)) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Reports whether row `row` is a subset of single-row bitmask `mask`.
+     *
+     * @param bits  flattened bitset matrix
+     * @param words number of 64-bit words per row
+     * @param row   row index
+     * @param mask  single-row bitmask slice
+     * @return true when every set bit in `row` is also set in `mask`
+     */
+    bool aliasIsSubset(u64[] bits, bytes words, bytes row, u64[] mask) {
+        if (words == 0) {
+            return true;
+        }
+        bytes base = row * words;
+        for (bytes w = 0; w < words; w++) {
+            if ((g64(bits, base + w) & (~g64(mask, w))) != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Detaches `idx` from all other must-alias equivalence classes, leaving
+     * only the self bit `{idx}`.
+     *
+     * @param bits      must-alias bitset matrix
+     * @param words     words per row
+     * @param slotCount total slots in the matrix
+     * @param idx       slot index to detach
+     */
+    fn mustAliasDetach(u64[] bits, bytes words, bytes slotCount, bytes idx) {
+        if (words == 0 || idx >= slotCount) {
+            return;
+        }
+        bytes w = idx / 64;
+        if (w >= words) {
+            return;
+        }
+        u64 sh = (u64) (idx % 64);
+        if (sh >= 64) {
+            return;
+        }
+        u64 invMask = ~((u64) 1 << sh);
+        for (bytes k = 0; k < slotCount; k++) {
+            if (k != idx) {
+                bytes off = k * words + w;
+                s64(bits, off, g64(bits, off) & invMask);
+            }
+        }
+        aliasClearRow(bits, words, idx);
+        aliasSetBit(bits, words, idx, idx);
+    }
+
+    /**
+     * Joins `dst` into the must-alias equivalence class of `src`.
+     *
+     * @param bits      must-alias bitset matrix
+     * @param words     words per row
+     * @param slotCount total slots in the matrix
+     * @param dst       destination slot index
+     * @param src       source slot index
+     */
+    fn mustAliasJoinEq(u64[] bits, bytes words, bytes slotCount, bytes dst, bytes src) {
+        if (words == 0 || dst >= slotCount || src >= slotCount || dst == src) {
+            return;
+        }
+        mustAliasDetach(bits, words, slotCount, dst);
+        aliasCopyRow(bits, words, dst, src);
+        aliasSetBit(bits, words, dst, dst);
+        aliasSetBit(bits, words, dst, src);
+        for (bytes k = 0; k < slotCount; k++) {
+            if (aliasTestBit(bits, words, src, k)) {
+                aliasSetBit(bits, words, k, dst);
+            }
+        }
+    }
+
+    /**
+     * Returns the interval stored in `list` at `idx` (or unknown if out of range).
+     *
+     * @param list interval list
+     * @param idx  slot index
+     * @return borrowed `DocInterval` handle stored in `list`
+     */
+    DocInterval getInterval(ArrayList<DocInterval> list, bytes idx) {
+        if (idx < ArrayList.len(list)) {
+            return (DocInterval) ArrayList.get(list, idx);
+        }
+        return DocInterval.unknown();
+    }
+
+    /**
+     * Updates the interval at `idx` inside `list` in place.
+     *
+     * @param list interval list
+     * @param idx  slot index
+     * @param iv   interval value to copy in
+     */
+    fn setInterval(ArrayList<DocInterval> list, bytes idx, DocInterval iv) {
+        if (idx < ArrayList.len(list)) {
+            DocInterval dst = (DocInterval) ArrayList.get(list, idx);
+            DocInterval.copyFrom(dst, iv);
+        }
+    }
+
+    /**
+     * Sets interval `idx` to `[lo, hi]` with `hasRange = true` without allocating.
+     *
+     * @param list interval list
+     * @param idx  slot index
+     * @param lo   inclusive lower bound
+     * @param hi   inclusive upper bound
+     */
+    fn setIntervalRange(ArrayList<DocInterval> list, bytes idx, i64 lo, i64 hi) {
+        if (idx < ArrayList.len(list)) {
+            DocInterval dst = (DocInterval) ArrayList.get(list, idx);
+            dst.hasRange = true;
+            dst.lo = lo;
+            dst.hi = hi;
+        }
+    }
+
+    /**
+     * Marks interval `idx` unknown (`hasRange = false`) without allocating.
+     *
+     * @param list interval list
+     * @param idx  slot index
+     */
+    fn setIntervalUnknown(ArrayList<DocInterval> list, bytes idx) {
+        if (idx < ArrayList.len(list)) {
+            DocInterval dst = (DocInterval) ArrayList.get(list, idx);
+            dst.hasRange = false;
+            dst.lo = 0;
+            dst.hi = 0;
+        }
+    }
+
+    /**
+     * Copies `src` completely into `self`, reusing all backing allocations.
+     *
+     * @param self destination state
+     * @param src  source state
+     */
+    fn copyState(self, DocState src) {
+        self.reachable = src.reachable;
+        self.aliasWords = src.aliasWords;
+
+        self.relCount = 0;
+        for (u32 i = 0; i < src.relCount; i++) {
+            RelFact rf = (RelFact) ArrayList.get(src.rels, (bytes) i);
+            DocState.storeRelAt(self, i, rf.lhsSlot, rf.rhsSlot, rf.offset, rf.kind);
+        }
+        self.relCount = src.relCount;
+
+        self.sumRelCount = 0;
+        for (u32 i = 0; i < src.sumRelCount; i++) {
+            SumRelFact sf = (SumRelFact) ArrayList.get(src.sumRels, (bytes) i);
+            DocState.storeSumRelAt(self, i, sf.slotA, sf.slotB, sf.arrSlot, sf.offset, sf.isLe);
+        }
+        self.sumRelCount = src.sumRelCount;
+
+        self.scaleRelCount = 0;
+        for (u32 i = 0; i < src.scaleRelCount; i++) {
+            ScaleRelFact sc = (ScaleRelFact) ArrayList.get(src.scaleRels, (bytes) i);
+            DocState.storeScaleRelAt(self, i, sc.dstArrSlot, sc.srcArrSlot, sc.scale);
+        }
+        self.scaleRelCount = src.scaleRelCount;
+
+        self.affineCount = 0;
+        for (u32 i = 0; i < src.affineCount; i++) {
+            AffineFact af = (AffineFact) ArrayList.get(src.affines, (bytes) i);
+            DocState.storeAffineAt(self, i, af.slot, af.baseSlot, af.scale, af.offset);
+        }
+        self.affineCount = src.affineCount;
+
+        self.divLenRelCount = 0;
+        for (u32 i = 0; i < src.divLenRelCount; i++) {
+            DivLenFact df = (DivLenFact) ArrayList.get(src.divLenRels, (bytes) i);
+            DocState.storeDivLenAt(self, i, df.slot, df.arrSlot, df.scale, df.strictLt);
+        }
+        self.divLenRelCount = src.divLenRelCount;
+
+        bytes n = self.slotCount;
+        bytes words = self.aliasWords;
+        for (bytes i = 0; i < n; i++) {
+            s8(self.live, i, g8(src.live, i));
+            s8(self.nullSt, i, g8(src.nullSt, i));
+            s8(self.closeSt, i, g8(src.closeSt, i));
+            s32(self.closeLine, i, g32(src.closeLine, i));
+            s32(self.deconLine, i, g32(src.deconLine, i));
+            s8(self.ownsHandle, i, g8(src.ownsHandle, i));
+            s8(self.borrowsLocal, i, g8(src.borrowsLocal, i));
+            s8(self.unreadStore, i, g8(src.unreadStore, i));
+            s8(self.escaped, i, g8(src.escaped, i));
+            s8(self.paramModified, i, g8(src.paramModified, i));
+            s8(self.nonZero, i, g8(src.nonZero, i));
+            s8(self.burned, i, g8(src.burned, i));
+            if (i < ArrayList.len(src.ival)) {
+                setInterval(self.ival, i, (DocInterval) ArrayList.get(src.ival, i));
+            }
+            if (i < ArrayList.len(src.sliceLen)) {
+                setInterval(self.sliceLen, i, (DocInterval) ArrayList.get(src.sliceLen, i));
+            }
+            if (i < ArrayList.len(src.rangeStart)) {
+                setInterval(self.rangeStart, i, (DocInterval) ArrayList.get(src.rangeStart, i));
+            }
+            if (i < ArrayList.len(src.rangeEnd)) {
+                setInterval(self.rangeEnd, i, (DocInterval) ArrayList.get(src.rangeEnd, i));
+            }
+        }
+        bytes matLen = n * words;
+        for (bytes k = 0; k < matLen; k++) {
+            s64(self.aliasBits, k, g64(src.aliasBits, k));
+            s64(self.mustAliasBits, k, g64(src.mustAliasBits, k));
+        }
+    }
+
+    /**
+     * Writes a `RelFact` at pool slot `pos`, growing the backing pool only if needed.
+     *
+     * @param self state handle
+     * @param pos  destination index
+     * @param lhs  left-hand slot index
+     * @param rhs  right-hand slot or slice index
+     * @param off  signed offset
+     * @param kind `DoctorLattice.REL_*` tag
+     */
+    private fn storeRelAt(self, u32 pos, u16 lhs, u16 rhs, i64 off, u8 kind) {
+        bytes idx = (bytes) pos;
+        if (idx < ArrayList.len(self.rels)) {
+            RelFact dst = (RelFact) ArrayList.get(self.rels, idx);
+            dst.lhsSlot = lhs;
+            dst.rhsSlot = rhs;
+            dst.offset = off;
+            dst.kind = kind;
+        } else {
+            ArrayList.add(self.rels, RelFact(lhs, rhs, off, kind));
+        }
+    }
+
+    private fn storeSumRelAt(self, u32 pos, u16 slotA, u16 slotB, u16 arrSlot, i64 off, bool isLe) {
+        bytes idx = (bytes) pos;
+        if (idx < ArrayList.len(self.sumRels)) {
+            SumRelFact dst = (SumRelFact) ArrayList.get(self.sumRels, idx);
+            dst.slotA = slotA;
+            dst.slotB = slotB;
+            dst.arrSlot = arrSlot;
+            dst.offset = off;
+            dst.isLe = isLe;
+        } else {
+            ArrayList.add(self.sumRels, SumRelFact(slotA, slotB, arrSlot, off, isLe));
+        }
+    }
+
+    private fn storeScaleRelAt(self, u32 pos, u16 dstArr, u16 srcArr, i64 scale) {
+        bytes idx = (bytes) pos;
+        if (idx < ArrayList.len(self.scaleRels)) {
+            ScaleRelFact dst = (ScaleRelFact) ArrayList.get(self.scaleRels, idx);
+            dst.dstArrSlot = dstArr;
+            dst.srcArrSlot = srcArr;
+            dst.scale = scale;
+        } else {
+            ArrayList.add(self.scaleRels, ScaleRelFact(dstArr, srcArr, scale));
+        }
+    }
+
+    private fn storeAffineAt(self, u32 pos, u16 slot, u16 baseSlot, i64 scale, i64 off) {
+        bytes idx = (bytes) pos;
+        if (idx < ArrayList.len(self.affines)) {
+            AffineFact dst = (AffineFact) ArrayList.get(self.affines, idx);
+            dst.slot = slot;
+            dst.baseSlot = baseSlot;
+            dst.scale = scale;
+            dst.offset = off;
+        } else {
+            ArrayList.add(self.affines, AffineFact(slot, baseSlot, scale, off));
+        }
+    }
+
+    private fn storeDivLenAt(self, u32 pos, u16 slot, u16 arrSlot, i64 scale, bool strictLt) {
+        bytes idx = (bytes) pos;
+        if (idx < ArrayList.len(self.divLenRels)) {
+            DivLenFact dst = (DivLenFact) ArrayList.get(self.divLenRels, idx);
+            dst.slot = slot;
+            dst.arrSlot = arrSlot;
+            dst.scale = scale;
+            dst.strictLt = strictLt;
+        } else {
+            ArrayList.add(self.divLenRels, DivLenFact(slot, arrSlot, scale, strictLt));
+        }
+    }
+
+    /**
+     * Records a relational fact if absent and pool capacity permits.
+     *
+     * @param self   state handle
+     * @param lhs    left-hand slot index
+     * @param rhs    right-hand slot or slice index
+     * @param offset signed offset
+     * @param kind   `DoctorLattice.REL_*` tag
+     */
+    fn addRel(self, u16 lhs, u16 rhs, i64 offset, u8 kind) {
+        for (u32 i = 0; i < self.relCount; i++) {
+            RelFact rf = (RelFact) ArrayList.get(self.rels, (bytes) i);
+            if (rf.lhsSlot == lhs && rf.rhsSlot == rhs && rf.offset == offset && rf.kind == kind) {
+                return;
+            }
+        }
+        if (self.relCount < DoctorLattice.MAX_RELS) {
+            DocState.storeRelAt(self, self.relCount, lhs, rhs, offset, kind);
+            self.relCount = self.relCount + 1;
+        }
+    }
+
+    /**
+     * Records a canonicalized sum inequality fact `slotA + slotB + offset (<|<=) arrSlot.len`.
+     *
+     * @param self    state handle
+     * @param slotA   first index slot
+     * @param slotB   second index slot
+     * @param arrSlot bounded slice/string slot
+     * @param offset  signed constant offset
+     * @param isLe    true for `<=`, false for `<`
+     */
+    fn addSumRel(self, u16 slotA, u16 slotB, u16 arrSlot, i64 offset, bool isLe) {
+        u16 a = slotA;
+        u16 b = slotB;
+        if (a > b) {
+            u16 tmp = a;
+            a = b;
+            b = tmp;
+        }
+        for (u32 i = 0; i < self.sumRelCount; i++) {
+            SumRelFact sf = (SumRelFact) ArrayList.get(self.sumRels, (bytes) i);
+            if (sf.slotA == a && sf.slotB == b && sf.arrSlot == arrSlot &&
+                sf.offset == offset && sf.isLe == isLe) {
+                return;
+            }
+        }
+        if (self.sumRelCount < DoctorLattice.MAX_SUM_RELS) {
+            DocState.storeSumRelAt(self, self.sumRelCount, a, b, arrSlot, offset, isLe);
+            self.sumRelCount = self.sumRelCount + 1;
+        }
+    }
+
+    private bool hasSumRelLtLenDirect(self, bytes slotA, bytes slotB, bytes arrIdx, i64 offset) {
+        bytes a = slotA;
+        bytes b = slotB;
+        if (a > b) {
+            bytes tmp = a;
+            a = b;
+            b = tmp;
+        }
+        for (u32 i = 0; i < self.sumRelCount; i++) {
+            SumRelFact sf = (SumRelFact) ArrayList.get(self.sumRels, (bytes) i);
+            if ((bytes) sf.slotA != a || (bytes) sf.slotB != b || (bytes) sf.arrSlot != arrIdx) {
+                continue;
+            }
+            if (!sf.isLe && offset <= sf.offset) {
+                return true;
+            }
+            if (sf.isLe && offset < sf.offset) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Queries whether `slotA + slotB + offset < arrIdx.len` is implied by sum
+     * and slot-ordering facts.
+     *
+     * @param self   state handle
+     * @param slotA  first index slot
+     * @param slotB  second index slot
+     * @param arrIdx bounded slice/string slot
+     * @param offset signed constant offset
+     * @return true when strictly bounded below `arrIdx.len`
+     */
+    bool hasSumRelLtLen(self, bytes slotA, bytes slotB, bytes arrIdx, i64 offset) {
+        if (DocState.hasSumRelLtLenDirect(self, slotA, slotB, arrIdx, offset)) {
+            return true;
+        }
+        for (u32 i = 0; i < self.relCount; i++) {
+            RelFact rf = (RelFact) ArrayList.get(self.rels, (bytes) i);
+            if ((bytes) rf.lhsSlot == slotB && rf.kind == DoctorLattice.REL_LT_SLOT) {
+                if (DocState.hasSumRelLtLenDirect(self, slotA, (bytes) rf.rhsSlot, arrIdx, offset - rf.offset - 1)) {
+                    return true;
+                }
+            }
+            if ((bytes) rf.lhsSlot == slotA && rf.kind == DoctorLattice.REL_LT_SLOT) {
+                if (DocState.hasSumRelLtLenDirect(self, (bytes) rf.rhsSlot, slotB, arrIdx, offset - rf.offset - 1)) {
+                    return true;
+                }
+            }
+            if ((bytes) rf.lhsSlot == slotB && rf.kind == DoctorLattice.REL_LE_SLOT) {
+                if (DocState.hasSumRelLtLenDirect(self, slotA, (bytes) rf.rhsSlot, arrIdx, offset - rf.offset)) {
+                    return true;
+                }
+            }
+            if ((bytes) rf.lhsSlot == slotA && rf.kind == DoctorLattice.REL_LE_SLOT) {
+                if (DocState.hasSumRelLtLenDirect(self, (bytes) rf.rhsSlot, slotB, arrIdx, offset - rf.offset)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Records `dstArrSlot.len >= srcArrSlot.len * scale`, keeping the strongest multiplier.
+     *
+     * @param self       state handle
+     * @param dstArrSlot destination slice/string slot
+     * @param srcArrSlot source slice/string slot
+     * @param scale      positive multiplier (`>= 1`)
+     */
+    fn addScaleRel(self, u16 dstArrSlot, u16 srcArrSlot, i64 scale) {
+        if (scale < 1) {
+            return;
+        }
+        for (u32 i = 0; i < self.scaleRelCount; i++) {
+            ScaleRelFact sf = (ScaleRelFact) ArrayList.get(self.scaleRels, (bytes) i);
+            if (sf.dstArrSlot == dstArrSlot && sf.srcArrSlot == srcArrSlot) {
+                if (scale > sf.scale) {
+                    sf.scale = scale;
+                }
+                return;
+            }
+        }
+        if (self.scaleRelCount < DoctorLattice.MAX_SCALE_RELS) {
+            DocState.storeScaleRelAt(self, self.scaleRelCount, dstArrSlot, srcArrSlot, scale);
+            self.scaleRelCount = self.scaleRelCount + 1;
+        }
+    }
+
+    /**
+     * Queries whether `dstArrSlot.len >= srcArrSlot.len * minScale` is known.
+     *
+     * @param self       state handle
+     * @param dstArrSlot destination slice/string slot
+     * @param srcArrSlot source slice/string slot
+     * @param minScale   minimum required scale
+     * @return true when implied
+     */
+    bool hasScaleRel(self, bytes dstArrSlot, bytes srcArrSlot, i64 minScale) {
+        for (u32 i = 0; i < self.scaleRelCount; i++) {
+            ScaleRelFact sf = (ScaleRelFact) ArrayList.get(self.scaleRels, (bytes) i);
+            if ((bytes) sf.dstArrSlot == dstArrSlot && (bytes) sf.srcArrSlot == srcArrSlot &&
+                sf.scale >= minScale) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Records or replaces an affine binding `slot == baseSlot * scale + offset`.
+     *
+     * @param self     state handle
+     * @param slot     target variable slot
+     * @param baseSlot base variable slot
+     * @param scale    positive multiplier (`>= 1`)
+     * @param offset   signed constant offset
+     */
+    fn addAffine(self, u16 slot, u16 baseSlot, i64 scale, i64 offset) {
+        if (scale < 1) {
+            return;
+        }
+        for (u32 i = 0; i < self.affineCount; i++) {
+            AffineFact af = (AffineFact) ArrayList.get(self.affines, (bytes) i);
+            if (af.slot == slot) {
+                af.baseSlot = baseSlot;
+                af.scale = scale;
+                af.offset = offset;
+                return;
+            }
+        }
+        if (self.affineCount < DoctorLattice.MAX_AFFINES) {
+            DocState.storeAffineAt(self, self.affineCount, slot, baseSlot, scale, offset);
+            self.affineCount = self.affineCount + 1;
+        }
+    }
+
+    /**
+     * Records a quotient-length relation `slot (<|<=) arrSlot.len / scale`.
+     *
+     * @param self     state handle
+     * @param slot     quotient bound slot
+     * @param arrSlot  backing slice/string slot
+     * @param scale    positive divisor (`>= 1`)
+     * @param strictLt true for strict `<`, false for `<=`
+     */
+    fn addDivLen(self, u16 slot, u16 arrSlot, i64 scale, bool strictLt) {
+        if (scale < 1) {
+            return;
+        }
+        for (u32 i = 0; i < self.divLenRelCount; i++) {
+            DivLenFact df = (DivLenFact) ArrayList.get(self.divLenRels, (bytes) i);
+            if (df.slot == slot && df.arrSlot == arrSlot && df.strictLt == strictLt) {
+                if (scale > df.scale) {
+                    df.scale = scale;
+                }
+                return;
+            }
+        }
+        if (self.divLenRelCount < DoctorLattice.MAX_DIV_LEN) {
+            DocState.storeDivLenAt(self, self.divLenRelCount, slot, arrSlot, scale, strictLt);
+            self.divLenRelCount = self.divLenRelCount + 1;
+        }
+    }
+
+    /**
+     * Removes all derived relational, sum, scale, affine, quotient, and non-zero
+     * facts referencing `slotIdx`.
+     *
+     * @param self    state handle
+     * @param slotIdx invalidated slot index
+     */
+    fn invalidateSlot(self, bytes slotIdx) {
+        s8(self.nonZero, slotIdx, 0);
+
+        u32 out = 0;
+        for (u32 i = 0; i < self.relCount; i++) {
+            RelFact rf = (RelFact) ArrayList.get(self.rels, (bytes) i);
+            if ((bytes) rf.lhsSlot == slotIdx || (bytes) rf.rhsSlot == slotIdx) {
+                continue;
+            }
+            if (out != i) {
+                RelFact dst = (RelFact) ArrayList.get(self.rels, (bytes) out);
+                RelFact.copyFrom(dst, rf);
+            }
+            out = out + 1;
+        }
+        self.relCount = out;
+
+        u32 sumOut = 0;
+        for (u32 i = 0; i < self.sumRelCount; i++) {
+            SumRelFact sf = (SumRelFact) ArrayList.get(self.sumRels, (bytes) i);
+            if ((bytes) sf.slotA == slotIdx || (bytes) sf.slotB == slotIdx || (bytes) sf.arrSlot == slotIdx) {
+                continue;
+            }
+            if (sumOut != i) {
+                SumRelFact dst = (SumRelFact) ArrayList.get(self.sumRels, (bytes) sumOut);
+                SumRelFact.copyFrom(dst, sf);
+            }
+            sumOut = sumOut + 1;
+        }
+        self.sumRelCount = sumOut;
+
+        u32 scOut = 0;
+        for (u32 i = 0; i < self.scaleRelCount; i++) {
+            ScaleRelFact sc = (ScaleRelFact) ArrayList.get(self.scaleRels, (bytes) i);
+            if ((bytes) sc.dstArrSlot == slotIdx || (bytes) sc.srcArrSlot == slotIdx) {
+                continue;
+            }
+            if (scOut != i) {
+                ScaleRelFact dst = (ScaleRelFact) ArrayList.get(self.scaleRels, (bytes) scOut);
+                ScaleRelFact.copyFrom(dst, sc);
+            }
+            scOut = scOut + 1;
+        }
+        self.scaleRelCount = scOut;
+
+        u32 afOut = 0;
+        for (u32 i = 0; i < self.affineCount; i++) {
+            AffineFact af = (AffineFact) ArrayList.get(self.affines, (bytes) i);
+            if ((bytes) af.slot == slotIdx || (bytes) af.baseSlot == slotIdx) {
+                continue;
+            }
+            if (afOut != i) {
+                AffineFact dst = (AffineFact) ArrayList.get(self.affines, (bytes) afOut);
+                AffineFact.copyFrom(dst, af);
+            }
+            afOut = afOut + 1;
+        }
+        self.affineCount = afOut;
+
+        u32 dvOut = 0;
+        for (u32 i = 0; i < self.divLenRelCount; i++) {
+            DivLenFact df = (DivLenFact) ArrayList.get(self.divLenRels, (bytes) i);
+            if ((bytes) df.slot == slotIdx || (bytes) df.arrSlot == slotIdx) {
+                continue;
+            }
+            if (dvOut != i) {
+                DivLenFact dst = (DivLenFact) ArrayList.get(self.divLenRels, (bytes) dvOut);
+                DivLenFact.copyFrom(dst, df);
+            }
+            dvOut = dvOut + 1;
+        }
+        self.divLenRelCount = dvOut;
+    }
+
+    private bool hasRelLeOrEqLen(self, bytes slotIdx, bytes arrIdx) {
+        for (u32 i = 0; i < self.relCount; i++) {
+            RelFact rf = (RelFact) ArrayList.get(self.rels, (bytes) i);
+            if ((bytes) rf.lhsSlot != slotIdx || (bytes) rf.rhsSlot != arrIdx) {
+                continue;
+            }
+            if (rf.kind == DoctorLattice.REL_EQ_LEN) {
+                return true;
+            }
+            if ((rf.kind == DoctorLattice.REL_LE_LEN || rf.kind == DoctorLattice.REL_LT_LEN) &&
+                rf.offset >= 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool hasRelLtLenDepth(self, bytes lhsIdx, bytes arrIdx, i64 offset, u32 depth) {
+        if (depth >= 4) {
+            return false;
+        }
+        for (u32 i = 0; i < self.relCount; i++) {
+            RelFact rf = (RelFact) ArrayList.get(self.rels, (bytes) i);
+            if ((bytes) rf.lhsSlot != lhsIdx) {
+                continue;
+            }
+            if ((bytes) rf.rhsSlot == arrIdx) {
+                if (rf.kind == DoctorLattice.REL_LT_LEN && offset <= rf.offset) {
+                    return true;
+                }
+                if (rf.kind == DoctorLattice.REL_LE_LEN && offset < rf.offset) {
+                    return true;
+                }
+                if (rf.kind == DoctorLattice.REL_EQ_LEN && offset < 0) {
+                    return true;
+                }
+            }
+            if (rf.kind == DoctorLattice.REL_LT_SLOT && offset <= rf.offset &&
+                DocState.hasRelLeOrEqLen(self, (bytes) rf.rhsSlot, arrIdx)) {
+                return true;
+            }
+            if (rf.kind == DoctorLattice.REL_LE_SLOT && offset < rf.offset &&
+                DocState.hasRelLeOrEqLen(self, (bytes) rf.rhsSlot, arrIdx)) {
+                return true;
+            }
+            if (rf.kind == DoctorLattice.REL_LT_LEN) {
+                for (u32 j = 0; j < self.relCount; j++) {
+                    RelFact rf2 = (RelFact) ArrayList.get(self.rels, (bytes) j);
+                    if (rf2.kind == DoctorLattice.REL_EQ_LEN &&
+                        (bytes) rf2.rhsSlot == (bytes) rf.rhsSlot &&
+                        DocState.hasRelLtLenDepth(self, (bytes) rf2.lhsSlot, arrIdx, offset - rf.offset - 1, depth + 1)) {
+                        return true;
+                    }
+                }
+            }
+            if (rf.kind == DoctorLattice.REL_LT_SLOT &&
+                DocState.hasRelLtLenDepth(self, (bytes) rf.rhsSlot, arrIdx, offset - rf.offset - 1, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Queries whether `lhsIdx + offset < arrIdx.len` is provable from relational facts.
+     *
+     * @param self   state handle
+     * @param lhsIdx index slot
+     * @param arrIdx slice/string slot
+     * @param offset signed constant offset
+     * @return true when strictly less than `arrIdx.len`
+     */
+    bool hasRelLtLen(self, bytes lhsIdx, bytes arrIdx, i64 offset) {
+        return DocState.hasRelLtLenDepth(self, lhsIdx, arrIdx, offset, 0);
+    }
+
+    /**
+     * Queries whether `lhsIdx + offset <= arrIdx.len` is provable from relational facts.
+     *
+     * @param self   state handle
+     * @param lhsIdx index slot
+     * @param arrIdx slice/string slot
+     * @param offset signed constant offset
+     * @return true when less than or equal to `arrIdx.len`
+     */
+    bool hasRelLeLen(self, bytes lhsIdx, bytes arrIdx, i64 offset) {
+        for (u32 i = 0; i < self.relCount; i++) {
+            RelFact rf = (RelFact) ArrayList.get(self.rels, (bytes) i);
+            if ((bytes) rf.lhsSlot != lhsIdx) {
+                continue;
+            }
+            if ((bytes) rf.rhsSlot == arrIdx) {
+                if ((rf.kind == DoctorLattice.REL_LT_LEN || rf.kind == DoctorLattice.REL_LE_LEN) &&
+                    offset <= rf.offset) {
+                    return true;
+                }
+                if (rf.kind == DoctorLattice.REL_EQ_LEN && offset <= 0) {
+                    return true;
+                }
+            }
+            if ((rf.kind == DoctorLattice.REL_LT_SLOT || rf.kind == DoctorLattice.REL_LE_SLOT) &&
+                offset <= rf.offset && DocState.hasRelLeOrEqLen(self, (bytes) rf.rhsSlot, arrIdx)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Queries whether `lhsIdx + offset <= rhsIdx` is provable from relational facts.
+     *
+     * @param self   state handle
+     * @param lhsIdx left-hand slot index
+     * @param rhsIdx right-hand slot index
+     * @param offset signed constant offset
+     * @return true when `lhsIdx + offset <= rhsIdx`
+     */
+    bool hasRelLeSlot(self, bytes lhsIdx, bytes rhsIdx, i64 offset) {
+        if (lhsIdx == rhsIdx && offset <= 0) {
+            return true;
+        }
+        for (u32 i = 0; i < self.relCount; i++) {
+            RelFact rf = (RelFact) ArrayList.get(self.rels, (bytes) i);
+            if ((bytes) rf.lhsSlot == lhsIdx && (bytes) rf.rhsSlot == rhsIdx) {
+                if ((rf.kind == DoctorLattice.REL_LT_SLOT || rf.kind == DoctorLattice.REL_LE_SLOT) &&
+                    offset <= rf.offset) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Queries whether `lhsIdx + offset < rhsIdx` is provable from relational facts.
+     *
+     * @param self   state handle
+     * @param lhsIdx left-hand slot index
+     * @param rhsIdx right-hand slot index
+     * @param offset signed constant offset
+     * @return true when `lhsIdx + offset < rhsIdx`
+     */
+    bool hasRelLtSlot(self, bytes lhsIdx, bytes rhsIdx, i64 offset) {
+        if (lhsIdx == rhsIdx && offset < 0) {
+            return true;
+        }
+        for (u32 i = 0; i < self.relCount; i++) {
+            RelFact rf = (RelFact) ArrayList.get(self.rels, (bytes) i);
+            if ((bytes) rf.lhsSlot == lhsIdx && (bytes) rf.rhsSlot == rhsIdx) {
+                if (rf.kind == DoctorLattice.REL_LT_SLOT && offset <= rf.offset) {
+                    return true;
+                }
+                if (rf.kind == DoctorLattice.REL_LE_SLOT && offset < rf.offset) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Releases all owned slices, interval lists, and fact pools idempotently.
+     *
+     * @param self state handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+
+        bytes nIv = ArrayList.len(self.ival);
+        for (bytes i = 0; i < nIv; i++) {
+            DocInterval x = (DocInterval) ArrayList.get(self.ival, i);
+            deconstruct(x);
+        }
+        ArrayList.close(self.ival);
+        deconstruct(self.ival);
+
+        bytes nSl = ArrayList.len(self.sliceLen);
+        for (bytes i = 0; i < nSl; i++) {
+            DocInterval x = (DocInterval) ArrayList.get(self.sliceLen, i);
+            deconstruct(x);
+        }
+        ArrayList.close(self.sliceLen);
+        deconstruct(self.sliceLen);
+
+        bytes nRs = ArrayList.len(self.rangeStart);
+        for (bytes i = 0; i < nRs; i++) {
+            DocInterval x = (DocInterval) ArrayList.get(self.rangeStart, i);
+            deconstruct(x);
+        }
+        ArrayList.close(self.rangeStart);
+        deconstruct(self.rangeStart);
+
+        bytes nRe = ArrayList.len(self.rangeEnd);
+        for (bytes i = 0; i < nRe; i++) {
+            DocInterval x = (DocInterval) ArrayList.get(self.rangeEnd, i);
+            deconstruct(x);
+        }
+        ArrayList.close(self.rangeEnd);
+        deconstruct(self.rangeEnd);
+
+        bytes nR = ArrayList.len(self.rels);
+        for (bytes i = 0; i < nR; i++) {
+            RelFact x = (RelFact) ArrayList.get(self.rels, i);
+            deconstruct(x);
+        }
+        ArrayList.close(self.rels);
+        deconstruct(self.rels);
+
+        bytes nSr = ArrayList.len(self.sumRels);
+        for (bytes i = 0; i < nSr; i++) {
+            SumRelFact x = (SumRelFact) ArrayList.get(self.sumRels, i);
+            deconstruct(x);
+        }
+        ArrayList.close(self.sumRels);
+        deconstruct(self.sumRels);
+
+        bytes nSc = ArrayList.len(self.scaleRels);
+        for (bytes i = 0; i < nSc; i++) {
+            ScaleRelFact x = (ScaleRelFact) ArrayList.get(self.scaleRels, i);
+            deconstruct(x);
+        }
+        ArrayList.close(self.scaleRels);
+        deconstruct(self.scaleRels);
+
+        bytes nAf = ArrayList.len(self.affines);
+        for (bytes i = 0; i < nAf; i++) {
+            AffineFact x = (AffineFact) ArrayList.get(self.affines, i);
+            deconstruct(x);
+        }
+        ArrayList.close(self.affines);
+        deconstruct(self.affines);
+
+        bytes nDv = ArrayList.len(self.divLenRels);
+        for (bytes i = 0; i < nDv; i++) {
+            DivLenFact x = (DivLenFact) ArrayList.get(self.divLenRels, i);
+            deconstruct(x);
+        }
+        ArrayList.close(self.divLenRels);
+        deconstruct(self.divLenRels);
+
+        deconstruct(self.live);
+        deconstruct(self.nullSt);
+        deconstruct(self.closeSt);
+        deconstruct(self.closeLine);
+        deconstruct(self.deconLine);
+        deconstruct(self.aliasBits);
+        deconstruct(self.mustAliasBits);
+        deconstruct(self.ownsHandle);
+        deconstruct(self.borrowsLocal);
+        deconstruct(self.unreadStore);
+        deconstruct(self.escaped);
+        deconstruct(self.paramModified);
+        deconstruct(self.nonZero);
+        deconstruct(self.burned);
+    }
+}

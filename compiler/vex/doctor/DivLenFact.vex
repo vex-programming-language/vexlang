@@ -1,0 +1,80 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.doctor
+
+/**
+ * Quotient-length relation recording `slot <= arrSlot.len / scale` (or `<` when
+ * `strictLt` is `true`), mirroring `VexDivLenFact` in
+ * `compiler/c23/doctor/doctor.h`.
+ *
+ * How it works: allows Doctor to prove `arr[i * scale + k]` (for `0 <= k < scale`)
+ * safe whenever `i < slot` (or `i <= slot` when `strictLt` is `true`).
+ *
+ * Memory, Ownership & `#hotcode`: scalar record owning zero heap buffers.
+ *
+ * Scope and Limitations:
+ * - Only positive divisors (`scale >= 1`) are tracked.
+ *
+ * Example:
+ * ```vex
+ * DivLenFact df = DivLenFact(1, 0, 4, true);
+ * deconstruct(df);
+ * ```
+ *
+ * @field slot     quotient upper-bound slot index
+ * @field arrSlot  backing slice/string slot index
+ * @field scale    positive divisor (`>= 1`)
+ * @field strictLt true for `slot < arrSlot.len / scale`, false for `<=`
+ */
+class DivLenFact {
+    struct {
+        u16 slot,
+        u16 arrSlot,
+        i64 scale,
+        bool strictLt
+    }
+
+    /**
+     * Constructs a quotient-length relation record.
+     *
+     * @param slot     quotient upper-bound slot index
+     * @param arrSlot  backing slice/string slot index
+     * @param scale    positive divisor (`>= 1`)
+     * @param strictLt true for strict `<`, false for `<=`
+     */
+    construct(u16 slot, u16 arrSlot, i64 scale, bool strictLt) {
+        self.slot = slot;
+        self.arrSlot = arrSlot;
+        self.scale = scale;
+        self.strictLt = strictLt;
+    }
+
+    /**
+     * Copies `src` into `self` in place without allocating.
+     *
+     * @param self destination fact
+     * @param src  source fact
+     */
+    fn copyFrom(self, DivLenFact src) {
+        self.slot = src.slot;
+        self.arrSlot = src.arrSlot;
+        self.scale = src.scale;
+        self.strictLt = src.strictLt;
+    }
+}

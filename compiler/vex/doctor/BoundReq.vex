@@ -1,0 +1,68 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.doctor
+
+/**
+ * Single hoisted `#bounded` caller precondition requirement, mirroring
+ * `VexBoundReq` in `compiler/c23/doctor/doctor.h`.
+ *
+ * How it works: records either a constant-length requirement
+ * `arg[arrParamIdx].len >= maxOffset` (`isConstIdx == true`, with
+ * `idxParamIdx == DoctorLattice.BOUND_CONST_IDX`) or an indexed requirement
+ * `arg[idxParamIdx] + maxOffset <= arg[arrParamIdx].len` (`isConstIdx == false`).
+ *
+ * Memory, Ownership & `#hotcode`: scalar record owning zero heap buffers.
+ *
+ * Scope and Limitations:
+ * - Parameter indices exclude `self` (`nonSelfParamIdx`).
+ *
+ * Example:
+ * ```vex
+ * BoundReq req = BoundReq(0, 1, 4, false);
+ * deconstruct(req);
+ * ```
+ *
+ * @field arrParamIdx 0-based non-`self` index of the `#bounded` slice/string parameter
+ * @field idxParamIdx 0-based non-`self` index parameter, or `BOUND_CONST_IDX`
+ * @field maxOffset   required minimum length or additive offset (`>= 1`)
+ * @field isConstIdx  true for constant-index accesses, false for parameter-relative
+ */
+class BoundReq {
+    struct {
+        u16 arrParamIdx,
+        u16 idxParamIdx,
+        i64 maxOffset,
+        bool isConstIdx
+    }
+
+    /**
+     * Constructs a `#bounded` caller precondition record.
+     *
+     * @param arrParamIdx non-`self` slice/string parameter index
+     * @param idxParamIdx non-`self` integer index parameter index, or `BOUND_CONST_IDX`
+     * @param maxOffset   required length or offset (`>= 1`)
+     * @param isConstIdx  true for constant index, false for parameter index
+     */
+    construct(u16 arrParamIdx, u16 idxParamIdx, i64 maxOffset, bool isConstIdx) {
+        self.arrParamIdx = arrParamIdx;
+        self.idxParamIdx = idxParamIdx;
+        self.maxOffset = maxOffset;
+        self.isConstIdx = isConstIdx;
+    }
+}

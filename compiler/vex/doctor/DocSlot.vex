@@ -1,0 +1,156 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.doctor
+
+/**
+ * Per-slot static metadata for one local variable, parameter, or `self` field
+ * tracked during Doctor analysis, mirroring `VexDocSlot` in
+ * `compiler/c23/doctor/doctor.h`.
+ *
+ * How it works: stores type classification flags (slice, string, float, handle,
+ * integer signedness/bounds, wrappers such as `maybe`/`sync`/`secure`/`transient`,
+ * closeable, `#bounded`, `#nonzero`, `#absolute`), declaration location, and
+ * non-`self` parameter ordinal.
+ *
+ * Memory, Ownership & `#hotcode`: holds only scalar fields and borrowed
+ * `string` references; zero child allocations.
+ *
+ * Scope and Limitations:
+ * - Mirrors `VexDocSlot` verbatim.
+ *
+ * Example:
+ * ```vex
+ * DocSlot sl = DocSlot("buf", "u8", true, false, false, false);
+ * deconstruct(sl);
+ * ```
+ *
+ * @field name            variable, parameter, or field name
+ * @field typeName        declared type spelling
+ * @field isSlice         true when typed as `T[]`
+ * @field isString        true when non-slice `string`
+ * @field isFloat         true for float, fixed, vector, or matrix types
+ * @field isSelfField     true for `self.field` slots
+ * @field isHandle        true for slice or struct-bearing class handle types
+ * @field isNotNull       true when `#notnull` is attached
+ * @field isNonZero       true when `#nonzero` is attached
+ * @field isAbsolute      true when `#absolute` is attached
+ * @field isBounded       true when `#bounded` is attached
+ * @field isFnVar         true for function-typed locals/parameters
+ * @field isInt           true when primitive integer bounds exist
+ * @field isUnsigned      true for unsigned integer types
+ * @field isLocalArray    true for non-slice local `array`/`Array`
+ * @field isMaybe         true for non-slice `maybe`/`Maybe`
+ * @field isSync          true for non-slice `sync`/`Sync`
+ * @field isOwnedAlloc    true for owned wrapper/array locals
+ * @field isCloseable     true for closeable non-slice local class types
+ * @field isSecure        true for non-slice `secure`/`Secure`
+ * @field isTransient     true for non-slice `transient`/`Transient`
+ * @field isParam         true for method parameter slots
+ * @field nonSelfParamIdx 0-based parameter ordinal excluding `self`
+ * @field declLine        1-based declaration source line
+ * @field declCol         1-based declaration source column
+ * @field typeLo            minimum representable integer value
+ * @field typeHi            maximum representable integer value
+ * @field declStmtId        1-based AstFile statement ID of owning var declaration
+ * @field hasOwningDecl     true when initialized directly by an owning allocation
+ * @field everEscaped       true if this slot or an alias ever escaped
+ * @field everReassigned    true if reassigned or shadowed by another declaration
+ * @field everDeconstructed true if manually deconstructed directly or via alias
+ */
+class DocSlot {
+    struct {
+        string name,
+        string typeName,
+        bool isSlice,
+        bool isString,
+        bool isFloat,
+        bool isSelfField,
+        bool isHandle,
+        bool isNotNull,
+        bool isNonZero,
+        bool isAbsolute,
+        bool isBounded,
+        bool isFnVar,
+        bool isInt,
+        bool isUnsigned,
+        bool isLocalArray,
+        bool isMaybe,
+        bool isSync,
+        bool isOwnedAlloc,
+        bool isCloseable,
+        bool isSecure,
+        bool isTransient,
+        bool isParam,
+        u16 nonSelfParamIdx,
+        u32 declLine,
+        u32 declCol,
+        i64 typeLo,
+        i64 typeHi,
+        u32 declStmtId,
+        bool hasOwningDecl,
+        bool everEscaped,
+        bool everReassigned,
+        bool everDeconstructed
+    }
+
+    /**
+     * Constructs a slot descriptor initialized with core identity and flags.
+     *
+     * @param name        slot identifier
+     * @param typeName    declared type spelling
+     * @param isSlice     true for slice types `T[]`
+     * @param isSelfField true for `self.field` slots
+     * @param isNotNull   true when `#notnull` applies
+     * @param isFnVar     true for function-typed slots
+     */
+    construct(string name, string typeName, bool isSlice, bool isSelfField, bool isNotNull, bool isFnVar) {
+        self.name = name;
+        self.typeName = typeName;
+        self.isSlice = isSlice;
+        self.isString = !isSlice && typeName == "string";
+        self.isFloat = false;
+        self.isSelfField = isSelfField;
+        self.isHandle = false;
+        self.isNotNull = isNotNull;
+        self.isNonZero = false;
+        self.isAbsolute = false;
+        self.isBounded = false;
+        self.isFnVar = isFnVar;
+        self.isInt = false;
+        self.isUnsigned = false;
+        self.isLocalArray = false;
+        self.isMaybe = false;
+        self.isSync = false;
+        self.isOwnedAlloc = false;
+        self.isCloseable = false;
+        self.isSecure = false;
+        self.isTransient = false;
+        self.isParam = false;
+        self.nonSelfParamIdx = 0;
+        self.declLine = 0;
+        self.declCol = 0;
+        self.typeLo = 0;
+        self.typeHi = 0;
+        self.declStmtId = 0;
+        self.hasOwningDecl = false;
+        self.everEscaped = false;
+        self.everReassigned = false;
+        self.everDeconstructed = false;
+    }
+}

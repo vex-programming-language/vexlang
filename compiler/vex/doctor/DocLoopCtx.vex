@@ -1,0 +1,63 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.doctor
+
+/**
+ * Active loop or switch target entry used by `CfgBuilder`, mirroring
+ * `VexDocLoopCtx` in `compiler/c23/doctor/doctor.h`.
+ *
+ * How it works: records destination block IDs for `continue` and `break`
+ * statements along with `isSwitch` so `continue` skips enclosing switches and
+ * `break` chooses `EDGE_SWITCH_BREAK` versus `EDGE_LOOP_BREAK`.
+ *
+ * Memory, Ownership & `#hotcode`: scalar record with zero heap allocations.
+ *
+ * Scope and Limitations:
+ * - Stored on `CfgBuilder`'s target stack while lowering nested statements.
+ *
+ * Example:
+ * ```vex
+ * DocLoopCtx ctx = DocLoopCtx(1, 3, false);
+ * deconstruct(ctx);
+ * ```
+ *
+ * @field continueTarget CFG block ID targeted by `continue`
+ * @field breakTarget    CFG block ID targeted by `break`
+ * @field isSwitch       true when this frame represents a `switch` statement
+ */
+class DocLoopCtx {
+    struct {
+        u32 continueTarget,
+        u32 breakTarget,
+        bool isSwitch
+    }
+
+    /**
+     * Constructs a loop or switch control-transfer target frame.
+     *
+     * @param continueTarget destination block ID for `continue`
+     * @param breakTarget    destination block ID for `break`
+     * @param isSwitch       true for `switch`, false for loops
+     */
+    construct(u32 continueTarget, u32 breakTarget, bool isSwitch) {
+        self.continueTarget = continueTarget;
+        self.breakTarget = breakTarget;
+        self.isSwitch = isSwitch;
+    }
+}
