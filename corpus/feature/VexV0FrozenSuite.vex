@@ -109,18 +109,18 @@ class VexV0FrozenSuite {
         bytes cpCount = UTF8.codePointCount("a\xc3\xa9z");
         deconstruct(ubuf);
 
-        vec2f v2a = vec2f(3.0, 4.0);
-        f32 v2len = Vec.length(v2a);
-        f32 v2dot = Vec.dot(v2a, vec2f(1.0, 0.0));
-        vec3f vx = vec3f(1.0, 0.0, 0.0);
-        vec3f vy = vec3f(0.0, 1.0, 0.0);
-        vec3f vz = Vec.cross(vx, vy);
-        f32 vdot = Vec.dot(vz, vec3f(0.0, 0.0, 1.0));
-        vec3f vnorm = Vec.normalize(vec3f(0.0, 5.0, 0.0));
-        mat4f mt = Mat.translate(10.0, 20.0, 30.0);
-        mat4f ms = Mat.scale(2.0, 2.0, 2.0);
-        mat4f mts = Mat.mul(mt, ms);
-        vec4f mp = Mat.mul(mts, vec4f(1.0, 2.0, 3.0, 1.0));
+        vec2<f32> v2a = vec2<f32>(3.0, 4.0);
+        f64 v2len = v2a.length();
+        f32 v2dot = v2a.dot(vec2<f32>(1.0, 0.0));
+        vec3<f32> vx = vec3<f32>(1.0, 0.0, 0.0);
+        vec3<f32> vy = vec3<f32>(0.0, 1.0, 0.0);
+        vec3<f32> vz = vx.cross(vy);
+        f32 vdot = vz.dot(vec3<f32>(0.0, 0.0, 1.0));
+        vec3<f32> vnorm = vec3<f32>(0.0, 5.0, 0.0).normalize();
+        mat4<f32> mt = Mat4.translate<f32>(10.0, 20.0, 30.0);
+        mat4<f32> ms = Mat4.scaling<f32>(2.0, 2.0, 2.0);
+        mat4<f32> mts = mt.mul(ms);
+        vec4<f32> mp = mts.mulVec(vec4<f32>(1.0, 2.0, 3.0, 1.0));
 
         utf8[] fsep = File.separator;
         utf8[] psep = File.pathSeparator;
@@ -147,7 +147,7 @@ class VexV0FrozenSuite {
         bool ttyFlag = Console.isTty();
         (fn) sideEffect(ttyFlag ? 1 : 0);
 
-        ArrayList<i32> nums = ArrayList(4);
+        ArrayList<i32> nums = ArrayList();
         ArrayList.add(nums, 10);
         ArrayList.add(nums, 20);
         ArrayList.add(nums, 30);

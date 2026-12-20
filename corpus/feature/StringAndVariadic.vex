@@ -26,7 +26,7 @@ class StringAndVariadic {
 
         string cat = String.concatenate("vex", "-", "lang", "!", "1.1");
         string joined = String.join(", ", "alpha", "beta", "gamma");
-        string[] parts = String.split("a:b:c", ':');
+        array<string> parts = String.split("a:b:c", ':');
         string trimmed = String.trim("  hello world \t\n");
         string up = String.toUpper("vex");
         string lo = String.toLower("VEX");

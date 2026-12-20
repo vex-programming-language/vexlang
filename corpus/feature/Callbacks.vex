@@ -6,7 +6,7 @@ class Callbacks {
     struct {
         fn() onDone,
         fn(...) anyCallback,
-        f32 fn(f32, f32, f32) clampFn
+        f32(f32, f32, f32) clampFn
     }
 
     construct() {

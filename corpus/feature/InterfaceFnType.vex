@@ -29,10 +29,10 @@ private class InterfaceFnType {
         u32 res = apply(runner, 21);
         deconstruct(runner);
 
-        ArrayList<i32> inner = ArrayList(2);
+        ArrayList<i32> inner = ArrayList();
         ArrayList.add(inner, 7);
         ArrayList.add(inner, 14);
-        ArrayList<ArrayList<i32>> outer = ArrayList(2);
+        ArrayList<ArrayList<i32>> outer = ArrayList();
         ArrayList.add(outer, inner);
         ArrayList<i32> fetched = ArrayList.get(outer, 0);
         i32 sum = ArrayList.get(fetched, 0) + ArrayList.get(fetched, 1);

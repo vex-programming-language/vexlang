@@ -53,11 +53,11 @@ class FnVarAndSplitLine {
         #intention("no-op stub")
         Counter(u32 n) whatever = {};
         Counter empty = whatever(7);
-        if (empty != null) {
+        if (empty) {
             return 1;
         }
 
-        string[] lines = String.splitLine("first\nsecond\r\nthird");
+        array<string> lines = String.splitLine("first\nsecond\r\nthird");
         if (lines.len < 3) {
             deconstruct(lines);
             return 2;

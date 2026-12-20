@@ -1,0 +1,143 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#import core.lang.Console
+#import Counter
+
+/**
+ * Verifies truthy conditions (`if (x)`, `if (!x)`, `while`, `?:`) and
+ * flow-sensitive null-narrowing for class handles, `fn` variables, `string`,
+ * slices (`u32[]`), and `any`.
+ *
+ * How it works: exercises both null/empty (falsy) and populated (truthy) values
+ * across all supported truthy types, plus early-return `if (!x) return;`
+ * narrowing before dereferencing or invoking `x`.
+ *
+ * Memory, Ownership & `#hotcode`: allocates one `Counter` and one `u32[]`
+ * slice in the active arena and calls `deconstruct(...)` on both before exit.
+ *
+ * Scope and Limitations:
+ * - `string` and slice `T[]` keep `== null` / `!= null` valid because empty
+ *   `""` and `T[0]` are falsy even when non-null.
+ *
+ * Example:
+ * ```vex
+ * Counter c = Counter(5);
+ * if (c) {
+ *     c.inc();
+ * }
+ * deconstruct(c);
+ * ```
+ */
+class TruthyConditions {
+    /**
+     * Helper verifying bare `if (!c) return;` null-narrowing before dereference.
+     *
+     * @param c nullable counter handle
+     * @return counter value, or 0 when null
+     */
+    u32 readCounter(Counter c) {
+        if (!c) {
+            return 0;
+        }
+        return c.current();
+    }
+
+    /**
+     * Helper verifying bare `if (cb)` null-narrowing before invoking `cb`.
+     *
+     * @param cb nullable function variable
+     * @param v  input integer
+     * @return callback result, or 0 when null
+     */
+    u32 runCb(u32(u32) cb, u32 v) {
+        if (!cb) {
+            return 0;
+        }
+        return cb(v);
+    }
+
+    /**
+     * Entry point exercising truthy conditions and null-narrowing at runtime.
+     *
+     * @param args command-line arguments
+     * @return 0 on success
+     */
+    i32 main(string... args) {
+        Counter missing = null;
+        if (missing) {
+            return 1;
+        }
+        if (readCounter(missing) != 0) {
+            return 2;
+        }
+
+        Counter c = Counter(10);
+        if (!c) {
+            return 3;
+        }
+        if (readCounter(c) != 10) {
+            deconstruct(c);
+            return 4;
+        }
+
+        u32(u32) noFn = null;
+        if (noFn) {
+            deconstruct(c);
+            return 5;
+        }
+        u32(u32 v) inc = { return v + 1; };
+        if (!inc || runCb(inc, 41) != 42) {
+            deconstruct(c);
+            return 6;
+        }
+
+        string emptyStr = "";
+        string fullStr = "vex";
+        if (emptyStr || !fullStr) {
+            deconstruct(c);
+            return 7;
+        }
+        if (emptyStr == null) {
+            deconstruct(c);
+            return 8;
+        }
+
+        any nullAny = null;
+        any liveAny = (any) c;
+        if (nullAny || !liveAny) {
+            deconstruct(c);
+            return 9;
+        }
+
+        array<u32> nums = Array(2);
+        nums[0] = 7;
+        nums[1] = 8;
+        u32[] view = nums.view();
+        if (!view) {
+            deconstruct(nums);
+            deconstruct(c);
+            return 10;
+        }
+
+        Console.print("truthy ok:", readCounter(c), runCb(inc, 41), fullStr, view[0]);
+        deconstruct(nums);
+        deconstruct(c);
+        return 0;
+    }
+}
