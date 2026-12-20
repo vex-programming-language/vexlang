@@ -241,7 +241,7 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         "platform_apple_silicon",
         "#platform_apple_silicon",
         ANNOT_PLATFORM_APPLE_SILICON,
-        ANNOT_TARGET_STMT,
+        ANNOT_TARGET_CLASS | ANNOT_TARGET_FIELD | ANNOT_TARGET_METHOD | ANNOT_TARGET_CTOR | ANNOT_TARGET_STMT,
         0u,
         0u,
         ANNOT_ROLE_PARSE
@@ -250,34 +250,16 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         "platform_apple_x86",
         "#platform_apple_x86",
         ANNOT_PLATFORM_APPLE_X86,
-        ANNOT_TARGET_STMT,
+        ANNOT_TARGET_CLASS | ANNOT_TARGET_FIELD | ANNOT_TARGET_METHOD | ANNOT_TARGET_CTOR | ANNOT_TARGET_STMT,
         0u,
         0u,
         ANNOT_ROLE_PARSE
     },
     {
-        "platform_win_arm",
-        "#platform_win_arm",
-        ANNOT_PLATFORM_WIN_ARM,
-        ANNOT_TARGET_STMT,
-        0u,
-        0u,
-        ANNOT_ROLE_PARSE
-    },
-    {
-        "platform_win_x86",
-        "#platform_win_x86",
-        ANNOT_PLATFORM_WIN_X86,
-        ANNOT_TARGET_STMT,
-        0u,
-        0u,
-        ANNOT_ROLE_PARSE
-    },
-    {
-        "platform_linux_x86",
-        "#platform_linux_x86",
-        ANNOT_PLATFORM_LINUX_X86,
-        ANNOT_TARGET_STMT,
+        "platform_linux",
+        "#platform_linux",
+        ANNOT_PLATFORM_LINUX,
+        ANNOT_TARGET_CLASS | ANNOT_TARGET_FIELD | ANNOT_TARGET_METHOD | ANNOT_TARGET_CTOR | ANNOT_TARGET_STMT,
         0u,
         0u,
         ANNOT_ROLE_PARSE
@@ -286,7 +268,52 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         "platform_linux_arm",
         "#platform_linux_arm",
         ANNOT_PLATFORM_LINUX_ARM,
-        ANNOT_TARGET_STMT,
+        ANNOT_TARGET_CLASS | ANNOT_TARGET_FIELD | ANNOT_TARGET_METHOD | ANNOT_TARGET_CTOR | ANNOT_TARGET_STMT,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE
+    },
+    {
+        "platform_linux_x86",
+        "#platform_linux_x86",
+        ANNOT_PLATFORM_LINUX_X86,
+        ANNOT_TARGET_CLASS | ANNOT_TARGET_FIELD | ANNOT_TARGET_METHOD | ANNOT_TARGET_CTOR | ANNOT_TARGET_STMT,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE
+    },
+    {
+        "platform_macos",
+        "#platform_macos",
+        ANNOT_PLATFORM_MACOS,
+        ANNOT_TARGET_CLASS | ANNOT_TARGET_FIELD | ANNOT_TARGET_METHOD | ANNOT_TARGET_CTOR | ANNOT_TARGET_STMT,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE
+    },
+    {
+        "platform_win_arm",
+        "#platform_win_arm",
+        ANNOT_PLATFORM_WIN_ARM,
+        ANNOT_TARGET_CLASS | ANNOT_TARGET_FIELD | ANNOT_TARGET_METHOD | ANNOT_TARGET_CTOR | ANNOT_TARGET_STMT,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE
+    },
+    {
+        "platform_win_x86",
+        "#platform_win_x86",
+        ANNOT_PLATFORM_WIN_X86,
+        ANNOT_TARGET_CLASS | ANNOT_TARGET_FIELD | ANNOT_TARGET_METHOD | ANNOT_TARGET_CTOR | ANNOT_TARGET_STMT,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE
+    },
+    {
+        "platform_windows",
+        "#platform_windows",
+        ANNOT_PLATFORM_WINDOWS,
+        ANNOT_TARGET_CLASS | ANNOT_TARGET_FIELD | ANNOT_TARGET_METHOD | ANNOT_TARGET_CTOR | ANNOT_TARGET_STMT,
         0u,
         0u,
         ANNOT_ROLE_PARSE
@@ -428,27 +455,6 @@ readonly PrimitiveRule PRIMITIVE_TABLE[] = {
     { "any",    "any",    "any",         "device void*",       "uint",   VEX_PRIM_RESERVED,                                                              0u,   8u,  8u,  0LL,                    0LL },
     { "void",   "void",   "void",        "void",               "void",   VEX_PRIM_RESERVED,                                                              0u,   0u,  1u,  0LL,                    0LL },
     { "fn",     "fn",     "fn",          "void",               "void",   VEX_PRIM_RESERVED,                                                              0u,   8u,  8u,  0LL,                    0LL },
-    { "vec2f",  "vec2f",  "VexVec2f",    "float2",             "vec2",   VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   8u,  8u,  0LL,                    0LL },
-    { "vec3f",  "vec3f",  "VexVec3f",    "float3",             "vec3",   VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   12u, 4u,  0LL,                    0LL },
-    { "vec4f",  "vec4f",  "VexVec4f",    "float4",             "vec4",   VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   16u, 16u, 0LL,                    0LL },
-    { "vec2d",  "vec2d",  "VexVec2d",    "float2",             "dvec2",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   16u, 8u,  0LL,                    0LL },
-    { "vec3d",  "vec3d",  "VexVec3d",    "float3",             "dvec3",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   24u, 8u,  0LL,                    0LL },
-    { "vec4d",  "vec4d",  "VexVec4d",    "float4",             "dvec4",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   32u, 16u, 0LL,                    0LL },
-    { "vec2i",  "vec2i",  "VexVec2i",    "int2",               "ivec2",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   8u,  8u,  0LL,                    0LL },
-    { "vec3i",  "vec3i",  "VexVec3i",    "int3",               "ivec3",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   12u, 4u,  0LL,                    0LL },
-    { "vec4i",  "vec4i",  "VexVec4i",    "int4",               "ivec4",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   16u, 16u, 0LL,                    0LL },
-    { "vec2u",  "vec2u",  "VexVec2u",    "uint2",              "uvec2",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   8u,  8u,  0LL,                    0LL },
-    { "vec3u",  "vec3u",  "VexVec3u",    "uint3",              "uvec3",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   12u, 4u,  0LL,                    0LL },
-    { "vec4u",  "vec4u",  "VexVec4u",    "uint4",              "uvec4",  VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                           0u,   16u, 16u, 0LL,                    0LL },
-    { "vec2q",  "vec2q",  "VexVec2q",    "long2",              "i64vec2", VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                          0u,   16u, 8u,  0LL,                    0LL },
-    { "vec3q",  "vec3q",  "VexVec3q",    "long3",              "i64vec3", VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                          0u,   24u, 8u,  0LL,                    0LL },
-    { "vec4q",  "vec4q",  "VexVec4q",    "long4",              "i64vec4", VEX_PRIM_VEC | VEX_PRIM_NON_NULLABLE,                                          0u,   32u, 16u, 0LL,                    0LL },
-    { "mat2f",  "mat2f",  "VexMat2f",    "float2x2",           "mat2",   VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE,                                           0u,   16u, 8u,  0LL,                    0LL },
-    { "mat3f",  "mat3f",  "VexMat3f",    "float3x3",           "mat3",   VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE,                                           0u,   36u, 4u,  0LL,                    0LL },
-    { "mat4f",  "mat4f",  "VexMat4f",    "float4x4",           "mat4",   VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE,                                           0u,   64u, 16u, 0LL,                    0LL },
-    { "mat2d",  "mat2d",  "VexMat2d",    "float2x2",           "dmat2",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE,                                           0u,   32u, 8u,  0LL,                    0LL },
-    { "mat3d",  "mat3d",  "VexMat3d",    "float3x3",           "dmat3",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE,                                           0u,   72u, 8u,  0LL,                    0LL },
-    { "mat4d",  "mat4d",  "VexMat4d",    "float4x4",           "dmat4",  VEX_PRIM_MAT | VEX_PRIM_NON_NULLABLE,                                           0u,   128u, 16u, 0LL,                   0LL },
     { "range",  "range",  "VexRange",    "long2",              "i64vec2", VEX_PRIM_RESERVED | VEX_PRIM_NON_NULLABLE,                                     128u, 16u,  8u,  0LL,                   0LL }
 };
 
@@ -765,6 +771,130 @@ bool Annotation_allowsTarget(AnnotationId id, u32 target)
 bool Annotation_is(VexStr name, AnnotationId id)
 {
     return Annotation_findId(name) == id;
+}
+
+static VexTarget g_vexActiveTarget = VEX_TARGET_HOST;
+
+VexTarget Annotation_hostTarget(void)
+{
+#if defined(__APPLE__) && defined(__aarch64__)
+    return VEX_TARGET_APPLE_SILICON;
+#elif defined(__APPLE__) && defined(__x86_64__)
+    return VEX_TARGET_APPLE_X86;
+#elif defined(_WIN32) && defined(_M_ARM64)
+    return VEX_TARGET_WIN_ARM;
+#elif defined(_WIN32)
+    return VEX_TARGET_WIN_X86;
+#elif defined(__linux__) && defined(__aarch64__)
+    return VEX_TARGET_LINUX_ARM;
+#elif defined(__linux__)
+    return VEX_TARGET_LINUX_X86;
+#else
+    return VEX_TARGET_HOST;
+#endif
+}
+
+VexTarget Annotation_getTarget(void)
+{
+    if (g_vexActiveTarget != VEX_TARGET_HOST) {
+        return g_vexActiveTarget;
+    }
+
+    return Annotation_hostTarget();
+}
+
+fn Annotation_setTarget(VexTarget target)
+{
+    g_vexActiveTarget = target;
+}
+
+bool Annotation_parseTarget(string spec, VexTarget *outVal)
+{
+    if (!spec || !outVal) {
+        return false;
+    }
+
+    if (strcmp(spec, "macos-arm64") == 0 || strcmp(spec, "macos-aarch64") == 0 ||
+        strcmp(spec, "apple-silicon") == 0 || strcmp(spec, "apple_silicon") == 0 ||
+        strcmp(spec, "darwin-arm64") == 0) {
+        *outVal = VEX_TARGET_APPLE_SILICON;
+        return true;
+    }
+
+    if (strcmp(spec, "macos-x86_64") == 0 || strcmp(spec, "macos-x64") == 0 ||
+        strcmp(spec, "apple-x86") == 0 || strcmp(spec, "apple_x86") == 0 ||
+        strcmp(spec, "darwin-x86_64") == 0) {
+        *outVal = VEX_TARGET_APPLE_X86;
+        return true;
+    }
+
+    if (strcmp(spec, "linux-arm64") == 0 || strcmp(spec, "linux-aarch64") == 0 ||
+        strcmp(spec, "linux-arm") == 0 || strcmp(spec, "linux_arm") == 0) {
+        *outVal = VEX_TARGET_LINUX_ARM;
+        return true;
+    }
+
+    if (strcmp(spec, "linux-x86_64") == 0 || strcmp(spec, "linux-x64") == 0 ||
+        strcmp(spec, "linux-x86") == 0 || strcmp(spec, "linux_x86") == 0) {
+        *outVal = VEX_TARGET_LINUX_X86;
+        return true;
+    }
+
+    if (strcmp(spec, "windows-arm64") == 0 || strcmp(spec, "windows-aarch64") == 0 ||
+        strcmp(spec, "win-arm64") == 0 || strcmp(spec, "win-arm") == 0 ||
+        strcmp(spec, "win_arm") == 0) {
+        *outVal = VEX_TARGET_WIN_ARM;
+        return true;
+    }
+
+    if (strcmp(spec, "windows-x86_64") == 0 || strcmp(spec, "windows-x64") == 0 ||
+        strcmp(spec, "win-x86_64") == 0 || strcmp(spec, "win-x64") == 0 ||
+        strcmp(spec, "win-x86") == 0 || strcmp(spec, "win_x86") == 0) {
+        *outVal = VEX_TARGET_WIN_X86;
+        return true;
+    }
+
+    return false;
+}
+
+bool Annotation_isPlatformAnnot(AnnotationId id)
+{
+    return id == ANNOT_PLATFORM_APPLE_SILICON ||
+           id == ANNOT_PLATFORM_APPLE_X86 ||
+           id == ANNOT_PLATFORM_LINUX ||
+           id == ANNOT_PLATFORM_LINUX_ARM ||
+           id == ANNOT_PLATFORM_LINUX_X86 ||
+           id == ANNOT_PLATFORM_MACOS ||
+           id == ANNOT_PLATFORM_WIN_ARM ||
+           id == ANNOT_PLATFORM_WIN_X86 ||
+           id == ANNOT_PLATFORM_WINDOWS;
+}
+
+bool Annotation_matchesActiveTarget(AnnotationId id)
+{
+    VexTarget cur = Annotation_getTarget();
+    switch (id) {
+        case ANNOT_PLATFORM_APPLE_SILICON:
+            return cur == VEX_TARGET_APPLE_SILICON;
+        case ANNOT_PLATFORM_APPLE_X86:
+            return cur == VEX_TARGET_APPLE_X86;
+        case ANNOT_PLATFORM_MACOS:
+            return cur == VEX_TARGET_APPLE_SILICON || cur == VEX_TARGET_APPLE_X86;
+        case ANNOT_PLATFORM_LINUX_ARM:
+            return cur == VEX_TARGET_LINUX_ARM;
+        case ANNOT_PLATFORM_LINUX_X86:
+            return cur == VEX_TARGET_LINUX_X86;
+        case ANNOT_PLATFORM_LINUX:
+            return cur == VEX_TARGET_LINUX_ARM || cur == VEX_TARGET_LINUX_X86;
+        case ANNOT_PLATFORM_WIN_ARM:
+            return cur == VEX_TARGET_WIN_ARM;
+        case ANNOT_PLATFORM_WIN_X86:
+            return cur == VEX_TARGET_WIN_X86;
+        case ANNOT_PLATFORM_WINDOWS:
+            return cur == VEX_TARGET_WIN_ARM || cur == VEX_TARGET_WIN_X86;
+        default:
+            return false;
+    }
 }
 
 readonly OperatorRule *Operator_matchLongest(string p, bytes remaining)

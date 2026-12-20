@@ -31,10 +31,13 @@ typedef enum AnnotationId {
     ANNOT_PACKED,
     ANNOT_PLATFORM_APPLE_SILICON,
     ANNOT_PLATFORM_APPLE_X86,
+    ANNOT_PLATFORM_LINUX,
     ANNOT_PLATFORM_LINUX_ARM,
     ANNOT_PLATFORM_LINUX_X86,
+    ANNOT_PLATFORM_MACOS,
     ANNOT_PLATFORM_WIN_ARM,
     ANNOT_PLATFORM_WIN_X86,
+    ANNOT_PLATFORM_WINDOWS,
     ANNOT_PRAGMA,
     ANNOT_PRIMITIVE,
     ANNOT_SCALAR,
@@ -135,5 +138,58 @@ bool Annotation_allowsTarget(AnnotationId id, u32 target);
  * @return true when name resolves to id
  */
 bool Annotation_is(VexStr name, AnnotationId id);
+
+/**
+ * Canonical compilation target OS/architecture identifiers for #platform_* gating.
+ */
+typedef enum VexTarget {
+    VEX_TARGET_HOST = 0,
+    VEX_TARGET_APPLE_SILICON,
+    VEX_TARGET_APPLE_X86,
+    VEX_TARGET_LINUX_ARM,
+    VEX_TARGET_LINUX_X86,
+    VEX_TARGET_WIN_ARM,
+    VEX_TARGET_WIN_X86
+} VexTarget;
+
+/**
+ * Returns the host machine's canonical VexTarget.
+ * @return host VexTarget
+ */
+VexTarget Annotation_hostTarget(void);
+
+/**
+ * Returns the currently active compilation VexTarget (host if not overridden).
+ * @return active VexTarget
+ */
+VexTarget Annotation_getTarget(void);
+
+/**
+ * Overrides the active compilation VexTarget (pass VEX_TARGET_HOST to reset).
+ * @param target target OS/arch
+ */
+fn Annotation_setTarget(VexTarget target);
+
+/**
+ * Parses a CLI --target string (e.g. "macos-arm64", "linux-x86_64", "windows-x86_64").
+ * @param spec   target triple/slug string
+ * @param outVal receives parsed VexTarget on success
+ * @return true when spec is recognized
+ */
+bool Annotation_parseTarget(string spec, VexTarget *outVal);
+
+/**
+ * Returns true when id is one of the 9 built-in #platform_* annotations.
+ * @param id canonical AnnotationId
+ * @return true when id is a platform gate annotation
+ */
+bool Annotation_isPlatformAnnot(AnnotationId id);
+
+/**
+ * Returns true when a #platform_* annotation matches the active compilation target.
+ * @param id canonical AnnotationId
+ * @return true when active target matches id
+ */
+bool Annotation_matchesActiveTarget(AnnotationId id);
 
 #endif
