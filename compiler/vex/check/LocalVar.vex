@@ -1,0 +1,201 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.check
+
+#import vex.structures.ArrayList
+
+/**
+ * Tracked local variable or parameter binding inside a method lifetime scope,
+ * mirroring `VexLocalVar` and `VexLiveState` in `compiler/c23/check/check.h`.
+ *
+ * How it works: stores binding identity, declared type and generic arguments,
+ * qualifier flags, compile-time liveness state (`LIVE_ALIVE` or
+ * `LIVE_DECONSTRUCTED`), nullability knowledge, function-variable signature
+ * lists, tagged-union variant narrowing, alias group ID, and line metadata.
+ *
+ * Memory, Ownership & `#hotcode`: owns its cloned `genericArgs`,
+ * `fnParamTypes`, and `fnParamSlices` lists so scope truncation never aliases
+ * or frees AST node lists. `close(self)` is idempotent via `closed`.
+ *
+ * Scope and Limitations:
+ * - Single-threaded checker record owned by `CheckScope`.
+ * - `LIVE_ALIVE` is `0` and `LIVE_DECONSTRUCTED` is `1`.
+ *
+ * Example:
+ * ```vex
+ * LocalVar lv = LocalVar("count", "u32", false, true, false, false, false, 1, 1, 10);
+ * LocalVar.close(lv);
+ * deconstruct(lv);
+ * ```
+ *
+ * @field LIVE_ALIVE         liveness constant for an active binding
+ * @field LIVE_DECONSTRUCTED liveness constant for a deconstructed binding
+ * @field name               variable or parameter identifier
+ * @field typeName           declared type spelling
+ * @field genericArgs        cloned generic type argument spellings
+ * @field isSlice            true when typed as `T[]`
+ * @field state              `LIVE_ALIVE` or `LIVE_DECONSTRUCTED`
+ * @field isFinal            true when `#final` is attached
+ * @field isAtomic           true when `atomic` qualifier is present
+ * @field isNullKnown        true when binding is provably `null`
+ * @field isNotNull          true when `#notnull` is attached
+ * @field isHandle           true when `#handle` is attached
+ * @field isFnVar            true for function-typed locals and parameters
+ * @field fnVariadic         true for variadic function-typed bindings
+ * @field isParam            true for method or lambda parameters
+ * @field wasRead            true once referenced on a read path
+ * @field fnReturnType       return type spelling for function-typed bindings
+ * @field fnParamTypes       cloned parameter type spellings for function-typed bindings
+ * @field fnParamSlices      cloned parameter slice flags for function-typed bindings
+ * @field paramVariant       narrowed tagged-union variant name when non-empty
+ * @field liveGroupId        alias group identifier shared across handle copies
+ * @field scopeDepth         lexical block depth where declared
+ * @field declLine           1-based declaration line
+ * @field deconLine          1-based line where deconstructed (`0` while alive)
+ * @field closed             idempotency guard for `close(self)`
+ */
+class LocalVar {
+    #final u8 LIVE_ALIVE = 0;
+    #final u8 LIVE_DECONSTRUCTED = 1;
+
+    struct {
+        string name,
+        string typeName,
+        ArrayList<string> genericArgs,
+        bool isSlice,
+        u8 state,
+        bool isFinal,
+        bool isAtomic,
+        bool isNullKnown,
+        bool isNotNull,
+        bool isHandle,
+        bool isFnVar,
+        bool fnVariadic,
+        bool isParam,
+        bool wasRead,
+        string fnReturnType,
+        ArrayList<string> fnParamTypes,
+        ArrayList<bool> fnParamSlices,
+        string paramVariant,
+        u32 liveGroupId,
+        u32 scopeDepth,
+        u32 declLine,
+        u32 deconLine,
+        bool closed
+    }
+
+    /**
+     * Constructs a live local variable record with empty cloned signature lists.
+     *
+     * @param name        variable or parameter identifier
+     * @param typeName    declared type spelling
+     * @param isSlice     true when typed as `T[]`
+     * @param isFinal     true when `#final` is attached
+     * @param isAtomic    true when `atomic` qualifier is present
+     * @param isNotNull   true when `#notnull` is attached
+     * @param isNullKnown true when provably initialized to `null`
+     * @param liveGroupId alias group identifier
+     * @param scopeDepth  lexical block depth
+     * @param declLine    1-based declaration line
+     */
+    construct(string name, string typeName, bool isSlice, bool isFinal, bool isAtomic, bool isNotNull, bool isNullKnown, u32 liveGroupId, u32 scopeDepth, u32 declLine) {
+        self.name = name;
+        self.typeName = typeName;
+        ArrayList<string> gargs = ArrayList();
+        ArrayList<string> fnpt = ArrayList();
+        ArrayList<bool> fnps = ArrayList();
+        self.genericArgs = gargs;
+        self.isSlice = isSlice;
+        self.state = LIVE_ALIVE;
+        self.isFinal = isFinal;
+        self.isAtomic = isAtomic;
+        self.isNullKnown = isNullKnown;
+        self.isNotNull = isNotNull;
+        self.isHandle = false;
+        self.isFnVar = false;
+        self.fnVariadic = false;
+        self.isParam = false;
+        self.wasRead = false;
+        self.fnReturnType = "";
+        self.fnParamTypes = fnpt;
+        self.fnParamSlices = fnps;
+        self.paramVariant = "";
+        self.liveGroupId = liveGroupId;
+        self.scopeDepth = scopeDepth;
+        self.declLine = declLine;
+        self.deconLine = 0;
+        self.closed = false;
+    }
+
+    /**
+     * Copies generic argument spellings into this binding's owned list.
+     *
+     * @param self local variable handle
+     * @param args source generic argument spellings
+     */
+    fn copyGenericArgs(self, ArrayList<string> args) {
+        ArrayList.clear(self.genericArgs);
+        bytes n = ArrayList.len(args);
+        for (bytes i = 0; i < n; i++) {
+            string g = (string) ArrayList.get(args, i);
+            ArrayList.add(self.genericArgs, g);
+        }
+    }
+
+    /**
+     * Copies function-variable parameter types and optional slice flags into owned lists.
+     *
+     * @param self   local variable handle
+     * @param types  parameter type spellings
+     * @param slices parameter slice flags (may be empty when omitted on params)
+     */
+    fn copyFnParams(self, ArrayList<string> types, ArrayList<bool> slices) {
+        ArrayList.clear(self.fnParamTypes);
+        ArrayList.clear(self.fnParamSlices);
+        bytes n = ArrayList.len(types);
+        bytes sn = ArrayList.len(slices);
+        for (bytes i = 0; i < n; i++) {
+            string t = (string) ArrayList.get(types, i);
+            ArrayList.add(self.fnParamTypes, t);
+            bool sl = false;
+            if (i < sn) {
+                sl = (bool) ArrayList.get(slices, i);
+            }
+            ArrayList.add(self.fnParamSlices, sl);
+        }
+    }
+
+    /**
+     * Releases all owned child lists idempotently.
+     *
+     * @param self local variable handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        ArrayList.close(self.genericArgs);
+        deconstruct(self.genericArgs);
+        ArrayList.close(self.fnParamTypes);
+        deconstruct(self.fnParamTypes);
+        ArrayList.close(self.fnParamSlices);
+        deconstruct(self.fnParamSlices);
+    }
+}

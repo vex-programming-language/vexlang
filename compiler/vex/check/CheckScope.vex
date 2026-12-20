@@ -1,0 +1,472 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.check
+
+#import compiler.vex.ast.AstFile
+#import compiler.vex.ast.AstMethod
+#import compiler.vex.check.LocalVar
+#import compiler.vex.diag.DiagBag
+#import compiler.vex.diag.DiagCatalog
+#import compiler.vex.diag.DiagSeverity
+#import compiler.vex.diag.SourceSpan
+#import compiler.vex.overseer.Overseer
+#import vex.structures.ArrayList
+
+/**
+ * Lexical scope stack and diagnostic helper used by the compile-time lifetime,
+ * qualifier, type, and control-flow checker, mirroring `VexScope` and
+ * `VexScope_*` in `compiler/c23/check/check.h` and `check_types.c`.
+ *
+ * How it works: maintains the dynamic stack of active `LocalVar` bindings,
+ * tracks deconstructed `self.<field>` entries, propagates enclosing local names
+ * into lambda child scopes via `outerLocalNames` (avoiding self-recursive
+ * struct references), and provides `errId`/`warnId`/`hintId`/`errRaw` helpers
+ * that write through the borrowed `DiagBag`.
+ *
+ * Memory, Ownership & `#hotcode`: borrows `overseer`, `diags`, `currentFile`,
+ * and `currentMethod`; owns `vars` (plus each `LocalVar`), `outerLocalNames`,
+ * `deconSelfFields`, and `deconSelfLines`. `close(self)` is idempotent via
+ * `closed`.
+ *
+ * Scope and Limitations:
+ * - Single-threaded checker scope active for one method or lambda body.
+ * - `findIdx` / `findInCurrentScopeIdx` return `-1` when absent.
+ *
+ * Example:
+ * ```vex
+ * CheckScope sc = CheckScope(ov, diags, 0, file, method, true, false, false);
+ * CheckScope.add(sc, "x", "i32", false, false, false, false, false, 0, 1);
+ * i32 idx = CheckScope.findIdx(sc, "x");
+ * CheckScope.close(sc);
+ * deconstruct(sc);
+ * ```
+ *
+ * @field overseer            borrowed whole-program `Overseer`
+ * @field diags               borrowed diagnostic bag
+ * @field currentFileIdx      index of `currentFile` in `overseer`
+ * @field currentFile         borrowed enclosing `AstFile`
+ * @field currentMethod       borrowed enclosing `AstMethod` (or synthetic lambda method)
+ * @field hasCurrentMethod    true when `currentMethod` is valid
+ * @field inHotcode           true inside `#hotcode` or `#discrete` scope
+ * @field inDiscrete          true inside `#discrete` GPU kernel scope
+ * @field inCallCallee        true while checking a call callee expression
+ * @field inIndexExpr         true while checking an index expression (`last` valid)
+ * @field expectUtf8ViewSlice true when initializing/assigning a `utf8[]` from a slice
+ * @field vars                active lexical binding stack
+ * @field outerLocalNames     enclosing local names across outer lambda scopes
+ * @field filename            cached source filename for diagnostics
+ * @field loopDepth           current nested loop depth
+ * @field switchDepth         current nested switch depth
+ * @field scopeDepth          current lexical block nesting depth
+ * @field nextGroupId         monotonic alias group counter (never `0`)
+ * @field deconSelfFields     names of deconstructed `self.<field>` slots
+ * @field deconSelfLines      line numbers aligned with `deconSelfFields`
+ * @field hadError            true once any error diagnostic is emitted in this scope
+ * @field closed              idempotency guard for `close(self)`
+ */
+class CheckScope {
+    struct {
+        Overseer overseer,
+        DiagBag diags,
+        i32 currentFileIdx,
+        AstFile currentFile,
+        AstMethod currentMethod,
+        bool hasCurrentMethod,
+        bool inHotcode,
+        bool inDiscrete,
+        bool inCallCallee,
+        bool inIndexExpr,
+        bool expectUtf8ViewSlice,
+        ArrayList<LocalVar> vars,
+        ArrayList<string> outerLocalNames,
+        string filename,
+        u32 loopDepth,
+        u32 switchDepth,
+        u32 scopeDepth,
+        u32 nextGroupId,
+        ArrayList<string> deconSelfFields,
+        ArrayList<u32> deconSelfLines,
+        bool hadError,
+        bool closed
+    }
+
+    /**
+     * Constructs a method or lambda checking scope.
+     *
+     * @param overseer         borrowed whole-program `Overseer`
+     * @param diags            borrowed diagnostic bag
+     * @param currentFileIdx   index of `currentFile` in `overseer`
+     * @param currentFile      borrowed enclosing `AstFile`
+     * @param currentMethod    borrowed enclosing `AstMethod`
+     * @param hasCurrentMethod true when `currentMethod` is meaningful
+     * @param inHotcode        true when checking `#hotcode` or `#discrete` code
+     * @param inDiscrete       true when checking `#discrete` kernel code
+     */
+    construct(Overseer overseer, DiagBag diags, i32 currentFileIdx, AstFile currentFile, AstMethod currentMethod, bool hasCurrentMethod, bool inHotcode, bool inDiscrete) {
+        self.overseer = overseer;
+        self.diags = diags;
+        self.currentFileIdx = currentFileIdx;
+        self.currentFile = currentFile;
+        self.currentMethod = currentMethod;
+        self.hasCurrentMethod = hasCurrentMethod;
+        self.inHotcode = inHotcode;
+        self.inDiscrete = inDiscrete;
+        self.inCallCallee = false;
+        self.inIndexExpr = false;
+        self.expectUtf8ViewSlice = false;
+        ArrayList<LocalVar> vs = ArrayList();
+        ArrayList<string> on = ArrayList();
+        ArrayList<string> dsf = ArrayList();
+        ArrayList<u32> dsl = ArrayList();
+        self.vars = vs;
+        self.outerLocalNames = on;
+        self.filename = currentFile.filename;
+        self.loopDepth = 0;
+        self.switchDepth = 0;
+        self.scopeDepth = 0;
+        self.nextGroupId = 1;
+        self.deconSelfFields = dsf;
+        self.deconSelfLines = dsl;
+        self.hadError = false;
+        self.closed = false;
+    }
+
+    /**
+     * Creates a child scope for checking a lambda body, recording all enclosing
+     * local names for capture rejection.
+     *
+     * @param self      enclosing method or lambda scope
+     * @param lamMethod synthetic `AstMethod` representing the lambda signature
+     * @return newly allocated child `CheckScope` (caller must close and deconstruct)
+     */
+    CheckScope childLambdaScope(self, AstMethod lamMethod) {
+        CheckScope child = CheckScope(self.overseer, self.diags, self.currentFileIdx, self.currentFile, lamMethod, true, self.inHotcode, self.inDiscrete);
+        child.nextGroupId = self.nextGroupId;
+        bytes oc = ArrayList.len(self.outerLocalNames);
+        for (bytes i = 0; i < oc; i++) {
+            string nm = (string) ArrayList.get(self.outerLocalNames, i);
+            ArrayList.add(child.outerLocalNames, nm);
+        }
+        bytes vc = ArrayList.len(self.vars);
+        for (bytes i = 0; i < vc; i++) {
+            LocalVar lv = (LocalVar) ArrayList.get(self.vars, i);
+            ArrayList.add(child.outerLocalNames, lv.name);
+        }
+        return child;
+    }
+
+    /**
+     * Reports whether `name` refers to a local binding in any enclosing outer scope.
+     *
+     * @param self scope handle
+     * @param name identifier to query
+     * @return true when `name` is captured from an enclosing scope
+     */
+    bool isOuterLocal(self, string name) {
+        bytes n = ArrayList.len(self.outerLocalNames);
+        for (bytes i = 0; i < n; i++) {
+            string nm = (string) ArrayList.get(self.outerLocalNames, i);
+            if (nm == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Allocates the next non-zero alias group identifier.
+     *
+     * @param self scope handle
+     * @return monotonic non-zero group identifier
+     */
+    u32 nextGroup(self) {
+        self.nextGroupId = self.nextGroupId + 1;
+        if (self.nextGroupId == 0) {
+            self.nextGroupId = 1;
+        }
+        return self.nextGroupId;
+    }
+
+    /**
+     * Returns the number of currently active bindings in `self.vars`.
+     *
+     * @param self scope handle
+     * @return active binding count
+     */
+    bytes count(self) {
+        return ArrayList.len(self.vars);
+    }
+
+    /**
+     * Returns the binding at 0-based index `idx` in `self.vars`.
+     *
+     * @param self scope handle
+     * @param idx  0-based binding index
+     * @return stored `LocalVar` handle
+     */
+    LocalVar varAt(self, bytes idx) {
+        return (LocalVar) ArrayList.get(self.vars, idx);
+    }
+
+    /**
+     * Returns the index of the innermost binding named `name`, or `-1`.
+     *
+     * @param self scope handle
+     * @param name identifier to locate
+     * @return 0-based index into `self.vars`, or `-1` when absent
+     */
+    i32 findIdx(self, string name) {
+        bytes n = ArrayList.len(self.vars);
+        for (bytes i = n; i > 0; i--) {
+            LocalVar v = (LocalVar) ArrayList.get(self.vars, i - 1);
+            if (v.name == name) {
+                return (i32) ((i - 1) & 0x7FFFFFFF);
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Returns the index of a binding named `name` declared at the current
+     * `scopeDepth`, or `-1`.
+     *
+     * @param self scope handle
+     * @param name identifier to locate
+     * @return 0-based index into `self.vars`, or `-1` when absent
+     */
+    i32 findInCurrentScopeIdx(self, string name) {
+        bytes n = ArrayList.len(self.vars);
+        for (bytes i = n; i > 0; i--) {
+            LocalVar v = (LocalVar) ArrayList.get(self.vars, i - 1);
+            if (v.scopeDepth < self.scopeDepth) {
+                break;
+            }
+            if (v.name == name) {
+                return (i32) ((i - 1) & 0x7FFFFFFF);
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Pushes a new binding onto the lexical scope stack.
+     *
+     * @param self        scope handle
+     * @param name        variable or parameter identifier
+     * @param typeName    declared type spelling
+     * @param isSlice     true when typed as `T[]`
+     * @param isFinal     true when `#final` is attached
+     * @param isAtomic    true when `atomic` qualifier is present
+     * @param isNotNull   true when `#notnull` is attached
+     * @param isNullKnown true when provably `null`
+     * @param groupId     existing alias group ID, or `0` to allocate a new one
+     * @param line        1-based declaration line
+     * @return newly pushed `LocalVar` handle
+     */
+    LocalVar add(self, string name, string typeName, bool isSlice, bool isFinal, bool isAtomic, bool isNotNull, bool isNullKnown, u32 groupId, u32 line) {
+        u32 gid = groupId > 0 ? groupId : self.nextGroup();
+        LocalVar entry = LocalVar(name, typeName, isSlice, isFinal, isAtomic, isNotNull, isNullKnown, gid, self.scopeDepth, line);
+        ArrayList.add(self.vars, entry);
+        return entry;
+    }
+
+    /**
+     * Pops and releases bindings above `savedCount`.
+     *
+     * @param self       scope handle
+     * @param savedCount target binding count to restore
+     */
+    fn truncate(self, bytes savedCount) {
+        while (ArrayList.len(self.vars) > savedCount) {
+            LocalVar v = (LocalVar) ArrayList.pop(self.vars);
+            LocalVar.close(v);
+            deconstruct(v);
+        }
+    }
+
+    /**
+     * Marks every active binding belonging to `groupId` as deconstructed.
+     *
+     * @param self    scope handle
+     * @param groupId alias group identifier to invalidate
+     * @param line    1-based line of the `deconstruct` statement
+     */
+    fn markGroupDeconstructed(self, u32 groupId, u32 line) {
+        bytes n = ArrayList.len(self.vars);
+        for (bytes i = 0; i < n; i++) {
+            LocalVar v = (LocalVar) ArrayList.get(self.vars, i);
+            if (v.liveGroupId == groupId) {
+                v.state = LocalVar.LIVE_DECONSTRUCTED;
+                v.deconLine = line;
+            }
+        }
+    }
+
+    /**
+     * Returns the line where `self.<field>` was deconstructed, or `0` if live.
+     *
+     * @param self  scope handle
+     * @param field field identifier on `self`
+     * @return 1-based deconstruction line, or `0` when still alive
+     */
+    u32 findSelfFieldDecon(self, string field) {
+        bytes n = ArrayList.len(self.deconSelfFields);
+        bytes ln = ArrayList.len(self.deconSelfLines);
+        for (bytes i = 0; i < n && i < ln; i++) {
+            string f = (string) ArrayList.get(self.deconSelfFields, i);
+            if (f == field) {
+                return (u32) ArrayList.get(self.deconSelfLines, i);
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Records `self.<field>` as deconstructed at `line`.
+     *
+     * @param self  scope handle
+     * @param field field identifier on `self`
+     * @param line  1-based deconstruction line
+     */
+    fn markSelfFieldDecon(self, string field, u32 line) {
+        bytes n = ArrayList.len(self.deconSelfFields);
+        bytes ln = ArrayList.len(self.deconSelfLines);
+        for (bytes i = 0; i < n && i < ln; i++) {
+            string f = (string) ArrayList.get(self.deconSelfFields, i);
+            if (f == field) {
+                ArrayList.set(self.deconSelfLines, i, line);
+                return;
+            }
+        }
+        ArrayList.add(self.deconSelfFields, field);
+        ArrayList.add(self.deconSelfLines, line);
+    }
+
+    /**
+     * Clears any deconstructed record for `self.<field>` upon reassignment.
+     *
+     * @param self  scope handle
+     * @param field field identifier on `self`
+     */
+    fn clearSelfFieldDecon(self, string field) {
+        bytes n = ArrayList.len(self.deconSelfFields);
+        bytes ln = ArrayList.len(self.deconSelfLines);
+        if (n == 0 || ln == 0) {
+            return;
+        }
+        for (bytes i = 0; i < n && i < ln; i++) {
+            string f = (string) ArrayList.get(self.deconSelfFields, i);
+            if (f == field) {
+                bytes last = n - 1;
+                if (i < last && last < ln) {
+                    string lf = (string) ArrayList.get(self.deconSelfFields, last);
+                    u32 ll = (u32) ArrayList.get(self.deconSelfLines, last);
+                    ArrayList.set(self.deconSelfFields, i, lf);
+                    ArrayList.set(self.deconSelfLines, i, ll);
+                }
+                (fn) ArrayList.pop(self.deconSelfFields);
+                (fn) ArrayList.pop(self.deconSelfLines);
+                return;
+            }
+        }
+    }
+
+    /**
+     * Emits a catalog error diagnostic and marks `self.hadError = true`.
+     *
+     * @param self   scope handle
+     * @param diagId `DiagCatalog.DIAG_*` constant
+     * @param line   1-based source line
+     * @param col    1-based source column
+     * @param msg    formatted diagnostic message
+     */
+    fn errId(self, u32 diagId, u32 line, u32 col, string msg) {
+        SourceSpan sp = SourceSpan.fromPoint(self.filename, line, col, DiagCatalog.lookupLocMode(diagId));
+        DiagBag.emitById(self.diags, diagId, sp, msg);
+        deconstruct(sp);
+        self.hadError = true;
+    }
+
+    /**
+     * Emits a catalog warning diagnostic without setting `hadError`.
+     *
+     * @param self   scope handle
+     * @param diagId `DiagCatalog.DIAG_*` constant
+     * @param line   1-based source line
+     * @param col    1-based source column
+     * @param msg    formatted diagnostic message
+     */
+    fn warnId(self, u32 diagId, u32 line, u32 col, string msg) {
+        SourceSpan sp = SourceSpan.fromPoint(self.filename, line, col, DiagCatalog.lookupLocMode(diagId));
+        DiagBag.emitById(self.diags, diagId, sp, msg);
+        deconstruct(sp);
+    }
+
+    /**
+     * Emits a catalog hint diagnostic without setting `hadError`.
+     *
+     * @param self   scope handle
+     * @param diagId `DiagCatalog.DIAG_*` constant
+     * @param line   1-based source line
+     * @param col    1-based source column
+     * @param msg    formatted diagnostic message
+     */
+    fn hintId(self, u32 diagId, u32 line, u32 col, string msg) {
+        SourceSpan sp = SourceSpan.fromPoint(self.filename, line, col, DiagCatalog.lookupLocMode(diagId));
+        DiagBag.emitById(self.diags, diagId, sp, msg);
+        deconstruct(sp);
+    }
+
+    /**
+     * Emits a raw error diagnostic with explicit code and sets `self.hadError = true`.
+     *
+     * @param self scope handle
+     * @param code short diagnostic code (for example `"BIT-VIEW"`)
+     * @param line 1-based source line
+     * @param col  1-based source column
+     * @param msg  formatted message text
+     */
+    fn errRaw(self, string code, u32 line, u32 col, string msg) {
+        SourceSpan sp = SourceSpan.fromPoint(self.filename, line, col, DiagSeverity.LOC_FILE_LINE_COL);
+        DiagBag.error(self.diags, code, "error", sp, msg);
+        deconstruct(sp);
+        self.hadError = true;
+    }
+
+    /**
+     * Releases all owned binding records and scratch lists idempotently.
+     *
+     * @param self scope handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        self.truncate(0);
+        ArrayList.close(self.vars);
+        deconstruct(self.vars);
+        ArrayList.close(self.outerLocalNames);
+        deconstruct(self.outerLocalNames);
+        ArrayList.close(self.deconSelfFields);
+        deconstruct(self.deconSelfFields);
+        ArrayList.close(self.deconSelfLines);
+        deconstruct(self.deconSelfLines);
+    }
+}
