@@ -1,0 +1,259 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.base
+
+#import vex.lang.UTF8
+
+/**
+ * Bounds-checked little-endian binary reader over a borrowed `u8[]` slice.
+ *
+ * How it works: maintains a read cursor `pos`, cached total length `len`, and
+ * sticky `hadError` flag. Every read checks remaining bytes using
+ * overflow-safe subtraction (`self.len - self.pos`), sets `hadError = true` on
+ * truncation, and returns a zero/empty sentinel without crashing.
+ *
+ * Memory, Ownership & `#hotcode`: borrows `data` without owning or freeing it.
+ * All numeric reads, `match4`, `skip`, and `readBytes` perform zero
+ * allocations and are `#hotcode`-safe. `readLenPrefixedStr` allocates a
+ * temporary `utf8[]` buffer, converts it via `UTF8.toString`, and returns an
+ * arena-backed `string`.
+ *
+ * Scope and Limitations:
+ * - Little-endian decoding only.
+ * - `readBytes` returns a borrowed sub-slice of `data`; do not `deconstruct` it
+ *   independently.
+ * - On `hadError`, callers should abort decoding the current record.
+ *
+ * Example:
+ * ```vex
+ * u8[] raw = Array(4);
+ * BinReader r = BinReader(raw);
+ * u32 v = r.readU32();
+ * bool ok = !r.hadError && v == 0;
+ * deconstruct(r);
+ * deconstruct(raw);
+ * ```
+ *
+ * @field data     borrowed source byte slice
+ * @field pos      current read cursor in bytes
+ * @field len      total length of `data`
+ * @field hadError sticky error flag set when any read overflows bounds
+ * @see compiler.vex.base.BinWriter
+ */
+class BinReader {
+    struct {
+        u8[] data,
+        bytes pos,
+        bytes len,
+        bool hadError
+    }
+
+    /**
+     * Constructs a reader positioned at byte 0 of `data`.
+     *
+     * @param data borrowed byte slice to read from
+     */
+    construct(u8[] data) {
+        self.data = data;
+        self.pos = 0;
+        self.len = data.len;
+        self.hadError = false;
+    }
+
+    /**
+     * Returns the number of unread bytes remaining from `pos` to `len`.
+     *
+     * @param self reader instance
+     * @return unread byte count
+     */
+    bytes remaining(self) {
+        if (self.pos >= self.len) {
+            return 0;
+        }
+        return self.len - self.pos;
+    }
+
+    /**
+     * Reads one unsigned byte and advances `pos` by 1.
+     *
+     * @param self reader instance
+     * @return byte value, or `0` (with `hadError = true`) on EOF
+     */
+    u8 readU8(self) {
+        if (self.pos >= self.len || self.pos >= self.data.len) {
+            self.hadError = true;
+            return 0;
+        }
+        u8 b = self.data[self.pos];
+        self.pos = self.pos + 1;
+        return b;
+    }
+
+    /**
+     * Reads a little-endian unsigned 16-bit integer and advances `pos` by 2.
+     *
+     * @param self reader instance
+     * @return decoded 16-bit value, or `0` (with `hadError = true`) on EOF
+     */
+    u16 readU16(self) {
+        if (self.remaining() < 2) {
+            self.hadError = true;
+            return 0;
+        }
+        u16 b0 = (u16) self.readU8();
+        u16 b1 = (u16) self.readU8();
+        return b0 | (b1 << 8);
+    }
+
+    /**
+     * Reads a little-endian unsigned 32-bit integer and advances `pos` by 4.
+     *
+     * @param self reader instance
+     * @return decoded 32-bit value, or `0` (with `hadError = true`) on EOF
+     */
+    u32 readU32(self) {
+        if (self.remaining() < 4) {
+            self.hadError = true;
+            return 0;
+        }
+        u32 b0 = (u32) self.readU8();
+        u32 b1 = (u32) self.readU8();
+        u32 b2 = (u32) self.readU8();
+        u32 b3 = (u32) self.readU8();
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+
+    /**
+     * Reads a little-endian unsigned 64-bit integer and advances `pos` by 8.
+     *
+     * @param self reader instance
+     * @return decoded 64-bit value, or `0` (with `hadError = true`) on EOF
+     */
+    u64 readU64(self) {
+        if (self.remaining() < 8) {
+            self.hadError = true;
+            return 0;
+        }
+        u64 lo = (u64) self.readU32();
+        u64 hi = (u64) self.readU32();
+        return lo | (hi << 32);
+    }
+
+    /**
+     * Reads a little-endian signed 64-bit integer and advances `pos` by 8.
+     *
+     * @param self reader instance
+     * @return decoded signed 64-bit value, or `0` (with `hadError = true`) on EOF
+     */
+    i64 readI64(self) {
+        return (i64) self.readU64();
+    }
+
+    /**
+     * Returns a borrowed sub-slice of `n` bytes and advances `pos` by `n`.
+     *
+     * @param self reader instance
+     * @param n    byte count to read
+     * @return borrowed slice of length `n`, or empty slice on truncation
+     */
+    u8[] readBytes(self, bytes n) {
+        if (self.remaining() < n) {
+            self.hadError = true;
+            return {};
+        }
+        bytes start = self.pos;
+        bytes end = start + n;
+        if (end < start || end > self.data.len) {
+            self.hadError = true;
+            return {};
+        }
+        self.pos = end;
+        return self.data[start, end];
+    }
+
+    /**
+     * Reads a `u32` byte length followed by that many UTF-8 bytes as a `string`.
+     *
+     * @param self reader instance
+     * @return decoded string, or `""` (with `hadError = true`) on truncation
+     */
+    string readLenPrefixedStr(self) {
+        bytes slen = (bytes) self.readU32();
+        if (self.hadError) {
+            return "";
+        }
+        if (self.remaining() < slen) {
+            self.hadError = true;
+            return "";
+        }
+        if (slen == 0) {
+            return "";
+        }
+        array<utf8> buf = Array(slen);
+        for (bytes i = 0; i < slen && i < buf.len; i++) {
+            buf[i] = (utf8) self.readU8();
+        }
+        string out = UTF8.toString(buf);
+        deconstruct(buf);
+        return out;
+    }
+
+    /**
+     * Checks whether the next four bytes equal `(c0, c1, c2, c3)` and advances
+     * `pos` by 4 when they match.
+     *
+     * @param self reader instance
+     * @param c0   expected byte at `pos + 0`
+     * @param c1   expected byte at `pos + 1`
+     * @param c2   expected byte at `pos + 2`
+     * @param c3   expected byte at `pos + 3`
+     * @return `true` when all four bytes match (cursor advanced by 4)
+     */
+    bool match4(self, u8 c0, u8 c1, u8 c2, u8 c3) {
+        if (self.remaining() < 4) {
+            return false;
+        }
+        bytes p = self.pos;
+        if (p + 3 >= self.data.len) {
+            return false;
+        }
+        if (self.data[p] == c0 && self.data[p + 1] == c1 &&
+            self.data[p + 2] == c2 && self.data[p + 3] == c3) {
+            self.pos = p + 4;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Advances `pos` by `n` bytes if enough bytes remain.
+     *
+     * @param self reader instance
+     * @param n    byte count to skip
+     * @return `true` when skipped, `false` (with `hadError = true`) on truncation
+     */
+    bool skip(self, bytes n) {
+        if (self.remaining() < n) {
+            self.hadError = true;
+            return false;
+        }
+        self.pos = self.pos + n;
+        return true;
+    }
+}

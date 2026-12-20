@@ -1,0 +1,160 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.base
+
+/**
+ * Deterministic 64-bit and 32-bit FNV-1a and SplitMix64 hash helpers matching
+ * the C23 Vex compiler (`VexEmit_classTag`, `VexEmit_typeId64`, enum variant
+ * hashes) and `core.re.Hash`.
+ *
+ * How it works: implements FNV-1a in 64-bit (`0xCBF29CE484222325`,
+ * `0x100000001B3`) and 32-bit (`2166136261`, `16777619`) variants plus the
+ * SplitMix64 bijective finalizer. `classTag` mirrors C23 `VexEmit_classTag`
+ * exactly by accumulating the 32-bit FNV-1a constants in 64-bit arithmetic,
+ * folding `(h ^ (h >> 16)) & 0xFFFF`, and bumping tags below `0x0100`.
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`).
+ * Zero allocations; `#hotcode`-safe.
+ *
+ * Scope and Limitations:
+ * - Non-cryptographic only; never use for passwords, MACs, or signatures.
+ * - Hashes raw UTF-8 byte sequences with no Unicode normalization.
+ *
+ * Example:
+ * ```vex
+ * u64 h64 = FnvHash.fnv1a64("vexlang");
+ * u32 h32 = FnvHash.fnv1a32("Color.Red");
+ * u64 tag = FnvHash.classTag("StrView");
+ * u64 tid = FnvHash.typeId64("StrView");
+ * ```
+ *
+ * @see vex.re.Hash
+ */
+class FnvHash {
+    #final u64 FNV64_OFFSET = 0xCBF29CE484222325;
+    #final u64 FNV64_PRIME = 0x100000001B3;
+    #final u32 FNV32_OFFSET = 2166136261;
+    #final u32 FNV32_PRIME = 16777619;
+    #final u64 TYPE_ID_HIGH_BIT = 0x8000000000000000;
+
+    /**
+     * Folds a single byte into a running 64-bit FNV-1a state.
+     *
+     * @param h running 64-bit hash state
+     * @param b next input byte
+     * @return updated 64-bit FNV-1a state
+     */
+    u64 fnv1a64Update(u64 h, u8 b) {
+        return (h ^ (u64) b) * FNV64_PRIME;
+    }
+
+    /**
+     * Folds a single byte into a running 32-bit FNV-1a state.
+     *
+     * @param h running 32-bit hash state
+     * @param b next input byte
+     * @return updated 32-bit FNV-1a state
+     */
+    u32 fnv1a32Update(u32 h, u8 b) {
+        return (h ^ (u32) b) * FNV32_PRIME;
+    }
+
+    /**
+     * Computes the 64-bit FNV-1a hash of the UTF-8 bytes of `s`.
+     *
+     * @param s input string
+     * @return 64-bit FNV-1a hash
+     */
+    u64 fnv1a64(string s) {
+        u64 h = FNV64_OFFSET;
+        for (bytes i = 0; i < s.len; i++) {
+            h = (h ^ (u64) ((u8) s[i])) * FNV64_PRIME;
+        }
+        return h;
+    }
+
+    /**
+     * Computes the 64-bit FNV-1a hash of the raw byte slice `data`.
+     *
+     * @param data input byte slice
+     * @return 64-bit FNV-1a hash
+     */
+    u64 fnv1a64Bytes(u8[] data) {
+        u64 h = FNV64_OFFSET;
+        for (bytes i = 0; i < data.len; i++) {
+            h = (h ^ (u64) data[i]) * FNV64_PRIME;
+        }
+        return h;
+    }
+
+    /**
+     * Computes the 32-bit FNV-1a hash of `s`, matching C23 enum variant hashing.
+     *
+     * @param s input string
+     * @return 32-bit FNV-1a hash
+     */
+    u32 fnv1a32(string s) {
+        u32 h = FNV32_OFFSET;
+        for (bytes i = 0; i < s.len; i++) {
+            h = (h ^ (u32) ((u8) s[i])) * FNV32_PRIME;
+        }
+        return h;
+    }
+
+    /**
+     * Applies the SplitMix64 bijective avalanche finalizer to `x`.
+     *
+     * @param x raw 64-bit value
+     * @return mixed 64-bit value
+     */
+    u64 mix64(u64 x) {
+        u64 z = x + 0x9E3779B97F4A7C15;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+        return z ^ (z >> 31);
+    }
+
+    /**
+     * Computes the 16-bit arena class tag matching C23 `VexEmit_classTag`.
+     *
+     * @param name unqualified class name
+     * @return tag in `[0x0100, 0xFFFF]` (or `[0x0100, 0x01FF]` when folded `< 0x0100`)
+     */
+    u64 classTag(string name) {
+        u64 h = (u64) FNV32_OFFSET;
+        for (bytes i = 0; i < name.len; i++) {
+            h = (h ^ (u64) ((u8) name[i])) * (u64) FNV32_PRIME;
+        }
+        u64 tag = (h ^ (h >> 16)) & 0xFFFF;
+        if (tag < 0x0100) {
+            tag = tag + 0x0100;
+        }
+        return tag;
+    }
+
+    /**
+     * Computes the 64-bit type identifier matching C23 `VexEmit_typeId64`.
+     *
+     * @param name type or enum name
+     * @return 64-bit FNV-1a hash with bit 63 set
+     */
+    u64 typeId64(string name) {
+        return fnv1a64(name) | TYPE_ID_HIGH_BIT;
+    }
+}
