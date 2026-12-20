@@ -10,7 +10,7 @@
 class ArenaScratch {
     i32 main(string... args) {
         i32 sum = 0;
-        ArrayList<i32> nums = ArrayList(4);
+        ArrayList<i32> nums = ArrayList();
         for (i32 i = 1; i <= 5; ++i) {
             ArrayList.add(nums, i * 10);
         }
