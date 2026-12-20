@@ -1,0 +1,1470 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.parse
+
+#import compiler.vex.ast.AstAnnotItem
+#import compiler.vex.ast.AstAnnotUse
+#import compiler.vex.ast.AstEnumDecl
+#import compiler.vex.ast.AstExternBlock
+#import compiler.vex.ast.AstExternFn
+#import compiler.vex.ast.AstField
+#import compiler.vex.ast.AstFile
+#import compiler.vex.ast.AstImplEntry
+#import compiler.vex.ast.AstImport
+#import compiler.vex.ast.AstKinds
+#import compiler.vex.ast.AstMethod
+#import compiler.vex.ast.AstModVar
+#import compiler.vex.ast.AstParam
+#import compiler.vex.ast.AstParamDecl
+#import compiler.vex.ast.AstParamVariant
+#import compiler.vex.diag.DiagBag
+#import compiler.vex.diag.DiagCatalog
+#import compiler.vex.instance.AnnotTable
+#import compiler.vex.instance.TokenKind
+#import compiler.vex.lex.Token
+#import compiler.vex.parse.ParseCursor
+#import compiler.vex.parse.ParseExpr
+#import compiler.vex.parse.ParseStmt
+#import vex.re.StringBuilder
+#import vex.structures.ArrayList
+
+/**
+ * Top-level recursive-descent parser porting `compiler/c23/parse/parse.c`
+ * 1-to-1 into `AstFile` translation units and flattened nested classes.
+ *
+ * How it works: parses `#package`, `#import` (including `#import #extern` and
+ * `::` nested class imports), `#document`, `#manifest { ... }`, class headers,
+ * generics with `#scalar`/`#primitive`/`#handle` bounds, inheritance, `struct`,
+ * `enum`, `param` tagged unions, `Annotation` declarations, `#extern` blocks,
+ * `#implements`, `#primitive` blocks, nested classes, `construct`, `fn`/typed
+ * methods, and module variables.
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`).
+ * Populates caller-owned `outFile` and (in `parseFileWithNested`) appends each
+ * self-contained nested class `AstFile` to `allFiles`, recording its 0-based
+ * index in `outFile.nestedFileIds`. Each nested class copies `rootFile.imports`
+ * and owns its own `exprs`/`stmts` node pools (`activeFile` switches cleanly).
+ * `parseFile` closes and deconstructs temporary nested class ASTs before return.
+ *
+ * Scope and Limitations:
+ * - Mirrors `compiler/c23/parse/parse.c` verbatim, emitting diagnostics via
+ *   `DiagBag`.
+ * - Note on `parseFileWithNested`: `nestedFileIds` entries are the exact
+ *   0-based indices of nested `AstFile` objects inside `allFiles` at append time
+ *   (works whether the caller appends `outFile` before or after calling).
+ *
+ * Example:
+ * ```vex
+ * DiagBag diags = DiagBag();
+ * ArrayList<Token> toks = ArrayList();
+ * AstFile file = AstFile("A.vex", "");
+ * bool ok = Parser.parseFile(toks, "A.vex", "", file, diags);
+ * file.close();
+ * deconstruct(file);
+ * ArrayList.close(toks);
+ * deconstruct(toks);
+ * diags.close();
+ * deconstruct(diags);
+ * ```
+ *
+ * @see compiler.vex.parse.ParseCursor
+ * @see compiler.vex.parse.ParseExpr
+ * @see compiler.vex.parse.ParseStmt
+ * @see compiler.vex.parse.AstDumper
+ */
+class Parser {
+    private string cat3(string a, string b, string c) {
+        StringBuilder sb = StringBuilder(a.len + b.len + c.len + 4);
+        sb.append(a);
+        sb.append(b);
+        sb.append(c);
+        string out = sb.toString();
+        deconstruct(sb);
+        return out;
+    }
+
+    private fn copyStrings(ArrayList<string> dst, ArrayList<string> src) {
+        bytes n = ArrayList.len(src);
+        for (bytes i = 0; i < n; i++) {
+            ArrayList.add(dst, (string) ArrayList.get(src, i));
+        }
+    }
+
+    private fn copyImports(ArrayList<AstImport> dst, ArrayList<AstImport> src) {
+        bytes n = ArrayList.len(src);
+        for (bytes i = 0; i < n; i++) {
+            AstImport s = (AstImport) ArrayList.get(src, i);
+            AstImport copy = AstImport(s.path, s.className, s.line);
+            copy.externAlias = s.externAlias;
+            copy.resolvedClassName = s.resolvedClassName;
+            copy.isExtern = s.isExtern;
+            copy.isVexc = s.isVexc;
+            ArrayList.add(dst, copy);
+        }
+    }
+
+    private fn skipBalancedParens(ParseCursor p) {
+        if (p.match(TokenKind.TOK_LPAREN)) {
+            i32 d = 1;
+            while (d > 0 && !p.check(TokenKind.TOK_EOF)) {
+                u32 k = p.advance().kind;
+                if (k == TokenKind.TOK_LPAREN) {
+                    d = d + 1;
+                } else if (k == TokenKind.TOK_RPAREN) {
+                    d = d - 1;
+                }
+            }
+        }
+    }
+
+    private fn skipBalancedBraces(ParseCursor p) {
+        if (p.match(TokenKind.TOK_LBRACE)) {
+            i32 d = 1;
+            while (d > 0 && !p.check(TokenKind.TOK_EOF)) {
+                u32 k = p.advance().kind;
+                if (k == TokenKind.TOK_LBRACE) {
+                    d = d + 1;
+                } else if (k == TokenKind.TOK_RBRACE) {
+                    d = d - 1;
+                }
+            }
+        }
+    }
+
+    private bool annotsActiveForTarget(ArrayList<AstAnnotUse> annots) {
+        bool sawPlatform = false;
+        bool matched = false;
+        bytes n = ArrayList.len(annots);
+        for (bytes i = 0; i < n; i++) {
+            AstAnnotUse use = (AstAnnotUse) ArrayList.get(annots, i);
+            if (use.owner.len == 0 || use.owner == "Annotation") {
+                u32 aid = AnnotTable.findId(use.name);
+                if (AnnotTable.isPlatformAnnot(aid)) {
+                    sawPlatform = true;
+                    if (AnnotTable.matchesActiveTarget(aid)) {
+                        matched = true;
+                    }
+                }
+            }
+        }
+        if (!sawPlatform) {
+            return true;
+        }
+        return matched;
+    }
+
+    private fn freeAnnotList(ArrayList<AstAnnotUse> annots) {
+        bytes ac = ArrayList.len(annots);
+        for (bytes ai = 0; ai < ac; ai++) {
+            AstAnnotUse au = (AstAnnotUse) ArrayList.get(annots, ai);
+            AstAnnotUse.close(au);
+            deconstruct(au);
+        }
+        ArrayList.close(annots);
+        deconstruct(annots);
+    }
+
+    private fn parseMethodBody(ParseCursor p, AstMethod m, bool isExtern, bool isIntrinsic, bool isAbstract) {
+        if (isExtern) {
+            if (!p.match(TokenKind.TOK_SEMI)) {
+                p.error(p.peek(), "[EXTERN]: #extern method must be bodyless and end with ';'");
+                ParseStmt.blockStmtsInto(p, m.bodyStmtIds);
+            }
+        } else if (isIntrinsic) {
+            if (!p.match(TokenKind.TOK_SEMI)) {
+                p.error(p.peek(), "[INTRINSIC]: #intrinsic method must be bodyless and end with ';'");
+                ParseStmt.blockStmtsInto(p, m.bodyStmtIds);
+            }
+        } else if (isAbstract && p.match(TokenKind.TOK_SEMI)) {
+            return;
+        } else if (p.check(TokenKind.TOK_SEMI)) {
+            p.error(p.advance(), "[INTRINSIC]: bodyless method requires #intrinsic or abstract");
+        } else {
+            ParseStmt.blockStmtsInto(p, m.bodyStmtIds);
+        }
+    }
+
+    private fn parseVariadicBound(ParseCursor p, AstParam param) {
+        if (p.check(TokenKind.TOK_INT)) {
+            Token cntTok = p.advance();
+            string txt = cntTok.text();
+            if (!ParseCursor.isValidU32Text(txt)) {
+                p.error(cntTok, "[VARARGS]: bounded variadic count must be >= 1");
+                return;
+            }
+            u32 maxN = ParseCursor.parseU32Text(txt);
+            if (maxN == 0) {
+                p.error(cntTok, "[VARARGS]: bounded variadic count must be >= 1");
+            } else {
+                param.variadicMax = maxN;
+            }
+        }
+    }
+
+    private fn paramList(ParseCursor p, AstMethod m) {
+        p.expect(TokenKind.TOK_LPAREN, "expected '(' for parameter list");
+        if (!p.check(TokenKind.TOK_RPAREN)) {
+            while (true) {
+                AstParam param = AstParam("", "", p.peek().line);
+                if (p.check(TokenKind.TOK_KW_SELF)) {
+                    Token skw = p.advance();
+                    if (ArrayList.len(m.params) > 0) {
+                        p.emitDiagAt(DiagCatalog.DIAG_COMPILER_ERR_PARAM_SELF_MUST_FIRST_PARAMETER, skw, "'self' must be the first parameter");
+                    }
+                    param.isSelf = true;
+                    param.name = "self";
+                    m.hasSelf = true;
+                } else if (p.match(TokenKind.TOK_ELLIPSIS)) {
+                    param.isVariadic = true;
+                    m.isVariadic = true;
+                } else {
+                    while (p.check(TokenKind.TOK_DIR_ANNOTATION)) {
+                        Token at = p.advance();
+                        u32 aid = AnnotTable.findId(at.text());
+                        if (aid == AnnotTable.ANNOT_NOTNULL) {
+                            param.isNotNull = true;
+                        } else if (aid == AnnotTable.ANNOT_NONZERO) {
+                            param.isNonZero = true;
+                        } else if (aid == AnnotTable.ANNOT_ABSOLUTE) {
+                            param.isAbsolute = true;
+                        } else if (aid == AnnotTable.ANNOT_BOUNDED) {
+                            param.isBounded = true;
+                        } else if (aid == AnnotTable.ANNOT_FINAL) {
+                            param.isFinal = true;
+                        } else if (aid == AnnotTable.ANNOT_HANDLE) {
+                            param.isHandle = true;
+                        }
+                        if (p.match(TokenKind.TOK_DOT)) {
+                            p.expect(TokenKind.TOK_IDENT, "expected annotation name");
+                        }
+                        skipBalancedParens(p);
+                    }
+                    bool isTypedFn = p.check(TokenKind.TOK_IDENT) &&
+                                     (p.peekAt(1).kind == TokenKind.TOK_KW_FN || p.peekAt(1).kind == TokenKind.TOK_LPAREN);
+                    bool isVoidFn = p.check(TokenKind.TOK_KW_FN);
+                    if (isTypedFn || isVoidFn) {
+                        param.isFnParam = true;
+                        if (isTypedFn) {
+                            Token rt = p.advance();
+                            param.fnReturnType = rt.text();
+                            if (p.check(TokenKind.TOK_KW_FN)) {
+                                Token fnTok = p.advance();
+                                p.error(fnTok, "[PARSE]: function types do not use 'T fn(...)'; write 'T(...)' for value-returning functions or 'fn(...)' for void functions");
+                            }
+                        } else {
+                            p.expect(TokenKind.TOK_KW_FN, "expected 'fn'");
+                        }
+                        p.expect(TokenKind.TOK_LPAREN, "expected '(' for function parameter type");
+                        if (!p.check(TokenKind.TOK_RPAREN)) {
+                            while (true) {
+                                Token pt = p.expect(TokenKind.TOK_IDENT, "expected fn param type");
+                                if (p.check(TokenKind.TOK_IDENT)) {
+                                    p.advance();
+                                }
+                                ArrayList.add(param.fnParamTypes, pt.text());
+                                if (!p.match(TokenKind.TOK_COMMA)) {
+                                    break;
+                                }
+                            }
+                        }
+                        p.expect(TokenKind.TOK_RPAREN, "expected ')' after fn param types");
+                        Token nm = p.expect(TokenKind.TOK_IDENT, "expected parameter name");
+                        param.name = nm.text();
+                    } else {
+                        Token ty = p.expect(TokenKind.TOK_IDENT, "expected parameter type");
+                        param.typeName = p.parseParameterizedPrimType(ty);
+                        if (p.match(TokenKind.TOK_DOT)) {
+                            Token vTok = p.expect(TokenKind.TOK_IDENT, "expected param variant name after '.'");
+                            if (p.match(TokenKind.TOK_DOT)) {
+                                Token vTok2 = p.expect(TokenKind.TOK_IDENT, "expected param variant name after '.'");
+                                param.typeName = vTok.text();
+                                param.paramVariantName = vTok2.text();
+                            } else {
+                                param.paramVariantName = vTok.text();
+                            }
+                            param.paramQualExplicit = true;
+                        }
+                        p.parseGenericArgs(param.genericArgs);
+                        param.isSlice = p.parsePostfixBlock();
+                        if (p.match(TokenKind.TOK_ELLIPSIS)) {
+                            param.isVariadic = true;
+                            m.isVariadic = true;
+                            parseVariadicBound(p, param);
+                            if (p.check(TokenKind.TOK_IDENT)) {
+                                Token nm = p.advance();
+                                param.name = nm.text();
+                            }
+                        } else {
+                            Token nm = p.expect(TokenKind.TOK_IDENT, "expected parameter name");
+                            param.name = nm.text();
+                            if (p.match(TokenKind.TOK_ELLIPSIS)) {
+                                param.isVariadic = true;
+                                m.isVariadic = true;
+                                parseVariadicBound(p, param);
+                            }
+                        }
+                    }
+                }
+                bool wasVar = param.isVariadic;
+                ArrayList.add(m.params, param);
+                if (wasVar && p.check(TokenKind.TOK_COMMA)) {
+                    p.error(p.peek(), "[VARARGS]: variadic '...' parameter must be the last parameter");
+                }
+                if (!p.match(TokenKind.TOK_COMMA)) {
+                    break;
+                }
+            }
+        }
+        p.expect(TokenKind.TOK_RPAREN, "expected ')' after parameter list");
+    }
+
+    private fn paramDecl(ParseCursor p, AstFile f, Token kw) {
+        Token nameTok = p.expect(TokenKind.TOK_IDENT, "expected param tagged union name");
+        p.expect(TokenKind.TOK_LBRACE, "expected '{' after param name");
+        AstParamDecl decl = AstParamDecl(nameTok.text(), kw.line);
+        while (!p.check(TokenKind.TOK_RBRACE) && !p.check(TokenKind.TOK_EOF)) {
+            Token vTok = p.expect(TokenKind.TOK_IDENT, "expected param variant name");
+            string pType = "";
+            bool pSlice = false;
+            string pField = "";
+            bool hasPayload = false;
+            if (p.match(TokenKind.TOK_LPAREN)) {
+                if (!p.check(TokenKind.TOK_RPAREN)) {
+                    Token ptyTok = p.expect(TokenKind.TOK_IDENT, "expected variant payload type");
+                    pType = p.parseParameterizedPrimType(ptyTok);
+                    pSlice = p.parsePostfixBlock();
+                    Token pfTok = p.expect(TokenKind.TOK_IDENT, "expected variant payload field name");
+                    pField = pfTok.text();
+                    hasPayload = true;
+                }
+                p.expect(TokenKind.TOK_RPAREN, "expected ')' after param variant payload");
+            }
+            ArrayList.add(decl.variants, AstParamVariant(vTok.text(), pType, pSlice, pField, hasPayload, vTok.line));
+            if (!p.match(TokenKind.TOK_COMMA)) {
+                break;
+            }
+        }
+        p.expect(TokenKind.TOK_RBRACE, "expected '}' to close param declaration");
+        p.match(TokenKind.TOK_SEMI);
+        ArrayList.add(f.paramDecls, decl);
+    }
+
+    private fn enumFieldDecl(ParseCursor p, AstFile f, Token kw) {
+        bool found = false;
+        bytes foundIdx = 0;
+        bytes enCount = ArrayList.len(f.enums);
+        for (bytes i = 0; i < enCount; i++) {
+            AstEnumDecl existing = (AstEnumDecl) ArrayList.get(f.enums, i);
+            if (existing.name == f.className) {
+                found = true;
+                foundIdx = i;
+                break;
+            }
+        }
+        if (!found) {
+            AstEnumDecl fresh = AstEnumDecl(f.className, kw.line);
+            foundIdx = ArrayList.len(f.enums);
+            ArrayList.add(f.enums, fresh);
+        }
+        AstEnumDecl ed = (AstEnumDecl) ArrayList.get(f.enums, foundIdx);
+        while (true) {
+            Token v = p.expect(TokenKind.TOK_IDENT, "expected Enum variant name");
+            AstEnumDecl.addVariant(ed, v.text(), 0, false);
+            if (p.check(TokenKind.TOK_ASSIGN)) {
+                Token eqTok = p.advance();
+                p.error(eqTok, "[ENUM]: explicit '= value' on enum variant is forbidden; enum variants have automatic unique 4-byte IDs");
+                p.match(TokenKind.TOK_MINUS);
+                if (p.check(TokenKind.TOK_INT)) {
+                    p.advance();
+                }
+            }
+            if (!p.match(TokenKind.TOK_COMMA)) {
+                break;
+            }
+        }
+        p.expect(TokenKind.TOK_SEMI, "expected ';' after enum declaration");
+    }
+
+    private fn annotationFieldDecl(ParseCursor p, AstFile f, bool isInternal, bool isPrivate) {
+        Token nm = p.advance();
+        string raw = nm.text();
+        if (raw.len > 1 && (u8) raw[0] == (u8) '#') {
+            raw = raw[1, raw.len];
+        }
+        AstAnnotItem item = AstAnnotItem(raw, AstKinds.NONE_ID, nm.line);
+        item.isInternal = isInternal;
+        item.isPrivate = isPrivate;
+        p.expect(TokenKind.TOK_LPAREN, "expected '(' after Annotation name");
+        if (!p.check(TokenKind.TOK_RPAREN)) {
+            while (true) {
+                Token ty = p.expect(TokenKind.TOK_IDENT, "expected Annotation param type");
+                bool isSlice = false;
+                bool isVar = p.match(TokenKind.TOK_ELLIPSIS);
+                u32 varMax = 0;
+                if (isVar && p.check(TokenKind.TOK_INT)) {
+                    Token cntTok = p.advance();
+                    string txt = cntTok.text();
+                    if (!ParseCursor.isValidU32Text(txt)) {
+                        p.error(cntTok, "[VARARGS]: bounded variadic count must be >= 1");
+                    } else {
+                        varMax = ParseCursor.parseU32Text(txt);
+                        if (varMax == 0) {
+                            p.error(cntTok, "[VARARGS]: bounded variadic count must be >= 1");
+                        }
+                    }
+                } else if (!isVar && p.match(TokenKind.TOK_LBRACKET)) {
+                    p.expect(TokenKind.TOK_RBRACKET, "expected ']' in Annotation slice param type");
+                    isSlice = true;
+                }
+                Token pn = p.expect(TokenKind.TOK_IDENT, "expected Annotation param name");
+                AstParam pr = AstParam(ty.text(), pn.text(), ty.line);
+                pr.isVariadic = isVar;
+                pr.variadicMax = varMax;
+                pr.isSlice = isVar || isSlice;
+                ArrayList.add(item.params, pr);
+                if (!p.match(TokenKind.TOK_COMMA)) {
+                    break;
+                }
+            }
+        }
+        p.expect(TokenKind.TOK_RPAREN, "expected ')' after Annotation params");
+        if (p.match(TokenKind.TOK_ASSIGN)) {
+            item.initExprId = ParseExpr.expr(p);
+        }
+        p.expect(TokenKind.TOK_SEMI, "expected ';' after Annotation declaration");
+        ArrayList.add(f.annotations, item);
+    }
+
+    private u8 parseGenericBound(ParseCursor p) {
+        u8 bound = AstKinds.GBOUND_NONE;
+        while (p.check(TokenKind.TOK_DIR_ANNOTATION)) {
+            Token at = p.advance();
+            string atText = at.text();
+            u32 aid = AnnotTable.findId(atText);
+            u8 next = AstKinds.GBOUND_NONE;
+            if (aid == AnnotTable.ANNOT_HANDLE) {
+                next = AstKinds.GBOUND_HANDLE;
+            } else if (aid == AnnotTable.ANNOT_PRIMITIVE) {
+                next = AstKinds.GBOUND_PRIMITIVE;
+            } else if (aid == AnnotTable.ANNOT_SCALAR) {
+                next = AstKinds.GBOUND_SCALAR;
+            } else {
+                p.emitDiagAt(DiagCatalog.DIAG_COMPILER_ERR_PARSE_UNSUPPORTED_ANNOTATION_GENERIC_TYPE_PARAMETER, at, cat3("unsupported annotation '", atText, "' on generic type parameter (only '#scalar', '#primitive', or '#handle' is allowed)"));
+                continue;
+            }
+            if (bound != AstKinds.GBOUND_NONE && bound != next) {
+                p.emitDiagAt(DiagCatalog.DIAG_COMPILER_ERR_PARSE_CONFLICTING_GENERIC_BOUND_ANNOTATION, at, cat3("conflicting generic bound annotation '", atText, "' on generic type parameter (only one of '#scalar', '#primitive', or '#handle' is allowed)"));
+            } else {
+                bound = next;
+            }
+        }
+        return bound;
+    }
+
+    private fn parseGenericParamList(ParseCursor p, AstFile f, bool recordParams) {
+        if (!p.check(TokenKind.TOK_GT)) {
+            while (true) {
+                u8 gpBound = parseGenericBound(p);
+                Token gp = p.expect(TokenKind.TOK_IDENT, "expected generic type parameter");
+                bool isPack = p.match(TokenKind.TOK_ELLIPSIS);
+                if (recordParams) {
+                    ArrayList.add(f.genericParams, gp.text());
+                    ArrayList.add(f.genericParamBounds, gpBound);
+                }
+                if (isPack) {
+                    f.hasVariadicGeneric = true;
+                    break;
+                }
+                if (!p.match(TokenKind.TOK_COMMA)) {
+                    break;
+                }
+            }
+        }
+        p.expect(TokenKind.TOK_GT, "expected '>' after generic type parameters");
+    }
+
+    private fn fieldBlock(ParseCursor p, AstFile f) {
+        p.expect(TokenKind.TOK_LBRACE, "expected '{' after 'struct'");
+        f.hasStruct = true;
+        if (f.parentName.len > 0) {
+            f.inheritsStruct = true;
+        }
+        while (!p.check(TokenKind.TOK_RBRACE) && !p.check(TokenKind.TOK_EOF)) {
+            string fldDoc = p.takeDoc();
+            bytes startPos = p.pos;
+            bool errBefore = p.hadError;
+            AstField fld = AstField("", "", p.peek().line);
+            fld.docComment = fldDoc;
+            fld.isPublic = true;
+            while (p.check(TokenKind.TOK_KW_PRIVATE) ||
+                   p.check(TokenKind.TOK_KW_INTERNAL) ||
+                   p.check(TokenKind.TOK_DIR_ANNOTATION)) {
+                if (p.match(TokenKind.TOK_KW_PRIVATE)) {
+                    fld.isPrivate = true;
+                    fld.isPublic = false;
+                }
+                if (p.match(TokenKind.TOK_KW_INTERNAL)) {
+                    fld.isInternal = true;
+                    fld.isPublic = false;
+                }
+                if (p.check(TokenKind.TOK_DIR_ANNOTATION)) {
+                    AstAnnotUse use = p.parseAnnotationUse();
+                    if (use.owner.len == 0 || use.owner == "Annotation") {
+                        u32 aid = AnnotTable.findId(use.name);
+                        if (aid == AnnotTable.ANNOT_FINAL) {
+                            fld.isFinal = true;
+                        } else if (aid == AnnotTable.ANNOT_NOTNULL) {
+                            fld.isNotNull = true;
+                        } else if (aid == AnnotTable.ANNOT_NONZERO) {
+                            fld.isNonZero = true;
+                        } else if (aid == AnnotTable.ANNOT_ABSOLUTE) {
+                            fld.isAbsolute = true;
+                        }
+                    }
+                    ArrayList.add(fld.annots, use);
+                }
+            }
+            bool isTypedFn = p.check(TokenKind.TOK_IDENT) &&
+                             (p.peekAt(1).kind == TokenKind.TOK_KW_FN || p.peekAt(1).kind == TokenKind.TOK_LPAREN);
+            bool isVoidFn = p.check(TokenKind.TOK_KW_FN);
+            if (isTypedFn || isVoidFn) {
+                fld.isFnField = true;
+                if (isTypedFn) {
+                    Token rt = p.advance();
+                    fld.fnReturnType = rt.text();
+                    if (p.check(TokenKind.TOK_KW_FN)) {
+                        Token fnTok = p.advance();
+                        p.error(fnTok, "[PARSE]: function types do not use 'T fn(...)'; write 'T(...)' for value-returning functions or 'fn(...)' for void functions");
+                    }
+                } else {
+                    p.expect(TokenKind.TOK_KW_FN, "expected 'fn'");
+                }
+                p.expect(TokenKind.TOK_LPAREN, "expected '(' for function field type");
+                if (!p.check(TokenKind.TOK_RPAREN)) {
+                    if (p.match(TokenKind.TOK_ELLIPSIS)) {
+                        fld.fnVariadic = true;
+                    } else {
+                        while (true) {
+                            Token pt = p.expect(TokenKind.TOK_IDENT, "expected fn parameter type");
+                            bool pSl = p.parsePostfixBlock();
+                            bool pPack = p.match(TokenKind.TOK_ELLIPSIS);
+                            if (p.check(TokenKind.TOK_IDENT)) {
+                                p.advance();
+                            }
+                            ArrayList.add(fld.fnParamTypes, pt.text());
+                            ArrayList.add(fld.fnParamSlices, pSl);
+                            if (pPack) {
+                                fld.fnParamIsPack = true;
+                                break;
+                            }
+                            if (!p.match(TokenKind.TOK_COMMA)) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                p.expect(TokenKind.TOK_RPAREN, "expected ')' after fn parameter types");
+                Token nm = p.expect(TokenKind.TOK_IDENT, "expected field name");
+                fld.name = nm.text();
+            } else {
+                Token ty = p.expect(TokenKind.TOK_IDENT, "expected field type");
+                fld.typeName = p.parseParameterizedPrimType(ty);
+                p.parseGenericArgs(fld.genericArgs);
+                fld.isSlice = p.parsePostfixBlock();
+                Token nm = p.expect(TokenKind.TOK_IDENT, "expected field name");
+                fld.name = nm.text();
+            }
+            if (p.pos == startPos || (!errBefore && p.hadError)) {
+                AstField.close(fld);
+                deconstruct(fld);
+                while (!p.check(TokenKind.TOK_COMMA) &&
+                       !p.check(TokenKind.TOK_SEMI) &&
+                       !p.check(TokenKind.TOK_RBRACE) &&
+                       !p.check(TokenKind.TOK_EOF)) {
+                    p.advance();
+                }
+                if (!p.match(TokenKind.TOK_COMMA)) {
+                    p.match(TokenKind.TOK_SEMI);
+                }
+                if (p.pos == startPos && !p.check(TokenKind.TOK_RBRACE) && !p.check(TokenKind.TOK_EOF)) {
+                    p.advance();
+                }
+                continue;
+            }
+            if (annotsActiveForTarget(fld.annots)) {
+                ArrayList.add(f.fields, fld);
+            } else {
+                AstField.close(fld);
+                deconstruct(fld);
+            }
+            if (!p.match(TokenKind.TOK_COMMA)) {
+                p.match(TokenKind.TOK_SEMI);
+            }
+        }
+        p.expect(TokenKind.TOK_RBRACE, "expected '}' after struct");
+        p.match(TokenKind.TOK_SEMI);
+    }
+
+    private fn structBlock(ParseCursor p, AstFile f) {
+        Token skw = p.expect(TokenKind.TOK_KW_STRUCT, "expected 'struct'");
+        if (f.hasExplicitStruct) {
+            p.emitDiagAt(DiagCatalog.DIAG_COMPILER_ERR_STRUCT_DUPLICATE_STRUCT_BLOCK_CLASS, skw, cat3("duplicate struct '{}' block in class '", f.className, "'"));
+        }
+        f.hasExplicitStruct = true;
+        if (p.match(TokenKind.TOK_LT)) {
+            bool recordParams = ArrayList.len(f.genericParams) == 0;
+            parseGenericParamList(p, f, recordParams);
+        }
+        fieldBlock(p, f);
+    }
+
+    private fn externBlock(ParseCursor p, AstFile f) {
+        Token kw = p.expect(TokenKind.TOK_DIR_ANNOTATION, "expected '#extern'");
+        string header = "";
+        if (p.check(TokenKind.TOK_STRING)) {
+            Token hdrTok = p.advance();
+            header = ParseCursor.stripQuotes(hdrTok);
+            if (!ParseCursor.isSafeExternHeader(header)) {
+                p.error(hdrTok, "[FFI-001]: invalid extern header path");
+                header = "";
+            }
+        }
+        AstExternBlock eb = AstExternBlock(header, kw.line);
+        p.expect(TokenKind.TOK_LBRACE, "expected '{' after extern");
+        while (!p.check(TokenKind.TOK_RBRACE) && !p.check(TokenKind.TOK_EOF)) {
+            u32 efLine = p.peek().line;
+            string retType = "";
+            bool retIsSlice = false;
+            if (!p.match(TokenKind.TOK_KW_FN)) {
+                Token rt = p.expect(TokenKind.TOK_IDENT, "expected extern return type or 'fn'");
+                retType = rt.text();
+                retIsSlice = p.parsePostfixBlock();
+                p.match(TokenKind.TOK_KW_FN);
+            }
+            Token nm = p.expect(TokenKind.TOK_IDENT, "expected extern function name");
+            p.expect(TokenKind.TOK_LPAREN, "expected '(' in extern declaration");
+            bool hasParams = false;
+            if (!p.check(TokenKind.TOK_RPAREN)) {
+                hasParams = true;
+                i32 pdepth = 1;
+                while (pdepth > 0 && !p.check(TokenKind.TOK_EOF)) {
+                    if (p.check(TokenKind.TOK_LPAREN)) {
+                        pdepth = pdepth + 1;
+                        p.advance();
+                    } else if (p.check(TokenKind.TOK_RPAREN)) {
+                        pdepth = pdepth - 1;
+                        if (pdepth == 0) {
+                            break;
+                        }
+                        p.advance();
+                    } else {
+                        p.advance();
+                    }
+                }
+            }
+            p.expect(TokenKind.TOK_RPAREN, "expected ')' in extern declaration");
+            if (!p.match(TokenKind.TOK_SEMI)) {
+                p.match(TokenKind.TOK_COMMA);
+            }
+            ArrayList.add(eb.fns, AstExternFn(retType, retIsSlice, nm.text(), hasParams, efLine));
+        }
+        p.expect(TokenKind.TOK_RBRACE, "expected '}' after extern block");
+        p.match(TokenKind.TOK_SEMI);
+        ArrayList.add(f.externs, eb);
+    }
+
+    private fn implementsBlock(ParseCursor p, AstFile f) {
+        p.advance();
+        p.expect(TokenKind.TOK_LBRACE, "expected '{' after '#implements'");
+        while (!p.check(TokenKind.TOK_RBRACE) && !p.check(TokenKind.TOK_EOF)) {
+            Token ownerTok = p.expect(TokenKind.TOK_IDENT, "expected abstract class name in '#implements'");
+            p.expect(TokenKind.TOK_COLON_COLON, "expected '::' between class and interface method name in '#implements'");
+            Token methTok = p.expect(TokenKind.TOK_IDENT, "expected interface method name after '::' in '#implements'");
+            ArrayList.add(f.implEntries, AstImplEntry(ownerTok.text(), methTok.text(), ownerTok.line));
+            if (!p.match(TokenKind.TOK_COMMA)) {
+                p.match(TokenKind.TOK_SEMI);
+            }
+        }
+        p.expect(TokenKind.TOK_RBRACE, "expected '}' after '#implements' block");
+        p.match(TokenKind.TOK_SEMI);
+    }
+
+    private fn parseClassBody(ParseCursor p, AstFile rootFile, AstFile out) {
+        if (p.depth >= ParseCursor.MAX_PARSE_DEPTH) {
+            p.error(p.peek(), "maximum class nesting depth exceeded");
+            return;
+        }
+        p.depth = p.depth + 1;
+        AstFile prevActive = p.activeFile;
+        p.activeFile = out;
+        p.expect(TokenKind.TOK_LBRACE, "expected '{' to open class body");
+
+        while (!p.check(TokenKind.TOK_RBRACE) && !p.check(TokenKind.TOK_EOF)) {
+            string memDoc = p.takeDoc();
+            Token curTok = p.peek();
+            string curText = curTok.text();
+            if (curTok.kind == TokenKind.TOK_IDENT &&
+                curText == "enum" &&
+                p.peekAt(1).kind == TokenKind.TOK_IDENT &&
+                p.peekAt(2).kind != TokenKind.TOK_LPAREN) {
+                Token ekw = p.advance();
+                enumFieldDecl(p, out, ekw);
+                continue;
+            }
+            if (curTok.kind == TokenKind.TOK_IDENT &&
+                curText == "param" &&
+                p.peekAt(1).kind == TokenKind.TOK_IDENT &&
+                p.peekAt(2).kind == TokenKind.TOK_LBRACE) {
+                Token pkw = p.advance();
+                paramDecl(p, out, pkw);
+                continue;
+            }
+            if (curTok.kind == TokenKind.TOK_IDENT &&
+                curText == "Annotation" &&
+                (p.peekAt(1).kind == TokenKind.TOK_DIR_ANNOTATION || p.peekAt(1).kind == TokenKind.TOK_DIR_OVERRIDE)) {
+                p.advance();
+                annotationFieldDecl(p, out, false, false);
+                continue;
+            }
+            if (p.check(TokenKind.TOK_KW_STRUCT)) {
+                structBlock(p, out);
+                continue;
+            }
+            if (curTok.kind == TokenKind.TOK_DIR_ANNOTATION &&
+                AnnotTable.isAnnot(curText, AnnotTable.ANNOT_IMPLEMENTS) &&
+                p.peekAt(1).kind == TokenKind.TOK_LBRACE) {
+                implementsBlock(p, out);
+                continue;
+            }
+            if (curTok.kind == TokenKind.TOK_DIR_ANNOTATION &&
+                curText == "#extern" &&
+                (p.peekAt(1).kind == TokenKind.TOK_STRING || p.peekAt(1).kind == TokenKind.TOK_LBRACE)) {
+                externBlock(p, out);
+                continue;
+            }
+            if (curTok.kind == TokenKind.TOK_IDENT &&
+                curText == "deconstruct" &&
+                p.peekAt(1).kind == TokenKind.TOK_LPAREN) {
+                Token dkw = p.advance();
+                p.emitDiagAt(DiagCatalog.DIAG_COMPILER_ERR_LIFE_004_CUSTOM_DECONSTRUCT_SELF_DECLARATIONS_FORBIDDEN, dkw, "custom deconstruct(self) declarations are forbidden; use universal deconstruct(obj) and declare close(self) for OS handles");
+                AstMethod dummy = AstMethod("", "deconstruct", dkw.line);
+                paramList(p, dummy);
+                ParseStmt.blockStmtsInto(p, dummy.bodyStmtIds);
+                AstMethod.close(dummy);
+                deconstruct(dummy);
+                continue;
+            }
+
+            bool isPrimBlock = false;
+            if (curTok.kind == TokenKind.TOK_DIR_ANNOTATION &&
+                AnnotTable.isAnnot(curText, AnnotTable.ANNOT_PRIMITIVE) &&
+                p.peekAt(1).kind != TokenKind.TOK_DIR_ANNOTATION &&
+                p.peekAt(1).kind != TokenKind.TOK_DIR_OVERRIDE &&
+                p.peekAt(1).kind != TokenKind.TOK_KW_CLASS &&
+                p.peekAt(1).kind != TokenKind.TOK_KW_ABSTRACT &&
+                p.peekAt(1).kind != TokenKind.TOK_KW_PRIVATE &&
+                p.peekAt(1).kind != TokenKind.TOK_KW_INTERNAL) {
+                bytes la = 2;
+                if (p.peekAt(la).kind == TokenKind.TOK_LT) {
+                    i32 gd = 1;
+                    la = la + 1;
+                    while (gd > 0 && p.peekAt(la).kind != TokenKind.TOK_EOF) {
+                        if (p.peekAt(la).kind == TokenKind.TOK_LT) {
+                            gd = gd + 1;
+                        } else if (p.peekAt(la).kind == TokenKind.TOK_GT) {
+                            gd = gd - 1;
+                        }
+                        la = la + 1;
+                    }
+                }
+                if (p.peekAt(la).kind == TokenKind.TOK_LBRACKET &&
+                    p.peekAt(la + 1).kind == TokenKind.TOK_RBRACKET) {
+                    la = la + 2;
+                }
+                bool looksLikeMethod = (p.peekAt(la).kind == TokenKind.TOK_IDENT &&
+                                        p.peekAt(la + 1).kind == TokenKind.TOK_LPAREN);
+                if (!looksLikeMethod) {
+                    isPrimBlock = true;
+                }
+            }
+            if (isPrimBlock) {
+                p.advance();
+                Token aliasTok = p.advance();
+                if (p.match(TokenKind.TOK_LT)) {
+                    i32 gd = 1;
+                    while (gd > 0 && !p.check(TokenKind.TOK_EOF)) {
+                        if (p.match(TokenKind.TOK_LT)) {
+                            gd = gd + 1;
+                        } else if (p.match(TokenKind.TOK_GT)) {
+                            gd = gd - 1;
+                        } else {
+                            p.advance();
+                        }
+                    }
+                }
+                if (p.check(TokenKind.TOK_LBRACE)) {
+                    bytes beforeFields = ArrayList.len(out.fields);
+                    fieldBlock(p, out);
+                    out.primitiveFieldCount = ArrayList.len(out.fields) - beforeFields;
+                } else {
+                    p.match(TokenKind.TOK_SEMI);
+                }
+                string aliasStr = aliasTok.text();
+                ArrayList.add(out.primitiveDecls, aliasStr);
+                if (ArrayList.len(out.primitiveDecls) == 1) {
+                    out.isPrimitive = true;
+                    out.primitiveAlias = aliasStr;
+                } else {
+                    out.isPrimitive = false;
+                    out.primitiveAlias = "";
+                }
+                continue;
+            }
+
+            bool isOverride = false;
+            bool isIntrinsic = false;
+            bool isInterface = false;
+            bool isExtern = false;
+            string externAlias = "";
+            bool isGetter = false;
+            bool isSetter = false;
+            bool isPrivate = false;
+            bool isInternal = false;
+            bool isAbstract = false;
+            bool isFinal = false;
+            bool isHotcode = false;
+            bool isColdcode = false;
+            bool isDiscrete = false;
+            u32 discreteLocalX = 0;
+            u32 discreteLocalY = 0;
+            u32 discreteLocalZ = 0;
+            bool isNotNull = false;
+            bool isExport = false;
+            bool isPrimitive = false;
+            bool isScalar = false;
+            bool isCloseable = false;
+            ArrayList<AstAnnotUse> mAnnots = ArrayList();
+
+            while (p.check(TokenKind.TOK_DIR_OVERRIDE) ||
+                   p.check(TokenKind.TOK_DIR_ANNOTATION) ||
+                   p.check(TokenKind.TOK_KW_PRIVATE) ||
+                   p.check(TokenKind.TOK_KW_INTERNAL) ||
+                   p.check(TokenKind.TOK_KW_ABSTRACT)) {
+                if (p.match(TokenKind.TOK_DIR_OVERRIDE)) {
+                    isOverride = true;
+                } else if (p.check(TokenKind.TOK_DIR_ANNOTATION)) {
+                    if (p.peek().text() == "#extern" &&
+                        (p.peekAt(1).kind == TokenKind.TOK_STRING || p.peekAt(1).kind == TokenKind.TOK_LBRACE)) {
+                        break;
+                    }
+                    AstAnnotUse use = p.parseAnnotationUse();
+                    if (use.owner.len == 0 && use.name == "extern") {
+                        isExtern = true;
+                        externAlias = use.firstArg;
+                        AstAnnotUse.close(use);
+                        deconstruct(use);
+                        continue;
+                    }
+                    if (use.owner.len == 0 || use.owner == "Annotation") {
+                        u32 aid = AnnotTable.findId(use.name);
+                        if (aid == AnnotTable.ANNOT_HOTCODE) {
+                            isHotcode = true;
+                        } else if (aid == AnnotTable.ANNOT_COLDCODE) {
+                            isColdcode = true;
+                        } else if (aid == AnnotTable.ANNOT_DISCRETE) {
+                            isDiscrete = true;
+                            if (use.hasArgs && ArrayList.len(use.argExprIds) > 0) {
+                                if (AstAnnotUse.isIntArgValid(use, 0)) {
+                                    discreteLocalX = AstAnnotUse.getIntArg(use, 0);
+                                }
+                                if (AstAnnotUse.isIntArgValid(use, 1)) {
+                                    discreteLocalY = AstAnnotUse.getIntArg(use, 1);
+                                }
+                                if (AstAnnotUse.isIntArgValid(use, 2)) {
+                                    discreteLocalZ = AstAnnotUse.getIntArg(use, 2);
+                                }
+                            }
+                        } else if (aid == AnnotTable.ANNOT_NOTNULL) {
+                            isNotNull = true;
+                        } else if (aid == AnnotTable.ANNOT_EXPORT) {
+                            isExport = true;
+                        } else if (aid == AnnotTable.ANNOT_FINAL || aid == AnnotTable.ANNOT_SEALED) {
+                            isFinal = true;
+                        } else if (aid == AnnotTable.ANNOT_INTRINSIC) {
+                            isIntrinsic = true;
+                        } else if (aid == AnnotTable.ANNOT_INTERFACE) {
+                            isInterface = true;
+                        } else if (aid == AnnotTable.ANNOT_GETTER) {
+                            isGetter = true;
+                        } else if (aid == AnnotTable.ANNOT_SETTER) {
+                            isSetter = true;
+                        } else if (aid == AnnotTable.ANNOT_PRIMITIVE) {
+                            isPrimitive = true;
+                        } else if (aid == AnnotTable.ANNOT_SCALAR) {
+                            isScalar = true;
+                        } else if (aid == AnnotTable.ANNOT_CLOSEABLE) {
+                            isCloseable = true;
+                        }
+                    }
+                    ArrayList.add(mAnnots, use);
+                } else if (p.match(TokenKind.TOK_KW_PRIVATE)) {
+                    isPrivate = true;
+                } else if (p.match(TokenKind.TOK_KW_INTERNAL)) {
+                    isInternal = true;
+                } else if (p.match(TokenKind.TOK_KW_ABSTRACT)) {
+                    isAbstract = true;
+                }
+            }
+
+            bool keepMember = annotsActiveForTarget(mAnnots);
+            if (p.check(TokenKind.TOK_DIR_ANNOTATION) &&
+                p.peek().text() == "#extern" &&
+                (p.peekAt(1).kind == TokenKind.TOK_STRING || p.peekAt(1).kind == TokenKind.TOK_LBRACE)) {
+                freeAnnotList(mAnnots);
+                if (keepMember) {
+                    externBlock(p, out);
+                } else {
+                    p.advance();
+                    if (p.check(TokenKind.TOK_STRING)) {
+                        p.advance();
+                    }
+                    skipBalancedBraces(p);
+                    p.match(TokenKind.TOK_SEMI);
+                }
+                continue;
+            }
+
+            if (p.check(TokenKind.TOK_IDENT) &&
+                p.peek().text() == "Annotation" &&
+                (p.peekAt(1).kind == TokenKind.TOK_DIR_ANNOTATION || p.peekAt(1).kind == TokenKind.TOK_DIR_OVERRIDE)) {
+                freeAnnotList(mAnnots);
+                p.advance();
+                annotationFieldDecl(p, out, isInternal, isPrivate);
+                continue;
+            }
+
+            if (p.check(TokenKind.TOK_KW_CONSTRUCT)) {
+                Token kw = p.advance();
+                if (isAbstract || isOverride || isFinal || isInterface ||
+                    isGetter || isSetter || isNotNull || isExport || isPrimitive || isScalar || isCloseable) {
+                    p.emitDiagAt(DiagCatalog.DIAG_COMPILER_ERR_CTOR_INVALID_MODIFIER_ANNOTATION_CONSTRUCT, kw, "invalid modifier or annotation on construct");
+                }
+                AstMethod m = AstMethod("", kw.text(), kw.line);
+                m.docComment = memDoc;
+                m.isConstruct = true;
+                m.isIntrinsic = isIntrinsic;
+                m.isPrivate = isPrivate;
+                m.isInternal = isInternal;
+                m.isHotcode = isHotcode;
+                m.isColdcode = isColdcode;
+                m.isDiscrete = isDiscrete;
+                m.discreteLocalX = discreteLocalX;
+                m.discreteLocalY = discreteLocalY;
+                m.discreteLocalZ = discreteLocalZ;
+                bytes ac = ArrayList.len(mAnnots);
+                for (bytes ai = 0; ai < ac; ai++) {
+                    ArrayList.add(m.annots, (AstAnnotUse) ArrayList.get(mAnnots, ai));
+                }
+                ArrayList.close(mAnnots);
+                deconstruct(mAnnots);
+                paramList(p, m);
+                if (isIntrinsic) {
+                    if (!p.match(TokenKind.TOK_SEMI)) {
+                        p.error(p.peek(), "[INTRINSIC]: #intrinsic construct must be bodyless and end with ';'");
+                        ParseStmt.blockStmtsInto(p, m.bodyStmtIds);
+                    }
+                } else if (p.match(TokenKind.TOK_SEMI)) {
+                    p.error(kw, "[INTRINSIC]: bodyless construct must be marked '#intrinsic'");
+                } else {
+                    ParseStmt.blockStmtsInto(p, m.bodyStmtIds);
+                }
+                if (keepMember) {
+                    ArrayList.add(out.methods, m);
+                } else {
+                    AstMethod.close(m);
+                    deconstruct(m);
+                }
+                continue;
+            }
+
+            if (p.match(TokenKind.TOK_KW_CLASS)) {
+                AstFile nested = AstFile(rootFile.filename, rootFile.source);
+                nested.docComment = memDoc;
+                nested.packageName = rootFile.packageName;
+                copyImports(nested.imports, rootFile.imports);
+                nested.outerClassName = out.className;
+                nested.isPrivate = isPrivate;
+                nested.isInternal = isInternal;
+                nested.isAbstract = isAbstract;
+                nested.isFinal = isFinal;
+                nested.isHotcode = isHotcode;
+                nested.isColdcode = isColdcode;
+                nested.isDiscrete = isDiscrete;
+                nested.isPrimitive = isPrimitive;
+                nested.isScalar = isScalar;
+                nested.isCloseable = isCloseable;
+                bytes ac = ArrayList.len(mAnnots);
+                for (bytes ai = 0; ai < ac; ai++) {
+                    ArrayList.add(nested.annots, (AstAnnotUse) ArrayList.get(mAnnots, ai));
+                }
+                ArrayList.close(mAnnots);
+                deconstruct(mAnnots);
+                Token nname = p.expect(TokenKind.TOK_IDENT, "expected nested class name");
+                nested.className = nname.text();
+                if (p.match(TokenKind.TOK_LT)) {
+                    parseGenericParamList(p, nested, true);
+                }
+                if (p.match(TokenKind.TOK_COLON)) {
+                    Token npname = p.expect(TokenKind.TOK_IDENT, "expected parent class name after ':'");
+                    nested.parentName = npname.text();
+                    ArrayList<string> pgArgs = ArrayList();
+                    p.parseGenericArgs(pgArgs);
+                    ArrayList.close(pgArgs);
+                    deconstruct(pgArgs);
+                }
+                if (keepMember) {
+                    parseClassBody(p, rootFile, nested);
+                    u32 nestedIdx = (u32) ArrayList.len(p.allFiles);
+                    ArrayList.add(p.allFiles, nested);
+                    ArrayList.add(rootFile.nestedFileIds, nestedIdx);
+                } else {
+                    skipBalancedBraces(p);
+                    AstFile.close(nested);
+                    deconstruct(nested);
+                }
+                continue;
+            }
+
+            if (p.match(TokenKind.TOK_KW_FN)) {
+                Token nm = p.expect(TokenKind.TOK_IDENT, "expected function name after 'fn'");
+                AstMethod m = AstMethod("", nm.text(), nm.line);
+                m.docComment = memDoc;
+                m.isPrivate = isPrivate;
+                m.isInternal = isInternal;
+                m.isAbstract = isAbstract;
+                m.isFinal = isFinal;
+                m.isOverride = isOverride;
+                m.isIntrinsic = isIntrinsic;
+                m.isInterface = isInterface;
+                m.isExtern = isExtern;
+                m.externAlias = externAlias;
+                m.isPrimitive = isPrimitive;
+                m.isGetter = isGetter;
+                m.isSetter = isSetter;
+                m.isHotcode = isHotcode;
+                m.isColdcode = isColdcode;
+                m.isDiscrete = isDiscrete;
+                m.discreteLocalX = discreteLocalX;
+                m.discreteLocalY = discreteLocalY;
+                m.discreteLocalZ = discreteLocalZ;
+                m.isNotNull = isNotNull;
+                m.isExport = isExport;
+                bytes ac = ArrayList.len(mAnnots);
+                for (bytes ai = 0; ai < ac; ai++) {
+                    ArrayList.add(m.annots, (AstAnnotUse) ArrayList.get(mAnnots, ai));
+                }
+                ArrayList.close(mAnnots);
+                deconstruct(mAnnots);
+                paramList(p, m);
+                parseMethodBody(p, m, isExtern, isIntrinsic, isAbstract);
+                if (keepMember) {
+                    ArrayList.add(out.methods, m);
+                } else {
+                    AstMethod.close(m);
+                    deconstruct(m);
+                }
+                continue;
+            }
+
+            if (p.check(TokenKind.TOK_IDENT)) {
+                Token ty = p.expect(TokenKind.TOK_IDENT, "expected type name");
+                string tyName = p.parseParameterizedPrimType(ty);
+                ArrayList<string> gargs = ArrayList();
+                p.parseGenericArgs(gargs);
+                bool retIsSlice = p.parsePostfixBlock();
+                Token nm = p.expect(TokenKind.TOK_IDENT, "expected member name");
+                if (p.check(TokenKind.TOK_LPAREN)) {
+                    AstMethod m = AstMethod(tyName, nm.text(), ty.line);
+                    m.docComment = memDoc;
+                    copyStrings(m.returnGenericArgs, gargs);
+                    ArrayList.close(gargs);
+                    deconstruct(gargs);
+                    m.returnIsSlice = retIsSlice;
+                    m.isPrivate = isPrivate;
+                    m.isInternal = isInternal;
+                    m.isAbstract = isAbstract;
+                    m.isFinal = isFinal;
+                    m.isOverride = isOverride;
+                    m.isIntrinsic = isIntrinsic;
+                    m.isInterface = isInterface;
+                    m.isExtern = isExtern;
+                    m.externAlias = externAlias;
+                    m.isPrimitive = isPrimitive;
+                    m.isGetter = isGetter;
+                    m.isSetter = isSetter;
+                    m.isHotcode = isHotcode;
+                    m.isColdcode = isColdcode;
+                    m.isDiscrete = isDiscrete;
+                    m.discreteLocalX = discreteLocalX;
+                    m.discreteLocalY = discreteLocalY;
+                    m.discreteLocalZ = discreteLocalZ;
+                    m.isNotNull = isNotNull;
+                    m.isExport = isExport;
+                    bytes ac = ArrayList.len(mAnnots);
+                    for (bytes ai = 0; ai < ac; ai++) {
+                        ArrayList.add(m.annots, (AstAnnotUse) ArrayList.get(mAnnots, ai));
+                    }
+                    ArrayList.close(mAnnots);
+                    deconstruct(mAnnots);
+                    paramList(p, m);
+                    parseMethodBody(p, m, isExtern, isIntrinsic, isAbstract);
+                    if (keepMember) {
+                        ArrayList.add(out.methods, m);
+                    } else {
+                        AstMethod.close(m);
+                        deconstruct(m);
+                    }
+                } else {
+                    freeAnnotList(mAnnots);
+                    ArrayList<Token> chainToks = ArrayList();
+                    ArrayList.add(chainToks, nm);
+                    u32 initExprId = AstKinds.NONE_ID;
+                    if (p.match(TokenKind.TOK_ASSIGN)) {
+                        while (ArrayList.len(chainToks) < 32 &&
+                               p.check(TokenKind.TOK_IDENT) &&
+                               p.peekAt(1).kind == TokenKind.TOK_ASSIGN) {
+                            ArrayList.add(chainToks, p.advance());
+                            p.advance();
+                        }
+                        initExprId = ParseExpr.expr(p);
+                    }
+                    p.expect(TokenKind.TOK_SEMI, "expected ';' after module variable");
+                    if (keepMember) {
+                        bytes cc = ArrayList.len(chainToks);
+                        for (bytes ci = 0; ci < cc; ci++) {
+                            Token ct = (Token) ArrayList.get(chainToks, ci);
+                            AstModVar mv = AstModVar(ty.text(), ct.text(), initExprId, ty.line);
+                            copyStrings(mv.genericArgs, gargs);
+                            mv.isSlice = retIsSlice;
+                            mv.isFinal = isFinal;
+                            mv.isIntrinsic = isIntrinsic;
+                            ArrayList.add(out.modVars, mv);
+                        }
+                    }
+                    ArrayList.close(chainToks);
+                    deconstruct(chainToks);
+                    ArrayList.close(gargs);
+                    deconstruct(gargs);
+                }
+                continue;
+            }
+
+            bytes remAc = ArrayList.len(mAnnots);
+            for (bytes ai = 0; ai < remAc; ai++) {
+                AstAnnotUse au = (AstAnnotUse) ArrayList.get(mAnnots, ai);
+                AstAnnotUse.close(au);
+                deconstruct(au);
+            }
+            ArrayList.close(mAnnots);
+            deconstruct(mAnnots);
+            p.error(p.peek(), "unexpected token in class body");
+            p.advance();
+        }
+
+        p.expect(TokenKind.TOK_RBRACE, "expected '}' to close class");
+        p.activeFile = prevActive;
+        p.depth = p.depth - 1;
+    }
+
+    private fn parseManifestBlock(ParseCursor p, AstFile out) {
+        p.expect(TokenKind.TOK_LBRACE, "expected '{' after '#manifest'");
+        while (!p.check(TokenKind.TOK_RBRACE) && !p.check(TokenKind.TOK_EOF)) {
+            Token keyTok = p.expect(TokenKind.TOK_IDENT, "expected field name inside '#manifest { ... }'");
+            string key = keyTok.text();
+            p.expect(TokenKind.TOK_ASSIGN, "expected '=' after manifest field name");
+            if (key == "name" || key == "package" || key == "version" ||
+                key == "mount" || key == "tier" || key == "min_vexc") {
+                Token valTok = p.expect(TokenKind.TOK_STRING, "expected string literal in '#manifest'");
+                string val = ParseCursor.stripQuotes(valTok);
+                if (key == "name") {
+                    out.manifest.name = val;
+                } else if (key == "package") {
+                    out.manifest.package = val;
+                } else if (key == "version") {
+                    out.manifest.version = val;
+                } else if (key == "mount") {
+                    out.manifest.mount = val;
+                } else if (key == "tier") {
+                    out.manifest.tier = val;
+                } else {
+                    out.manifest.minVexc = val;
+                }
+            } else if (key == "privileged") {
+                Token valTok = p.peek();
+                string vtext = valTok.text();
+                if (valTok.kind == TokenKind.TOK_IDENT && vtext == "true") {
+                    p.advance();
+                    out.manifest.privileged = true;
+                    out.manifest.hasPrivileged = true;
+                } else if (valTok.kind == TokenKind.TOK_IDENT && vtext == "false") {
+                    p.advance();
+                    out.manifest.privileged = false;
+                    out.manifest.hasPrivileged = true;
+                } else {
+                    p.error(valTok, "[MANIFEST]: 'privileged' expects true or false");
+                    p.advance();
+                }
+            } else if (key == "deps") {
+                p.expect(TokenKind.TOK_LBRACKET, "expected '[' for manifest deps list");
+                if (!p.check(TokenKind.TOK_RBRACKET)) {
+                    while (true) {
+                        Token depTok = p.expect(TokenKind.TOK_STRING, "expected dependency string literal");
+                        ArrayList.add(out.manifest.deps, ParseCursor.stripQuotes(depTok));
+                        if (!p.match(TokenKind.TOK_COMMA)) {
+                            break;
+                        }
+                    }
+                }
+                p.expect(TokenKind.TOK_RBRACKET, "expected ']' after manifest deps list");
+            } else {
+                p.error(keyTok, "[MANIFEST]: unknown field inside '#manifest'");
+                while (!p.check(TokenKind.TOK_SEMI) &&
+                       !p.check(TokenKind.TOK_RBRACE) &&
+                       !p.check(TokenKind.TOK_EOF)) {
+                    p.advance();
+                }
+            }
+            p.expect(TokenKind.TOK_SEMI, "expected ';' after manifest field");
+        }
+        p.expect(TokenKind.TOK_RBRACE, "expected '}' to close '#manifest'");
+    }
+
+    private bool parseFileImpl(ArrayList<Token> tokens, string filename, string source, AstFile outFile, ArrayList<AstFile> allFiles, bool hasAllFiles, DiagBag diags) {
+        outFile.filename = filename;
+        outFile.source = source;
+        ParseCursor p = ParseCursor(tokens, filename, outFile, allFiles, hasAllFiles, diags);
+        p.setCallbacks(ParseExpr::expr, ParseStmt::parseBlockIntoLambda);
+
+        string pendingDoc = "";
+        while (p.check(TokenKind.TOK_DIR_PACKAGE) ||
+               p.check(TokenKind.TOK_DIR_IMPORT) ||
+               p.check(TokenKind.TOK_DIR_ANNOTATION)) {
+            string iterDoc = p.takeDoc();
+            if (iterDoc.len > 0) {
+                pendingDoc = iterDoc;
+            }
+            if (p.match(TokenKind.TOK_DIR_PACKAGE)) {
+                outFile.packageName = p.dottedPath();
+                p.match(TokenKind.TOK_SEMI);
+                pendingDoc = "";
+            } else if (p.match(TokenKind.TOK_DIR_IMPORT)) {
+                u32 impLine = p.peek().line;
+                bool isExtImp = false;
+                if (p.check(TokenKind.TOK_DIR_ANNOTATION) && p.peek().text() == "#extern") {
+                    p.advance();
+                    isExtImp = true;
+                }
+                if (isExtImp) {
+                    Token pathTok = p.expect(TokenKind.TOK_STRING, "expected quoted path after '#import #extern'");
+                    string ipath = ParseCursor.stripQuotes(pathTok);
+                    if (!ParseCursor.isSafeExternHeader(ipath)) {
+                        p.error(pathTok, "[FFI-001]: invalid extern import path");
+                    }
+                    bool isVexc = ParseCursor.endsWith(ipath, ".vexc");
+                    string alias = "";
+                    if (p.match(TokenKind.TOK_COLON_COLON)) {
+                        Token aliasTok = p.expect(TokenKind.TOK_IDENT, "expected alias identifier after '::'");
+                        alias = aliasTok.text();
+                    } else {
+                        alias = ParseCursor.pathStem(ipath);
+                    }
+                    AstImport imp = AstImport(ipath, alias, impLine);
+                    imp.isExtern = true;
+                    imp.isVexc = isVexc;
+                    imp.externAlias = alias;
+                    ArrayList.add(outFile.imports, imp);
+                } else {
+                    string ipath = p.dottedPath();
+                    string cname = ParseCursor.lastDottedSegment(ipath);
+                    while (p.match(TokenKind.TOK_COLON_COLON)) {
+                        Token nseg = p.expect(TokenKind.TOK_IDENT, "expected nested class name after '::'");
+                        cname = nseg.text();
+                    }
+                    ArrayList.add(outFile.imports, AstImport(ipath, cname, impLine));
+                }
+                p.match(TokenKind.TOK_SEMI);
+                pendingDoc = "";
+            } else {
+                AstAnnotUse use = p.parseAnnotationUse();
+                u32 aid = AnnotTable.findId(use.name);
+                if (use.owner.len == 0 && aid == AnnotTable.ANNOT_DOCUMENT) {
+                    outFile.isDocument = true;
+                    if (pendingDoc.len > 0) {
+                        outFile.packageDoc = pendingDoc;
+                    }
+                    pendingDoc = "";
+                    AstAnnotUse.close(use);
+                    deconstruct(use);
+                    continue;
+                }
+                if (use.owner.len == 0 && aid == AnnotTable.ANNOT_MANIFEST) {
+                    outFile.isManifest = true;
+                    if (pendingDoc.len > 0) {
+                        outFile.packageDoc = pendingDoc;
+                    }
+                    pendingDoc = "";
+                    AstAnnotUse.close(use);
+                    deconstruct(use);
+                    parseManifestBlock(p, outFile);
+                    continue;
+                }
+                if (use.owner.len == 0 || use.owner == "Annotation") {
+                    if (aid == AnnotTable.ANNOT_HOTCODE) {
+                        outFile.isHotcode = true;
+                    } else if (aid == AnnotTable.ANNOT_COLDCODE) {
+                        outFile.isColdcode = true;
+                    } else if (aid == AnnotTable.ANNOT_DISCRETE) {
+                        outFile.isDiscrete = true;
+                    } else if (aid == AnnotTable.ANNOT_FINAL || aid == AnnotTable.ANNOT_SEALED) {
+                        outFile.isFinal = true;
+                    } else if (aid == AnnotTable.ANNOT_PRIMITIVE) {
+                        outFile.isPrimitive = true;
+                    } else if (aid == AnnotTable.ANNOT_SCALAR) {
+                        outFile.isScalar = true;
+                    } else if (aid == AnnotTable.ANNOT_CLOSEABLE) {
+                        outFile.isCloseable = true;
+                    }
+                }
+                ArrayList.add(outFile.annots, use);
+            }
+        }
+
+        string postDoc = p.takeDoc();
+        if (postDoc.len > 0) {
+            pendingDoc = postDoc;
+        }
+        if (outFile.isManifest) {
+            if (!p.check(TokenKind.TOK_EOF)) {
+                p.error(p.peek(), "[MANIFEST]: manifest.vex cannot declare classes or extra top-level items");
+            }
+            bool okMan = !p.hadError;
+            p.close();
+            deconstruct(p);
+            return okMan;
+        }
+        if (outFile.isDocument && p.check(TokenKind.TOK_EOF)) {
+            bool okDoc = !p.hadError;
+            p.close();
+            deconstruct(p);
+            return okDoc;
+        }
+        outFile.docComment = pendingDoc;
+
+        while (p.check(TokenKind.TOK_KW_PRIVATE) ||
+               p.check(TokenKind.TOK_KW_INTERNAL) ||
+               p.check(TokenKind.TOK_KW_ABSTRACT)) {
+            if (p.match(TokenKind.TOK_KW_PRIVATE)) {
+                outFile.isPrivate = true;
+            }
+            if (p.match(TokenKind.TOK_KW_INTERNAL)) {
+                outFile.isInternal = true;
+            }
+            if (p.match(TokenKind.TOK_KW_ABSTRACT)) {
+                outFile.isAbstract = true;
+            }
+        }
+
+        p.expect(TokenKind.TOK_KW_CLASS, "expected top-level 'class'");
+        Token cname = p.expect(TokenKind.TOK_IDENT, "expected class name");
+        outFile.className = cname.text();
+        if (p.match(TokenKind.TOK_LT)) {
+            parseGenericParamList(p, outFile, true);
+        }
+        if (p.match(TokenKind.TOK_COLON)) {
+            Token pname = p.expect(TokenKind.TOK_IDENT, "expected parent class name after ':'");
+            outFile.parentName = pname.text();
+            ArrayList<string> pgArgs = ArrayList();
+            p.parseGenericArgs(pgArgs);
+            ArrayList.close(pgArgs);
+            deconstruct(pgArgs);
+        }
+
+        if (annotsActiveForTarget(outFile.annots)) {
+            parseClassBody(p, outFile, outFile);
+        } else {
+            skipBalancedBraces(p);
+        }
+        if (!p.check(TokenKind.TOK_EOF)) {
+            Token extra = p.peek();
+            if (extra.kind == TokenKind.TOK_RBRACE) {
+                p.error(extra, "[PARSE-BRACES]: unmatched closing brace '}' at top level");
+            } else {
+                p.error(extra, "[PARSE-TOP]: unexpected top-level token after class body (only one top-level class per file is allowed)");
+            }
+        }
+        bool ok = !p.hadError;
+        p.close();
+        deconstruct(p);
+        return ok;
+    }
+
+    /**
+     * Parses a lexed token stream into `outFile` and appends any nested classes
+     * as self-contained `AstFile` entries in `allFiles`, recording their exact
+     * 0-based indices in `outFile.nestedFileIds`.
+     *
+     * @param tokens   lexed token list ending in `TOK_EOF`
+     * @param filename source file path for diagnostics
+     * @param source   full source text buffer
+     * @param outFile  caller-owned root `AstFile` to populate
+     * @param allFiles caller-owned flattened file list receiving nested classes
+     * @param diags    diagnostic collector receiving parse errors
+     * @return `true` when parsing succeeded with no syntax errors
+     */
+    bool parseFileWithNested(ArrayList<Token> tokens, string filename, string source, AstFile outFile, ArrayList<AstFile> allFiles, DiagBag diags) {
+        return parseFileImpl(tokens, filename, source, outFile, allFiles, true, diags);
+    }
+
+    /**
+     * Parses a lexed token stream into `outFile` (diagnosing any nested classes
+     * and releasing temporary nested `AstFile` nodes before returning). Use
+     * `parseFileWithNested` to retain nested classes for checking and codegen.
+     *
+     * @param tokens   lexed token list ending in `TOK_EOF`
+     * @param filename source file path for diagnostics
+     * @param source   full source text buffer
+     * @param outFile  caller-owned root `AstFile` to populate
+     * @param diags    diagnostic collector receiving parse errors
+     * @return `true` when parsing succeeded with no syntax errors
+     */
+    bool parseFile(ArrayList<Token> tokens, string filename, string source, AstFile outFile, DiagBag diags) {
+        ArrayList<AstFile> tmpNested = ArrayList();
+        bool ok = parseFileImpl(tokens, filename, source, outFile, tmpNested, false, diags);
+        bytes n = ArrayList.len(tmpNested);
+        for (bytes i = 0; i < n; i++) {
+            AstFile nf = (AstFile) ArrayList.get(tmpNested, i);
+            AstFile.close(nf);
+            deconstruct(nf);
+        }
+        ArrayList.close(tmpNested);
+        deconstruct(tmpNested);
+        ArrayList.clear(outFile.nestedFileIds);
+        return ok;
+    }
+}
