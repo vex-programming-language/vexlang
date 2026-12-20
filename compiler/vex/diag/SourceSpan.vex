@@ -1,0 +1,114 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.diag
+
+#import compiler.vex.diag.DiagSeverity
+
+/**
+ * Source location range attached to tokens, AST nodes, and compiler
+ * diagnostics.
+ *
+ * How it works: records a file path, 1-based start and end line/column pairs,
+ * and a `DiagSeverity.LOC_*` display mode matching `VexDiagLocMode` in
+ * `compiler/c23/diag/diag.h`.
+ *
+ * Memory, Ownership & `#hotcode`: holds a borrowed `string` path and scalar
+ * coordinates; allocated in the active arena on construction.
+ *
+ * Scope and Limitations:
+ * - Line and column numbers are 1-based when present (`0` when unavailable).
+ * - `file` is borrowed; never `deconstruct` it through `SourceSpan`.
+ *
+ * Example:
+ * ```vex
+ * SourceSpan sp = SourceSpan.fromPoint("Main.vex", 12, 4, DiagSeverity.LOC_FILE_LINE_COL);
+ * deconstruct(sp);
+ * ```
+ *
+ * @field file    source file path (borrowed string)
+ * @field line    1-based start line (`0` if unavailable)
+ * @field col     1-based start column (`0` if unavailable)
+ * @field endLine 1-based end line (`0` if unavailable)
+ * @field endCol  1-based end column (`0` if unavailable)
+ * @field locMode `DiagSeverity.LOC_*` display mode
+ * @see compiler.vex.diag.DiagSeverity
+ * @see compiler.vex.diag.DiagEntry
+ */
+class SourceSpan {
+    struct {
+        string file,
+        u32 line,
+        u32 col,
+        u32 endLine,
+        u32 endCol,
+        u8 locMode
+    }
+
+    /**
+     * Constructs a source span covering `(line, col)` through `(endLine, endCol)`.
+     *
+     * @param file    source file path
+     * @param line    1-based start line
+     * @param col     1-based start column
+     * @param endLine 1-based end line
+     * @param endCol  1-based end column
+     * @param locMode `DiagSeverity.LOC_*` display mode
+     */
+    construct(string file, u32 line, u32 col, u32 endLine, u32 endCol, u8 locMode) {
+        self.file = file;
+        self.line = line;
+        self.col = col;
+        self.endLine = endLine;
+        self.endCol = endCol;
+        self.locMode = locMode;
+    }
+
+    /**
+     * Creates a zero-width span anchored at `(line, col)` inside `file`.
+     *
+     * @param file    source file path
+     * @param line    1-based line number
+     * @param col     1-based column number
+     * @param locMode `DiagSeverity.LOC_*` display mode
+     * @return point `SourceSpan`
+     */
+    SourceSpan fromPoint(string file, u32 line, u32 col, u8 locMode) {
+        return SourceSpan(file, line, col, line, col, locMode);
+    }
+
+    /**
+     * Creates an empty location span with `DiagSeverity.LOC_NONE`.
+     *
+     * @return empty `SourceSpan`
+     */
+    SourceSpan none() {
+        return SourceSpan("", 0, 0, 0, 0, DiagSeverity.LOC_NONE);
+    }
+
+    /**
+     * Returns a copy of this span with its `locMode` replaced.
+     *
+     * @param self    source span instance
+     * @param locMode replacement `DiagSeverity.LOC_*` display mode
+     * @return newly constructed `SourceSpan` copy
+     */
+    SourceSpan withLocMode(self, u8 locMode) {
+        return SourceSpan(self.file, self.line, self.col, self.endLine, self.endCol, locMode);
+    }
+}

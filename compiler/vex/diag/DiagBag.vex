@@ -1,0 +1,367 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.diag
+
+#import compiler.vex.diag.DiagCatalog
+#import compiler.vex.diag.DiagEntry
+#import compiler.vex.diag.DiagSeverity
+#import compiler.vex.diag.SourceSpan
+#import vex.lang.Console
+#import vex.re.StringBuilder
+#import vex.structures.ArrayList
+
+/**
+ * Collector and formatter for compiler diagnostics across lexing, parsing,
+ * checking, Doctor verification, and emission.
+ *
+ * How it works: appends owned `DiagEntry` records into an `ArrayList<DiagEntry>`,
+ * maintains `errorCount` and `warnCount` totals, optionally prints each entry to
+ * stderr immediately when `emitToStderr` is `true`, and formats entries using
+ * `StringBuilder` according to each entry's `SourceSpan.locMode`.
+ *
+ * Memory, Ownership & `#hotcode`: owns `entries` and every `DiagEntry` stored
+ * inside it. Call `close(bag)` before `deconstruct(bag)` so all entries and the
+ * backing `ArrayList` are released cleanly. Not `#hotcode`-safe.
+ *
+ * Scope and Limitations:
+ * - `emit` and `emitById` copy `span` fields into a freshly owned `SourceSpan`
+ *   so callers retain ownership of the `SourceSpan` argument they pass.
+ * - `printAll` writes via `Console.error(...)` (stderr with trailing newline).
+ * - `formatEntry` returns plain text without ANSI escapes; `printAll` wraps
+ *   output in ANSI colors when `DiagSeverity.useColor()` returns `true`.
+ *
+ * Example:
+ * ```vex
+ * DiagBag bag = DiagBag();
+ * SourceSpan sp = SourceSpan.fromPoint("Main.vex", 1, 1, DiagSeverity.LOC_FILE_LINE_COL);
+ * bag.error("PARSE", "parse error", sp, "expected ';'");
+ * bool failed = bag.hasErrors();
+ * deconstruct(sp);
+ * bag.close();
+ * deconstruct(bag);
+ * ```
+ *
+ * @field entries        owned list of recorded `DiagEntry` handles
+ * @field errorCount     count of `DiagSeverity.ERR` entries recorded
+ * @field warnCount      count of `DiagSeverity.WARN` entries recorded
+ * @field strictWarnings when `true`, `hasErrors()` treats warnings as errors
+ * @field emitToStderr   when `true`, emits each diagnostic to stderr on record
+ * @field closed         idempotency guard for `close`
+ * @see compiler.vex.diag.DiagCatalog
+ * @see compiler.vex.diag.DiagEntry
+ */
+class DiagBag {
+    struct {
+        ArrayList<DiagEntry> entries,
+        u32 errorCount,
+        u32 warnCount,
+        bool strictWarnings,
+        bool emitToStderr,
+        bool closed
+    }
+
+    /**
+     * Constructs an empty diagnostic collector with `strictWarnings = false`
+     * and `emitToStderr = false`.
+     */
+    construct() {
+        self.entries = ArrayList();
+        self.errorCount = 0;
+        self.warnCount = 0;
+        self.strictWarnings = false;
+        self.emitToStderr = false;
+        self.closed = false;
+    }
+
+    /**
+     * Constructs an empty diagnostic collector with explicit strict-warning
+     * and stderr-streaming flags.
+     *
+     * @param strictWarnings treat warnings as errors in `hasErrors()`
+     * @param emitToStderr   write each diagnostic to stderr when recorded
+     */
+    construct(bool strictWarnings, bool emitToStderr) {
+        self.entries = ArrayList();
+        self.errorCount = 0;
+        self.warnCount = 0;
+        self.strictWarnings = strictWarnings;
+        self.emitToStderr = emitToStderr;
+        self.closed = false;
+    }
+
+    /**
+     * Emits one formatted entry to stderr, optionally tinted with ANSI codes.
+     *
+     * @param self  diagnostic bag instance
+     * @param entry entry to write
+     */
+    private fn writeEntryToStderr(self, DiagEntry entry) {
+        string plain = self.formatEntry(entry);
+        if (DiagSeverity.useColor()) {
+            string col = DiagSeverity.colorCode(entry.severity);
+            string rst = DiagSeverity.resetCode();
+            Console.error(col, plain, rst);
+        } else {
+            Console.error(plain);
+        }
+    }
+
+    /**
+     * Records a diagnostic entry, copying `span` so the caller retains ownership
+     * of its span argument.
+     *
+     * @param self     diagnostic bag instance
+     * @param severity `DiagSeverity.ERR`..`HINT`
+     * @param diagId   catalog id or `DiagCatalog.DIAG_COUNT` for ad-hoc
+     * @param code     short diagnostic code
+     * @param category category label
+     * @param span     borrowed source location span
+     * @param message  formatted message text
+     */
+    fn emit(self, u8 severity, u32 diagId, string code, string category, SourceSpan span, string message) {
+        if (self.closed) {
+            return;
+        }
+        SourceSpan ownedSpan = SourceSpan(span.file, span.line, span.col, span.endLine, span.endCol, span.locMode);
+        DiagEntry entry = DiagEntry(severity, diagId, code, category, ownedSpan, message);
+        ArrayList.add(self.entries, entry);
+        if (severity == DiagSeverity.ERR) {
+            self.errorCount = self.errorCount + 1;
+        } else if (severity == DiagSeverity.WARN) {
+            self.warnCount = self.warnCount + 1;
+        }
+        if (self.emitToStderr) {
+            self.writeEntryToStderr(entry);
+        }
+    }
+
+    /**
+     * Records a diagnostic using metadata looked up from `DiagCatalog` by id,
+     * applying the catalog entry's canonical `locMode`.
+     *
+     * @param self    diagnostic bag instance
+     * @param diagId  `DiagCatalog.DIAG_*` constant
+     * @param span    borrowed source location span
+     * @param message formatted message text
+     */
+    fn emitById(self, u32 diagId, SourceSpan span, string message) {
+        if (self.closed) {
+            return;
+        }
+        u8 sev = DiagCatalog.lookupSeverity(diagId);
+        string code = DiagCatalog.lookupCode(diagId);
+        string cat = DiagCatalog.lookupCategory(diagId);
+        u8 mode = DiagCatalog.lookupLocMode(diagId);
+        SourceSpan adjusted = SourceSpan(span.file, span.line, span.col, span.endLine, span.endCol, mode);
+        self.emit(sev, diagId, code, cat, adjusted, message);
+        deconstruct(adjusted);
+    }
+
+    /**
+     * Records an ad-hoc error diagnostic (`DiagSeverity.ERR`).
+     *
+     * @param self     diagnostic bag instance
+     * @param code     short diagnostic code
+     * @param category category label
+     * @param span     borrowed source location span
+     * @param message  formatted message text
+     */
+    fn error(self, string code, string category, SourceSpan span, string message) {
+        self.emit(DiagSeverity.ERR, DiagCatalog.DIAG_COUNT, code, category, span, message);
+    }
+
+    /**
+     * Records an ad-hoc warning diagnostic (`DiagSeverity.WARN`).
+     *
+     * @param self     diagnostic bag instance
+     * @param code     short diagnostic code
+     * @param category category label
+     * @param span     borrowed source location span
+     * @param message  formatted message text
+     */
+    fn warn(self, string code, string category, SourceSpan span, string message) {
+        self.emit(DiagSeverity.WARN, DiagCatalog.DIAG_COUNT, code, category, span, message);
+    }
+
+    /**
+     * Records an ad-hoc note diagnostic (`DiagSeverity.NOTE`).
+     *
+     * @param self     diagnostic bag instance
+     * @param code     short diagnostic code
+     * @param category category label
+     * @param span     borrowed source location span
+     * @param message  formatted message text
+     */
+    fn note(self, string code, string category, SourceSpan span, string message) {
+        self.emit(DiagSeverity.NOTE, DiagCatalog.DIAG_COUNT, code, category, span, message);
+    }
+
+    /**
+     * Records an ad-hoc hint diagnostic (`DiagSeverity.HINT`).
+     *
+     * @param self     diagnostic bag instance
+     * @param code     short diagnostic code
+     * @param category category label
+     * @param span     borrowed source location span
+     * @param message  formatted message text
+     */
+    fn hint(self, string code, string category, SourceSpan span, string message) {
+        self.emit(DiagSeverity.HINT, DiagCatalog.DIAG_COUNT, code, category, span, message);
+    }
+
+    /**
+     * Reports whether any error was recorded, or any warning when
+     * `strictWarnings` is enabled.
+     *
+     * @param self diagnostic bag instance
+     * @return `true` when compilation should fail
+     */
+    bool hasErrors(self) {
+        return self.errorCount > 0 || (self.strictWarnings && self.warnCount > 0);
+    }
+
+    /**
+     * Reports whether at least one warning was recorded.
+     *
+     * @param self diagnostic bag instance
+     * @return `true` when `warnCount > 0`
+     */
+    bool hasWarnings(self) {
+        return self.warnCount > 0;
+    }
+
+    /**
+     * Returns the total number of recorded diagnostic entries.
+     *
+     * @param self diagnostic bag instance
+     * @return entry count
+     */
+    bytes count(self) {
+        if (self.closed) {
+            return 0;
+        }
+        return ArrayList.len(self.entries);
+    }
+
+    /**
+     * Returns the recorded `DiagEntry` at 0-based index `idx`.
+     *
+     * @param self diagnostic bag instance
+     * @param idx  0-based entry index
+     * @return borrowed `DiagEntry` handle stored in this bag
+     */
+    DiagEntry get(self, bytes idx) {
+        return ArrayList.get(self.entries, idx);
+    }
+
+    /**
+     * Formats a single `DiagEntry` as plain text matching C23 `diag.c` layout:
+     * `<loc>: <category> [<code>]: <message>`.
+     *
+     * @param self  diagnostic bag instance
+     * @param entry entry to format
+     * @return formatted plain-text diagnostic line
+     */
+    string formatEntry(self, DiagEntry entry) {
+        StringBuilder sb = StringBuilder(128);
+        SourceSpan sp = entry.span;
+        if (sp.locMode == DiagSeverity.LOC_FILE && sp.file.len > 0) {
+            sb.append(sp.file);
+            sb.append(": ");
+        } else if (sp.locMode == DiagSeverity.LOC_FILE_LINE && sp.file.len > 0) {
+            sb.append(sp.file);
+            sb.appendChar((utf8) ':');
+            sb.appendU64((u64) sp.line);
+            sb.append(": ");
+        } else if (sp.locMode == DiagSeverity.LOC_FILE_LINE_COL && sp.file.len > 0) {
+            sb.append(sp.file);
+            sb.appendChar((utf8) ':');
+            sb.appendU64((u64) sp.line);
+            sb.appendChar((utf8) ':');
+            sb.appendU64((u64) sp.col);
+            sb.append(": ");
+        }
+        if (entry.category.len > 0) {
+            sb.append(entry.category);
+        } else {
+            sb.append(DiagSeverity.severityLabel(entry.severity));
+        }
+        if (entry.code.len > 0) {
+            sb.append(" [");
+            sb.append(entry.code);
+            sb.appendChar((utf8) ']');
+        }
+        sb.append(": ");
+        sb.append(entry.message);
+        string out = sb.toString();
+        deconstruct(sb);
+        return out;
+    }
+
+    /**
+     * Prints all recorded entries to stderr in insertion order.
+     *
+     * @param self diagnostic bag instance
+     */
+    fn printAll(self) {
+        if (self.closed) {
+            return;
+        }
+        bytes n = ArrayList.len(self.entries);
+        for (bytes i = 0; i < n; i++) {
+            DiagEntry e = ArrayList.get(self.entries, i);
+            self.writeEntryToStderr(e);
+        }
+    }
+
+    /**
+     * Releases every recorded `DiagEntry` and resets counters while keeping
+     * the backing `ArrayList` allocated for reuse.
+     *
+     * @param self diagnostic bag instance
+     */
+    fn clear(self) {
+        if (self.closed) {
+            return;
+        }
+        bytes n = ArrayList.len(self.entries);
+        for (bytes i = 0; i < n; i++) {
+            DiagEntry e = ArrayList.get(self.entries, i);
+            e.close();
+            deconstruct(e);
+        }
+        ArrayList.clear(self.entries);
+        self.errorCount = 0;
+        self.warnCount = 0;
+    }
+
+    /**
+     * Releases all owned entries and the backing `ArrayList` idempotently.
+     *
+     * @param self diagnostic bag instance
+     */
+    fn close(self) {
+        if (!self.closed) {
+            self.clear();
+            ArrayList.close(self.entries);
+            deconstruct(self.entries);
+            self.closed = true;
+        }
+    }
+}

@@ -1,0 +1,158 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.diag
+
+#import vex.lang.Console
+#import vex.lang.System
+
+/**
+ * Diagnostic severity levels, location display modes, labels, and ANSI color
+ * policy matching `VexDiagSeverity`, `VexDiagLocMode`, and color helpers in
+ * `compiler/c23/diag/diag.h` and `diag.c`.
+ *
+ * How it works: defines `ERR`..`HINT` (`0..3`) and `LOC_NONE`..`LOC_FILE_LINE_COL`
+ * (`0..3`) constants, resolves ANSI color enablement from environment variables
+ * and `Console.isTty()`, and maps severities to labels and ANSI SGR prefixes.
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`).
+ * Label and color helpers perform zero allocations; `useColor` queries host
+ * environment variables via `System.env`.
+ *
+ * Scope and Limitations:
+ * - `core.lang.System.env(name)` returns `""` both when unset and when set to
+ *   an empty string, so `NO_COLOR=""` is treated as unset here (unlike C23
+ *   `getenv("NO_COLOR") != nullptr`).
+ * - `core.lang.Console.isTty()` inspects stdout rather than stderr because no
+ *   `isatty(stderr)` intrinsic exists in `core.lang.Console`.
+ *
+ * Example:
+ * ```vex
+ * string label = DiagSeverity.severityLabel(DiagSeverity.ERR);
+ * string code = DiagSeverity.colorCode(DiagSeverity.ERR);
+ * bool ansi = DiagSeverity.useColor();
+ * ```
+ *
+ * @field ERR               fatal/error diagnostic severity (0)
+ * @field WARN              warning diagnostic severity (1)
+ * @field NOTE              informational note severity (2)
+ * @field HINT              style/improvement hint severity (3)
+ * @field LOC_NONE          omit location prefix (0)
+ * @field LOC_FILE          print `file` only (1)
+ * @field LOC_FILE_LINE     print `file:line` (2)
+ * @field LOC_FILE_LINE_COL print `file:line:col` (3)
+ */
+class DiagSeverity {
+    #final u8 ERR = 0;
+    #final u8 WARN = 1;
+    #final u8 NOTE = 2;
+    #final u8 HINT = 3;
+
+    #final u8 LOC_NONE = 0;
+    #final u8 LOC_FILE = 1;
+    #final u8 LOC_FILE_LINE = 2;
+    #final u8 LOC_FILE_LINE_COL = 3;
+
+    /**
+     * Reports whether diagnostic output should emit ANSI color escapes,
+     * mirroring `vex_diag_use_color()` in `compiler/c23/diag/diag.c`.
+     *
+     * @return `true` when ANSI color output is enabled
+     */
+    bool useColor() {
+        if (System.env("NO_COLOR").len > 0) {
+            return false;
+        }
+        string clicolor = System.env("CLICOLOR");
+        if (clicolor == "0") {
+            return false;
+        }
+        if (System.env("VEX_FORCE_COLOR").len > 0 ||
+            System.env("CLICOLOR_FORCE").len > 0 ||
+            System.env("FORCE_COLOR").len > 0 ||
+            System.env("JETBRAINS_IDE").len > 0 ||
+            System.env("TERMINAL_EMULATOR").len > 0 ||
+            System.env("TERM_PROGRAM").len > 0) {
+            return true;
+        }
+        string term = System.env("TERM");
+        if (term.len > 0 && term != "dumb") {
+            return true;
+        }
+        return Console.isTty();
+    }
+
+    /**
+     * Returns the lowercase display label for `severity`.
+     *
+     * @param severity `ERR`, `WARN`, `NOTE`, or `HINT`
+     * @return `"error"`, `"warning"`, `"note"`, or `"hint"`
+     */
+    string severityLabel(u8 severity) {
+        switch (severity) {
+            case 0: { return "error"; }
+            case 1: { return "warning"; }
+            case 2: { return "note"; }
+            case 3: { return "hint"; }
+            else: { return "error"; }
+        }
+    }
+
+    /**
+     * Returns the bold ANSI SGR prefix for `severity`, matching
+     * `vex_diag_color_code()` in `compiler/c23/diag/diag.c`.
+     *
+     * @param severity `ERR`, `WARN`, `NOTE`, or `HINT`
+     * @return ANSI escape sequence, or `""` for unknown severity
+     */
+    string colorCode(u8 severity) {
+        switch (severity) {
+            case 0: { return "\x1b[1;31m"; }
+            case 1: { return "\x1b[1;33m"; }
+            case 2: { return "\x1b[1;36m"; }
+            case 3: { return "\x1b[1;34m"; }
+            else: { return ""; }
+        }
+    }
+
+    /**
+     * Returns the regular ANSI SGR prefix for source-line highlighting,
+     * matching `vex_diag_line_color_code()` in `compiler/c23/diag/diag.c`.
+     *
+     * @param severity `ERR`, `WARN`, `NOTE`, or `HINT`
+     * @return ANSI escape sequence, or `""` for unknown severity
+     */
+    string lineColorCode(u8 severity) {
+        switch (severity) {
+            case 0: { return "\x1b[31m"; }
+            case 1: { return "\x1b[33m"; }
+            case 2: { return "\x1b[36m"; }
+            case 3: { return "\x1b[34m"; }
+            else: { return ""; }
+        }
+    }
+
+    /**
+     * Returns the ANSI SGR reset sequence.
+     *
+     * @return `"\x1b[0m"`
+     */
+    string resetCode() {
+        return "\x1b[0m";
+    }
+}
