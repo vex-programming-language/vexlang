@@ -18,6 +18,7 @@ typedef struct VexEmitLocal {
     bool          isAtomic;
     bool          isFnVar;
     bool          fnVariadic;
+    bool          autoDrop;
     VexStr        fnVarParam0;
     VexStr        paramVariant;
 } VexEmitLocal;
@@ -76,7 +77,10 @@ typedef struct VexEmitCtx {
     u32                   ctxDepth;
     u32                   ctxIds[32];
     u32                   loopCtxDepths[32];
+    bytes                 loopLocalDepths[32];
     u32                   loopDepth;
+    bytes                 breakLocalDepths[32];
+    u32                   breakDepth;
     u32                   nextCtxId;
     VexParLoopThunk      *parThunks;
     bytes                 parThunkCount;
@@ -134,9 +138,9 @@ readonly VexFile *VexEmit_getPrimWrapperClass(readonly VexEmitCtx *ctx, readonly
 VexStr VexEmit_inferExprType(readonly VexEmitCtx *ctx, readonly VexExpr *e, bool *outIsSlice);
 bool VexEmit_isAggregateZeroType(readonly VexEmitCtx *ctx, VexStr ty, bool isSlice);
 bool VexEmit_isAnyExpr(readonly VexEmitCtx *ctx, readonly VexExpr *arg);
-bool VexEmit_isBlockInstantiator(readonly VexEmitCtx *ctx, readonly VexExpr *e, VexStr *outElemTy);
 bool VexEmit_isBuiltinIntrinsicClass(VexStr name);
 bool VexEmit_isClassHandleType(readonly VexEmitCtx *ctx, VexStr ty, bool isSlice);
+bool VexEmit_isDynamicLibHeader(VexStr h);
 bool VexEmit_isFloatTypeName(VexStr ty);
 bool VexEmit_isHeaderConstExpr(readonly VexExpr *e);
 bool VexEmit_isLocalAtomic(readonly VexEmitCtx *ctx, VexStr name);

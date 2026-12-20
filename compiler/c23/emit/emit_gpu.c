@@ -392,6 +392,49 @@ static string VexGpu_mapType(VexGpuTarget target, VexStr t)
             return mapped;
         }
     }
+    char mKind = 0;
+    u32 mDim = 0u;
+    VexStr mElem;
+    mElem.data = nullptr;
+    mElem.len = 0u;
+    if (vex_prim_decode_math_type(t, VexStr_fromParts(nullptr, 0u), &mKind, &mDim, &mElem) && mElem.len > 0u) {
+        if (mKind == 'v') {
+            if (VexStr_equalsC(mElem, "f32")) {
+                if (target == VEX_GPU_METAL) {
+                    return mDim == 2u ? "float2" : (mDim == 3u ? "float3" : "float4");
+                }
+                return mDim == 2u ? "vec2" : (mDim == 3u ? "vec3" : "vec4");
+            }
+            if (VexStr_equalsC(mElem, "i32")) {
+                if (target == VEX_GPU_METAL) {
+                    return mDim == 2u ? "int2" : (mDim == 3u ? "int3" : "int4");
+                }
+                return mDim == 2u ? "ivec2" : (mDim == 3u ? "ivec3" : "ivec4");
+            }
+            if (VexStr_equalsC(mElem, "u32")) {
+                if (target == VEX_GPU_METAL) {
+                    return mDim == 2u ? "uint2" : (mDim == 3u ? "uint3" : "uint4");
+                }
+                return mDim == 2u ? "uvec2" : (mDim == 3u ? "uvec3" : "uvec4");
+            }
+            if (VexStr_equalsC(mElem, "f16") && target == VEX_GPU_METAL) {
+                return mDim == 2u ? "half2" : (mDim == 3u ? "half3" : "half4");
+            }
+            if (VexStr_equalsC(mElem, "f64") && target != VEX_GPU_METAL) {
+                return mDim == 2u ? "dvec2" : (mDim == 3u ? "dvec3" : "dvec4");
+            }
+        } else if (mKind == 'm') {
+            if (VexStr_equalsC(mElem, "f32")) {
+                if (target == VEX_GPU_METAL) {
+                    return mDim == 2u ? "float2x2" : (mDim == 3u ? "float3x3" : "float4x4");
+                }
+                return mDim == 2u ? "mat2" : (mDim == 3u ? "mat3" : "mat4");
+            }
+            if (VexStr_equalsC(mElem, "f64") && target != VEX_GPU_METAL) {
+                return mDim == 2u ? "dmat2" : (mDim == 3u ? "dmat3" : "dmat4");
+            }
+        }
+    }
     return "float";
 }
 
@@ -556,8 +599,8 @@ static void VexGpu_emitIntLit(VexGpuEmitCtx *ctx, VexStr lit)
 
 static bool VexGpu_isFix64Type(VexStr ty)
 {
-    return VexStr_equalsC(ty, "fix64") || VexStr_equalsC(ty, "vec2q") ||
-           VexStr_equalsC(ty, "vec3q") || VexStr_equalsC(ty, "vec4q");
+    return VexStr_equalsC(ty, "fix64") || VexStr_equalsC(ty, "Vec2_fix64") ||
+           VexStr_equalsC(ty, "Vec3_fix64") || VexStr_equalsC(ty, "Vec4_fix64");
 }
 
 static VexStr VexGpu_inferExprType(readonly VexGpuEmitCtx *ctx, readonly VexExpr *e)
@@ -751,19 +794,19 @@ static void VexGpu_emitExpr(VexGpuEmitCtx *ctx, readonly VexExpr *e)
                 VexGpuBuf_putc(out, ')');
                 break;
             }
-            if (VexStr_equalsC(srcTy, "vec2q") && VexStr_equalsC(dstTy, "vec2f")) {
+            if (VexStr_equalsC(srcTy, "Vec2_fix64") && VexStr_equalsC(dstTy, "Vec2_f32")) {
                 VexGpuBuf_puts(out, "_vex_vec2q_to_f32(");
                 VexGpu_emitExpr(ctx, op);
                 VexGpuBuf_putc(out, ')');
                 break;
             }
-            if (VexStr_equalsC(srcTy, "vec3q") && VexStr_equalsC(dstTy, "vec3f")) {
+            if (VexStr_equalsC(srcTy, "Vec3_fix64") && VexStr_equalsC(dstTy, "Vec3_f32")) {
                 VexGpuBuf_puts(out, "_vex_vec3q_to_f32(");
                 VexGpu_emitExpr(ctx, op);
                 VexGpuBuf_putc(out, ')');
                 break;
             }
-            if (VexStr_equalsC(srcTy, "vec4q") && VexStr_equalsC(dstTy, "vec4f")) {
+            if (VexStr_equalsC(srcTy, "Vec4_fix64") && VexStr_equalsC(dstTy, "Vec4_f32")) {
                 VexGpuBuf_puts(out, "_vex_vec4q_to_f32(");
                 VexGpu_emitExpr(ctx, op);
                 VexGpuBuf_putc(out, ')');
