@@ -115,7 +115,6 @@ static bool VexFront_isBuiltinSkip(VexStr name)
 {
     return VexStr_equalsC(name, "Class") ||
            VexStr_equalsC(name, "Console") ||
-           VexStr_equalsC(name, "System") ||
            VexStr_equalsC(name, "Range") ||
            VexStr_equalsC(name, "Annotation") ||
            VexStr_equalsC(name, "Object") ||
@@ -188,6 +187,14 @@ static bool VexFront_hasStdlibMarker(string dir)
     char cand[1024];
     if (!dir || dir[0] == '\0') {
         return false;
+    }
+    snprintf(cand, sizeof(cand), "%s/library/core/primitive/Primitive.vex", dir);
+    if (VexFront_fileExists(cand)) {
+        return true;
+    }
+    snprintf(cand, sizeof(cand), "%s/library/core/lang/Console.vex", dir);
+    if (VexFront_fileExists(cand)) {
+        return true;
     }
     snprintf(cand, sizeof(cand), "%s/core/primitive/Primitive.vex", dir);
     if (VexFront_fileExists(cand)) {
@@ -338,7 +345,22 @@ static bool VexFront_resolveImportPath(VexCompilerArena *arena, string fromFile,
             return true;
         }
         if (imp.path.len > 4u && memcmp(imp.path.data, "vex.", 4u) == 0) {
+            snprintf(cand, sizeof(cand), "%s/library/core/%s", stdlibDir, relPath + 4);
+            if (VexFront_fileExists(cand)) {
+                *outPath = VexFront_dupStr(arena, cand);
+                return true;
+            }
+            snprintf(cand, sizeof(cand), "%s/library/others/%s", stdlibDir, relPath + 4);
+            if (VexFront_fileExists(cand)) {
+                *outPath = VexFront_dupStr(arena, cand);
+                return true;
+            }
             snprintf(cand, sizeof(cand), "%s/core/%s", stdlibDir, relPath + 4);
+            if (VexFront_fileExists(cand)) {
+                *outPath = VexFront_dupStr(arena, cand);
+                return true;
+            }
+            snprintf(cand, sizeof(cand), "%s/others/%s", stdlibDir, relPath + 4);
             if (VexFront_fileExists(cand)) {
                 *outPath = VexFront_dupStr(arena, cand);
                 return true;
@@ -355,6 +377,11 @@ static bool VexFront_resolveImportPath(VexCompilerArena *arena, string fromFile,
             }
         }
         if (imp.path.len > 5u && memcmp(imp.path.data, "core.", 5u) == 0) {
+            snprintf(cand, sizeof(cand), "%s/library/core/%s", stdlibDir, relPath + 5);
+            if (VexFront_fileExists(cand)) {
+                *outPath = VexFront_dupStr(arena, cand);
+                return true;
+            }
             snprintf(cand, sizeof(cand), "%s/%s", stdlibDir, relPath + 5);
             if (VexFront_fileExists(cand)) {
                 *outPath = VexFront_dupStr(arena, cand);
@@ -580,14 +607,23 @@ bool vex_front_compile_source(const char *src, size_t srcLen, const char *virtua
     if (ok) {
         static readonly string preludeNames[] = {
             "Primitive", "AnnotationTarget", "AnnotationRetention", "Annotation",
-            "Array", "Atomic", "Final", "Future", "Lazy", "Mail", "Maybe",
-            "Parallel", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual"
+            "Array", "Atomic", "Coexist", "Final", "Future", "Lazy", "Mail", "Maybe",
+            "Parallel", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual",
+            "Vec2", "Vec3", "Vec4", "Mat2", "Mat3", "Mat4", "Rect"
         };
         bytes preludeCount = sizeof(preludeNames) / sizeof(preludeNames[0]);
         string primDir = nullptr;
         for (bytes s = 0u; s < dirs.count && !primDir; s++) {
             string base = dirs.items[s];
             bytes blen = strlen(base);
+            char *p0 = (char *) VexCompilerArena_alloc(&arena, blen + 40u);
+            snprintf(p0, blen + 40u, "%s/library/core/primitive/Primitive.vex", base);
+            if (VexFront_fileExists(p0)) {
+                char *d0 = (char *) VexCompilerArena_alloc(&arena, blen + 26u);
+                snprintf(d0, blen + 26u, "%s/library/core/primitive", base);
+                primDir = d0;
+                break;
+            }
             char *p1 = (char *) VexCompilerArena_alloc(&arena, blen + 32u);
             snprintf(p1, blen + 32u, "%s/core/primitive/Primitive.vex", base);
             if (VexFront_fileExists(p1)) {
@@ -1399,14 +1435,23 @@ bool vex_front_analyze_source(const char *src, size_t srcLen, const char *virtua
 
         static readonly string preludeNames[] = {
             "Primitive", "AnnotationTarget", "AnnotationRetention", "Annotation",
-            "Array", "Atomic", "Final", "Future", "Lazy", "Mail", "Maybe",
-            "Parallel", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual"
+            "Array", "Atomic", "Coexist", "Final", "Future", "Lazy", "Mail", "Maybe",
+            "Parallel", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual",
+            "Vec2", "Vec3", "Vec4", "Mat2", "Mat3", "Mat4", "Rect"
         };
         bytes preludeCount = sizeof(preludeNames) / sizeof(preludeNames[0]);
         string primDir = nullptr;
         for (bytes s = 0u; s < dirs.count && !primDir; s++) {
             string base = dirs.items[s];
             bytes blen = strlen(base);
+            char *p0 = (char *) VexCompilerArena_alloc(&arena, blen + 40u);
+            snprintf(p0, blen + 40u, "%s/library/core/primitive/Primitive.vex", base);
+            if (VexFront_fileExists(p0)) {
+                char *d0 = (char *) VexCompilerArena_alloc(&arena, blen + 26u);
+                snprintf(d0, blen + 26u, "%s/library/core/primitive", base);
+                primDir = d0;
+                break;
+            }
             char *p1 = (char *) VexCompilerArena_alloc(&arena, blen + 32u);
             snprintf(p1, blen + 32u, "%s/core/primitive/Primitive.vex", base);
             if (VexFront_fileExists(p1)) {
