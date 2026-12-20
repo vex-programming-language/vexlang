@@ -16,7 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
  */
 
-#import core.io.File
+#import vex.io.File
 
 /**
  * Self-hosted `.vexc` v0.2 bytecode safety and proof verifier written in pure Vex.
@@ -371,7 +371,7 @@ class Doctor {
         if (nameCount > buf.len) {
             return 1;
         }
-        u8[] nameKinds = Array(nameCount + 1);
+        array<u8> nameKinds = Array(nameCount + 1);
         for (bytes ni = 0; ni < nameCount; ni++) {
             if (pos + 10 > buf.len) {
                 return 1;
@@ -381,7 +381,7 @@ class Doctor {
             if (textPos + nlen > buf.len) {
                 return 1;
             }
-            s8(nameKinds, ni, classifyTypeName(buf, textPos, nlen));
+            s8(nameKinds.view(), ni, classifyTypeName(buf, textPos, nlen));
             pos = textPos + nlen;
         }
 
@@ -455,7 +455,7 @@ class Doctor {
             if (paramCount > buf.len) {
                 return 1;
             }
-            u8[] paramBounded = Array(paramCount + 1);
+            array<u8> paramBounded = Array(paramCount + 1);
             for (bytes pi = 0; pi < paramCount; pi++) {
                 if (pos + 5 > buf.len) {
                     return 1;
@@ -468,7 +468,7 @@ class Doctor {
                     if (isExport) {
                         return 6;
                     }
-                    s8(paramBounded, pi, 1);
+                    s8(paramBounded.view(), pi, 1);
                 }
                 pos = pos + 5;
             }
@@ -479,19 +479,19 @@ class Doctor {
             bytes regCount = readU16(buf, pos);
             pos = pos + 2;
             bytes regCap = regCount + 1;
-            u8[] regKinds = Array(regCap);
-            u8[] regIsBounded = Array(regCap);
-            u8[] regNonZero = Array(regCap);
-            u8[] regIsZero = Array(regCap);
-            u8[] regHasConst = Array(regCap);
-            u64[] regConst = Array(regCap);
-            u16[] regLenOf = Array(regCap);
-            u16[] regBoundOf = Array(regCap);
-            u64[] regSliceLen = Array(regCap);
-            u8[] regSliceHasLen = Array(regCap);
-            u16[] regCmpA = Array(regCap);
-            u16[] regCmpB = Array(regCap);
-            u8[] regCmpOp = Array(regCap);
+            array<u8> regKinds = Array(regCap);
+            array<u8> regIsBounded = Array(regCap);
+            array<u8> regNonZero = Array(regCap);
+            array<u8> regIsZero = Array(regCap);
+            array<u8> regHasConst = Array(regCap);
+            array<u64> regConst = Array(regCap);
+            array<u16> regLenOf = Array(regCap);
+            array<u16> regBoundOf = Array(regCap);
+            array<u64> regSliceLen = Array(regCap);
+            array<u8> regSliceHasLen = Array(regCap);
+            array<u16> regCmpA = Array(regCap);
+            array<u16> regCmpB = Array(regCap);
+            array<u8> regCmpOp = Array(regCap);
 
             for (bytes ri = 0; ri < regCount; ri++) {
                 if (pos + 5 > buf.len) {
@@ -504,21 +504,21 @@ class Doctor {
                     return 2;
                 }
                 if ((rFlags & 1) != 0) {
-                    s8(regKinds, ri, KIND_SLICE);
+                    s8(regKinds.view(), ri, KIND_SLICE);
                 } else {
-                    s8(regKinds, ri, g8(nameKinds, rTypeIdx));
+                    s8(regKinds.view(), ri, g8(nameKinds.view(), rTypeIdx));
                 }
-                if (ri < paramCount && g8(paramBounded, ri) != 0) {
-                    u8 rk = g8(regKinds, ri);
+                if (ri < paramCount && g8(paramBounded.view(), ri) != 0) {
+                    u8 rk = g8(regKinds.view(), ri);
                     if (rk != KIND_SLICE && rk != KIND_STR) {
                         return 3;
                     }
-                    s8(regIsBounded, ri, 1);
+                    s8(regIsBounded.view(), ri, 1);
                 }
-                s16(regLenOf, ri, NONE_REG);
-                s16(regBoundOf, ri, NONE_REG);
-                s16(regCmpA, ri, NONE_REG);
-                s16(regCmpB, ri, NONE_REG);
+                s16(regLenOf.view(), ri, NONE_REG);
+                s16(regBoundOf.view(), ri, NONE_REG);
+                s16(regCmpA.view(), ri, NONE_REG);
+                s16(regCmpB.view(), ri, NONE_REG);
             }
 
             if (pos + 4 > buf.len) {
@@ -562,80 +562,80 @@ class Doctor {
                 bool clearDst = hasDst;
 
                 if (op == 1 || op == 4) {
-                    s8(regNonZero, dst, imm != 0 ? 1 : 0);
-                    s8(regIsZero, dst, imm == 0 ? 1 : 0);
-                    s8(regHasConst, dst, 1);
-                    s64(regConst, dst, imm);
-                    s16(regLenOf, dst, NONE_REG);
-                    s16(regBoundOf, dst, NONE_REG);
-                    s8(regCmpOp, dst, 0);
+                    s8(regNonZero.view(), dst, imm != 0 ? 1 : 0);
+                    s8(regIsZero.view(), dst, imm == 0 ? 1 : 0);
+                    s8(regHasConst.view(), dst, 1);
+                    s64(regConst.view(), dst, imm);
+                    s16(regLenOf.view(), dst, NONE_REG);
+                    s16(regBoundOf.view(), dst, NONE_REG);
+                    s8(regCmpOp.view(), dst, 0);
                     clearDst = false;
                 } else if (op == 2) {
-                    s8(regNonZero, dst, imm != 0 ? 1 : 0);
-                    s8(regIsZero, dst, imm == 0 ? 1 : 0);
-                    s8(regHasConst, dst, 0);
-                    s16(regLenOf, dst, NONE_REG);
-                    s16(regBoundOf, dst, NONE_REG);
-                    s8(regCmpOp, dst, 0);
+                    s8(regNonZero.view(), dst, imm != 0 ? 1 : 0);
+                    s8(regIsZero.view(), dst, imm == 0 ? 1 : 0);
+                    s8(regHasConst.view(), dst, 0);
+                    s16(regLenOf.view(), dst, NONE_REG);
+                    s16(regBoundOf.view(), dst, NONE_REG);
+                    s8(regCmpOp.view(), dst, 0);
                     clearDst = false;
                 } else if (op == 3) {
-                    u8 dk = g8(regKinds, dst);
+                    u8 dk = g8(regKinds.view(), dst);
                     if (dk != KIND_STR && dk != KIND_HANDLE && dk != KIND_SLICE) {
                         return 3;
                     }
                 } else if (op == 5) {
-                    s8(regNonZero, dst, 0);
-                    s8(regIsZero, dst, 1);
-                    s8(regHasConst, dst, 0);
-                    s16(regLenOf, dst, NONE_REG);
-                    s16(regBoundOf, dst, NONE_REG);
-                    s8(regSliceHasLen, dst, 0);
-                    s8(regIsBounded, dst, 0);
-                    s8(regCmpOp, dst, 0);
+                    s8(regNonZero.view(), dst, 0);
+                    s8(regIsZero.view(), dst, 1);
+                    s8(regHasConst.view(), dst, 0);
+                    s16(regLenOf.view(), dst, NONE_REG);
+                    s16(regBoundOf.view(), dst, NONE_REG);
+                    s8(regSliceHasLen.view(), dst, 0);
+                    s8(regIsBounded.view(), dst, 0);
+                    s8(regCmpOp.view(), dst, 0);
                     clearDst = false;
                 } else if (op == 6 || op == 48 || op == 49) {
                     if (a >= regCount) {
                         return 2;
                     }
-                    u8 dk = g8(regKinds, dst);
-                    u8 sk = g8(regKinds, a);
+                    u8 dk = g8(regKinds.view(), dst);
+                    u8 sk = g8(regKinds.view(), a);
                     if (isRefKind(dk) && isScalarKind(sk)) {
                         return 3;
                     }
                     if (isScalarKind(dk) && isRefKind(sk)) {
                         return 3;
                     }
-                    s8(regNonZero, dst, g8(regNonZero, a));
-                    s8(regIsZero, dst, g8(regIsZero, a));
-                    s8(regHasConst, dst, g8(regHasConst, a));
-                    s64(regConst, dst, g64(regConst, a));
-                    s16(regLenOf, dst, g16(regLenOf, a));
-                    s16(regBoundOf, dst, g16(regBoundOf, a));
-                    s64(regSliceLen, dst, g64(regSliceLen, a));
-                    s8(regSliceHasLen, dst, g8(regSliceHasLen, a));
-                    s8(regIsBounded, dst, g8(regIsBounded, a));
-                    s8(regCmpOp, dst, 0);
+                    s8(regNonZero.view(), dst, g8(regNonZero.view(), a));
+                    s8(regIsZero.view(), dst, g8(regIsZero.view(), a));
+                    s8(regHasConst.view(), dst, g8(regHasConst.view(), a));
+                    s64(regConst.view(), dst, g64(regConst.view(), a));
+                    s16(regLenOf.view(), dst, g16(regLenOf.view(), a));
+                    s16(regBoundOf.view(), dst, g16(regBoundOf.view(), a));
+                    s64(regSliceLen.view(), dst, g64(regSliceLen.view(), a));
+                    s8(regSliceHasLen.view(), dst, g8(regSliceHasLen.view(), a));
+                    s8(regIsBounded.view(), dst, g8(regIsBounded.view(), a));
+                    s8(regCmpOp.view(), dst, 0);
                     clearDst = false;
                 } else if (op == 19 || op == 20) {
                     if (a >= regCount || b >= regCount) {
                         return 2;
                     }
-                    if ((iflags & 4) != 0 && g8(regNonZero, b) == 0) {
+                    if ((iflags & 4) != 0 && g8(regNonZero.view(), b) == 0) {
                         return 5;
                     }
                 } else if (op >= 16 && op <= 25) {
                     if (a >= regCount || b >= regCount) {
                         return 2;
                     }
-                    if (op == 16 && g8(regHasConst, a) != 0 && g8(regHasConst, b) != 0) {
-                        u64 sum = g64(regConst, a) + g64(regConst, b);
-                        s8(regHasConst, dst, 1);
-                        s64(regConst, dst, sum);
-                        s8(regNonZero, dst, sum != 0 ? 1 : 0);
-                        s8(regIsZero, dst, sum == 0 ? 1 : 0);
-                        s16(regLenOf, dst, NONE_REG);
-                        s16(regBoundOf, dst, NONE_REG);
-                        s8(regCmpOp, dst, 0);
+                    if (op == 16 && g8(regHasConst.view(), a) != 0 && g8(regHasConst.view(), b) != 0) {
+                        u64 sum = g64(regConst.view(), a) + g64(regConst.view(), b);
+                        s8(regHasConst.view(), dst, 1);
+                        s64(regConst.view(), dst, sum);
+                        s8(regNonZero.view(), dst, sum != 0 ? 1 : 0);
+                        s8(regIsZero.view(), dst, sum == 0 ? 1 : 0);
+                        s16(regLenOf.view(), dst, NONE_REG);
+                        s16(regBoundOf.view(), dst, NONE_REG);
+                        s8(regCmpOp.view(), dst, 0);
                         clearDst = false;
                     }
                 } else if (op >= 26 && op <= 28) {
@@ -646,31 +646,31 @@ class Doctor {
                     if (a >= regCount || b >= regCount) {
                         return 2;
                     }
-                    s8(regNonZero, dst, 0);
-                    s8(regIsZero, dst, 0);
-                    s8(regHasConst, dst, 0);
-                    s16(regLenOf, dst, NONE_REG);
-                    s16(regBoundOf, dst, NONE_REG);
-                    s8(regCmpOp, dst, (u8) op);
-                    s16(regCmpA, dst, (u16) a);
-                    s16(regCmpB, dst, (u16) b);
+                    s8(regNonZero.view(), dst, 0);
+                    s8(regIsZero.view(), dst, 0);
+                    s8(regHasConst.view(), dst, 0);
+                    s16(regLenOf.view(), dst, NONE_REG);
+                    s16(regBoundOf.view(), dst, NONE_REG);
+                    s8(regCmpOp.view(), dst, (u8) op);
+                    s16(regCmpA.view(), dst, (u16) a);
+                    s16(regCmpB.view(), dst, (u16) b);
                     clearDst = false;
                 } else if (op == 64) {
-                    if (a >= regCount || g8(regKinds, a) != KIND_HANDLE) {
+                    if (a >= regCount || g8(regKinds.view(), a) != KIND_HANDLE) {
                         return 3;
                     }
                 } else if (op == 65) {
                     if (dst >= regCount || b >= regCount) {
                         return 2;
                     }
-                    if (g8(regKinds, dst) != KIND_HANDLE) {
+                    if (g8(regKinds.view(), dst) != KIND_HANDLE) {
                         return 3;
                     }
                 } else if (op == 66) {
                     if (noAlloc) {
                         return 4;
                     }
-                    if (g8(regKinds, dst) != KIND_HANDLE) {
+                    if (g8(regKinds.view(), dst) != KIND_HANDLE) {
                         return 3;
                     }
                 } else if (op == 68) {
@@ -680,21 +680,21 @@ class Doctor {
                     if (b >= regCount) {
                         return 2;
                     }
-                    if (g8(regKinds, dst) != KIND_SLICE) {
+                    if (g8(regKinds.view(), dst) != KIND_SLICE) {
                         return 3;
                     }
-                    s8(regNonZero, dst, 0);
-                    s8(regIsZero, dst, 0);
-                    s8(regHasConst, dst, 0);
-                    s16(regLenOf, dst, NONE_REG);
-                    s16(regBoundOf, dst, NONE_REG);
-                    s8(regCmpOp, dst, 0);
-                    s8(regIsBounded, dst, 0);
-                    if (g8(regHasConst, b) != 0) {
-                        s8(regSliceHasLen, dst, 1);
-                        s64(regSliceLen, dst, g64(regConst, b));
+                    s8(regNonZero.view(), dst, 0);
+                    s8(regIsZero.view(), dst, 0);
+                    s8(regHasConst.view(), dst, 0);
+                    s16(regLenOf.view(), dst, NONE_REG);
+                    s16(regBoundOf.view(), dst, NONE_REG);
+                    s8(regCmpOp.view(), dst, 0);
+                    s8(regIsBounded.view(), dst, 0);
+                    if (g8(regHasConst.view(), b) != 0) {
+                        s8(regSliceHasLen.view(), dst, 1);
+                        s64(regSliceLen.view(), dst, g64(regConst.view(), b));
                     } else {
-                        s8(regSliceHasLen, dst, 0);
+                        s8(regSliceHasLen.view(), dst, 0);
                     }
                     clearDst = false;
                 } else if (op == 69 || op == 70) {
@@ -706,16 +706,16 @@ class Doctor {
                     if (op == 70 && b >= regCount) {
                         return 2;
                     }
-                    u8 sk = g8(regKinds, sliceReg);
+                    u8 sk = g8(regKinds.view(), sliceReg);
                     if (sk != KIND_SLICE && sk != KIND_STR) {
                         return 3;
                     }
                     if ((iflags & 1) != 0) {
-                        bool ok = (bytes) g16(regBoundOf, idxReg) == sliceReg ||
-                                  g8(regIsBounded, sliceReg) != 0;
-                        if (!ok && g8(regHasConst, idxReg) != 0 &&
-                            g8(regSliceHasLen, sliceReg) != 0 &&
-                            g64(regConst, idxReg) < g64(regSliceLen, sliceReg)) {
+                        bool ok = (bytes) g16(regBoundOf.view(), idxReg) == sliceReg ||
+                                  g8(regIsBounded.view(), sliceReg) != 0;
+                        if (!ok && g8(regHasConst.view(), idxReg) != 0 &&
+                            g8(regSliceHasLen.view(), sliceReg) != 0 &&
+                            g64(regConst.view(), idxReg) < g64(regSliceLen.view(), sliceReg)) {
                             ok = true;
                         }
                         if (!ok) {
@@ -729,7 +729,7 @@ class Doctor {
                     if (a >= regCount || b >= regCount || c >= regCount) {
                         return 2;
                     }
-                    u8 sk = g8(regKinds, a);
+                    u8 sk = g8(regKinds.view(), a);
                     if (sk != KIND_SLICE && sk != KIND_STR) {
                         return 3;
                     }
@@ -737,87 +737,87 @@ class Doctor {
                     if (a >= regCount) {
                         return 2;
                     }
-                    u8 sk = g8(regKinds, a);
+                    u8 sk = g8(regKinds.view(), a);
                     if (sk != KIND_SLICE && sk != KIND_STR) {
                         return 3;
                     }
-                    s8(regNonZero, dst, 0);
-                    s8(regIsZero, dst, 0);
-                    s8(regHasConst, dst, 0);
-                    s16(regLenOf, dst, (u16) a);
-                    s16(regBoundOf, dst, NONE_REG);
-                    s8(regCmpOp, dst, 0);
+                    s8(regNonZero.view(), dst, 0);
+                    s8(regIsZero.view(), dst, 0);
+                    s8(regHasConst.view(), dst, 0);
+                    s16(regLenOf.view(), dst, (u16) a);
+                    s16(regBoundOf.view(), dst, NONE_REG);
+                    s8(regCmpOp.view(), dst, 0);
                     clearDst = false;
                 } else if (op == 87) {
-                    if (a >= regCount || !isScalarKind(g8(regKinds, a))) {
+                    if (a >= regCount || !isScalarKind(g8(regKinds.view(), a))) {
                         return 3;
                     }
                 } else if (op == 88) {
                     if (b >= methodCount) {
                         return 2;
                     }
-                    s8(regNonZero, dst, 1);
-                    s8(regIsZero, dst, 0);
-                    s8(regHasConst, dst, 0);
-                    s16(regLenOf, dst, NONE_REG);
-                    s16(regBoundOf, dst, NONE_REG);
-                    s8(regCmpOp, dst, 0);
+                    s8(regNonZero.view(), dst, 1);
+                    s8(regIsZero.view(), dst, 0);
+                    s8(regHasConst.view(), dst, 0);
+                    s16(regLenOf.view(), dst, NONE_REG);
+                    s16(regBoundOf.view(), dst, NONE_REG);
+                    s8(regCmpOp.view(), dst, 0);
                     clearDst = false;
                 } else if (op == 96) {
                     for (bytes rr = 0; rr < regCap; rr++) {
-                        s8(regNonZero, rr, 0);
-                        s8(regIsZero, rr, 0);
-                        s8(regHasConst, rr, 0);
-                        s16(regLenOf, rr, NONE_REG);
-                        s16(regBoundOf, rr, NONE_REG);
-                        s8(regSliceHasLen, rr, 0);
-                        s8(regCmpOp, rr, 0);
+                        s8(regNonZero.view(), rr, 0);
+                        s8(regIsZero.view(), rr, 0);
+                        s8(regHasConst.view(), rr, 0);
+                        s16(regLenOf.view(), rr, NONE_REG);
+                        s16(regBoundOf.view(), rr, NONE_REG);
+                        s8(regSliceHasLen.view(), rr, 0);
+                        s8(regCmpOp.view(), rr, 0);
                     }
                 } else if (op == 98) {
                     if (a >= regCount) {
                         return 2;
                     }
-                    bytes cop = (bytes) g8(regCmpOp, a);
-                    bytes ca = (bytes) g16(regCmpA, a);
-                    bytes cb = (bytes) g16(regCmpB, a);
+                    bytes cop = (bytes) g8(regCmpOp.view(), a);
+                    bytes ca = (bytes) g16(regCmpA.view(), a);
+                    bytes cb = (bytes) g16(regCmpB.view(), a);
                     if (cop != 0 && ca < regCount && cb < regCount) {
                         if (cop == 33 || cop == 36) {
-                            if (g8(regIsZero, cb) != 0) {
-                                s8(regNonZero, ca, 1);
+                            if (g8(regIsZero.view(), cb) != 0) {
+                                s8(regNonZero.view(), ca, 1);
                             }
-                            if (cop == 33 && g8(regIsZero, ca) != 0) {
-                                s8(regNonZero, cb, 1);
+                            if (cop == 33 && g8(regIsZero.view(), ca) != 0) {
+                                s8(regNonZero.view(), cb, 1);
                             }
                         }
-                        if (cop == 34 && g16(regLenOf, cb) != NONE_REG) {
-                            s16(regBoundOf, ca, g16(regLenOf, cb));
+                        if (cop == 34 && g16(regLenOf.view(), cb) != NONE_REG) {
+                            s16(regBoundOf.view(), ca, g16(regLenOf.view(), cb));
                         }
-                        if (cop == 36 && g16(regLenOf, ca) != NONE_REG) {
-                            s16(regBoundOf, cb, g16(regLenOf, ca));
+                        if (cop == 36 && g16(regLenOf.view(), ca) != NONE_REG) {
+                            s16(regBoundOf.view(), cb, g16(regLenOf.view(), ca));
                         }
-                        if ((cop == 37 || cop == 32) && g16(regLenOf, ca) != NONE_REG &&
-                            g8(regHasConst, cb) != 0) {
-                            bytes sl = (bytes) g16(regLenOf, ca);
-                            s8(regSliceHasLen, sl, 1);
-                            s64(regSliceLen, sl, g64(regConst, cb));
+                        if ((cop == 37 || cop == 32) && g16(regLenOf.view(), ca) != NONE_REG &&
+                            g8(regHasConst.view(), cb) != 0) {
+                            bytes sl = (bytes) g16(regLenOf.view(), ca);
+                            s8(regSliceHasLen.view(), sl, 1);
+                            s64(regSliceLen.view(), sl, g64(regConst.view(), cb));
                         }
-                        if ((cop == 35 || cop == 32) && g16(regLenOf, cb) != NONE_REG &&
-                            g8(regHasConst, ca) != 0) {
-                            bytes sl = (bytes) g16(regLenOf, cb);
-                            s8(regSliceHasLen, sl, 1);
-                            s64(regSliceLen, sl, g64(regConst, ca));
+                        if ((cop == 35 || cop == 32) && g16(regLenOf.view(), cb) != NONE_REG &&
+                            g8(regHasConst.view(), ca) != 0) {
+                            bytes sl = (bytes) g16(regLenOf.view(), cb);
+                            s8(regSliceHasLen.view(), sl, 1);
+                            s64(regSliceLen.view(), sl, g64(regConst.view(), ca));
                         }
-                        if (cop == 36 && g16(regLenOf, ca) != NONE_REG &&
-                            g8(regHasConst, cb) != 0) {
-                            bytes sl = (bytes) g16(regLenOf, ca);
-                            s8(regSliceHasLen, sl, 1);
-                            s64(regSliceLen, sl, g64(regConst, cb) + 1);
+                        if (cop == 36 && g16(regLenOf.view(), ca) != NONE_REG &&
+                            g8(regHasConst.view(), cb) != 0) {
+                            bytes sl = (bytes) g16(regLenOf.view(), ca);
+                            s8(regSliceHasLen.view(), sl, 1);
+                            s64(regSliceLen.view(), sl, g64(regConst.view(), cb) + 1);
                         }
-                        if (cop == 34 && g16(regLenOf, cb) != NONE_REG &&
-                            g8(regHasConst, ca) != 0) {
-                            bytes sl = (bytes) g16(regLenOf, cb);
-                            s8(regSliceHasLen, sl, 1);
-                            s64(regSliceLen, sl, g64(regConst, ca) + 1);
+                        if (cop == 34 && g16(regLenOf.view(), cb) != NONE_REG &&
+                            g8(regHasConst.view(), ca) != 0) {
+                            bytes sl = (bytes) g16(regLenOf.view(), cb);
+                            s8(regSliceHasLen.view(), sl, 1);
+                            s64(regSliceLen.view(), sl, g64(regConst.view(), ca) + 1);
                         }
                     }
                 } else if (op == 112) {
@@ -827,14 +827,14 @@ class Doctor {
                 }
 
                 if (clearDst) {
-                    s8(regNonZero, dst, 0);
-                    s8(regIsZero, dst, 0);
-                    s8(regHasConst, dst, 0);
-                    s16(regLenOf, dst, NONE_REG);
-                    s16(regBoundOf, dst, NONE_REG);
-                    s8(regSliceHasLen, dst, 0);
-                    s8(regIsBounded, dst, 0);
-                    s8(regCmpOp, dst, 0);
+                    s8(regNonZero.view(), dst, 0);
+                    s8(regIsZero.view(), dst, 0);
+                    s8(regHasConst.view(), dst, 0);
+                    s16(regLenOf.view(), dst, NONE_REG);
+                    s16(regBoundOf.view(), dst, NONE_REG);
+                    s8(regSliceHasLen.view(), dst, 0);
+                    s8(regIsBounded.view(), dst, 0);
+                    s8(regCmpOp.view(), dst, 0);
                 }
             }
         }
@@ -849,7 +849,7 @@ class Doctor {
      */
     #export
     i64 verifyFile(string path) {
-        u8[] raw = File.readAllBytes(path);
+        u8[] raw = File.readAllBytes(path).view();
         if (raw.len == 0) {
             return 1;
         }
