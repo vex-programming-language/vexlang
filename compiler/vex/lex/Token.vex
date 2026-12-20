@@ -1,0 +1,138 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package compiler.vex.lex
+
+#import compiler.vex.base.StrView
+#import compiler.vex.instance.TokenKind
+
+/**
+ * Single lexed token carrying a `TokenKind` tag, borrowed source byte span,
+ * and 1-based line and column coordinates, matching `VexToken` in
+ * `compiler/c23/lex/lex.h`.
+ *
+ * How it works: stores `src`, `start`, and `len` instead of copying token text
+ * during lexing so callers can inspect slices cheaply via `asView(self)` or
+ * materialize an immutable `string` via `text(self)` when populating AST nodes.
+ *
+ * Memory, Ownership & `#hotcode`: holds only a borrowed `string` reference and
+ * scalar offsets/coordinates; zero owned heap slices. `asView` performs no
+ * string copy; `text` slices `self.src` only when returning a strict subrange.
+ *
+ * Scope and Limitations:
+ * - `src` is borrowed; callers must keep the source buffer alive while tokens
+ *   are read.
+ * - `text` returns `""` when `self.len == 0` or offsets fall outside `src.len`.
+ *
+ * Example:
+ * ```vex
+ * Token t = Token(TokenKind.TOK_IDENT, "class Foo", 6, 3, 1, 7);
+ * string name = t.text();
+ * StrView v = t.asView();
+ * deconstruct(v);
+ * deconstruct(t);
+ * ```
+ *
+ * @field kind  `TokenKind` ordinal
+ * @field src   borrowed full source text buffer
+ * @field start inclusive byte offset into `src`
+ * @field len   byte length of the token span
+ * @field line  1-based starting line number
+ * @field col   1-based starting column number
+ * @see compiler.vex.lex.Lexer
+ * @see compiler.vex.base.StrView
+ */
+class Token {
+    struct {
+        u32 kind,
+        string src,
+        bytes start,
+        bytes len,
+        u32 line,
+        u32 col
+    }
+
+    /**
+     * Constructs a token spanning `[start, start + len)` in `src`.
+     *
+     * @param kind  `TokenKind` ordinal
+     * @param src   borrowed source buffer
+     * @param start inclusive starting byte offset
+     * @param len   byte length
+     * @param line  1-based starting line number
+     * @param col   1-based starting column number
+     */
+    construct(u32 kind, string src, bytes start, bytes len, u32 line, u32 col) {
+        self.kind = kind;
+        self.src = src;
+        self.start = start;
+        self.len = len;
+        self.line = line;
+        self.col = col;
+    }
+
+    /**
+     * Returns an empty `TOK_EOF` sentinel token.
+     *
+     * @return zero-length `TOK_EOF` token
+     */
+    Token empty() {
+        return Token(TokenKind.TOK_EOF, "", 0, 0, 0, 0);
+    }
+
+    /**
+     * Returns the token text as an immutable `string`, clamped safely to
+     * `self.src.len`.
+     *
+     * @param self token instance
+     * @return token text, or `""` when empty or out of bounds
+     */
+    string text(self) {
+        if (self.len == 0) {
+            return "";
+        }
+        bytes slen = self.src.len;
+        bytes st = self.start;
+        if (st >= slen) {
+            return "";
+        }
+        bytes avail = slen - st;
+        bytes take = (self.len > avail) ? avail : self.len;
+        if (take == 0) {
+            return "";
+        }
+        if (st == 0 && take == slen) {
+            return self.src;
+        }
+        bytes en = st + take;
+        if (en <= st || en > slen) {
+            return "";
+        }
+        return self.src[st, en];
+    }
+
+    /**
+     * Returns a borrowed `StrView` spanning this token's source bytes.
+     *
+     * @param self token instance
+     * @return clamped `StrView` over `[start, start + len)`
+     */
+    StrView asView(self) {
+        return StrView(self.src, self.start, self.len);
+    }
+}
