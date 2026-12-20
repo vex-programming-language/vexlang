@@ -1,6 +1,21 @@
 # Changelog
 
-Notable features and changes in `vex-programming-language/vexlang`, ordered from newest (`0.1.4`) to oldest (`0.1.0`).
+Notable features and changes in `vex-programming-language/vexlang`, ordered from newest (`0.1.5`) to oldest (`0.1.0`).
+
+## [0.1.5] -- 2026-12-20
+
+### Language & Type System
+
+- **Standalone generic math & geometry primitives (`vec2<T>`..`vec4<T>`, `mat2<T>`..`mat4<T>`, `rect<T>`):** Replaced nested `Vector.vex` and `Matrix.vex` with standalone `#primitive class` files in `library/core/primitive/` (`Vec2.vex`, `Vec3.vex`, `Vec4.vex`, `Mat2.vex`, `Mat3.vex`, `Mat4.vex`, `Rect.vex`), auto-imported via the compiler prelude.
+- **Removed all shorthand math aliases:** Deleted all 26 shorthand aliases (`vec2f..vec4q`, `mat2f..mat4d`, `rectf..rectq`) from `library/core/`, the C23 compiler (`base.c`, `instance.c`, `check_types.c`, `emit_c.c`, `emit_c_types.c`, `emit_c_expr.c`, `emit_gpu.c`, `compactor_write.c`), corpus tests, and specifications. All vector, matrix, and rectangle types now use the uniform generic `<T>` form.
+- **`#primitive class` symmetry and strict operator rules:** Enforces `#primitive class` on any class declaring a `#primitive` alias (`[PRIMITIVE]`), numeric `#scalar T` bounds (`[GENERIC-BOUND]`), strict matching-dimension/matching-scalar arithmetic (`[OP-MATH]`, including `#scalar T` broadcast inside generic classes), and explicit-method-only `rect<T>` (`[OP-RECT]` with unsigned-safe zero-clamping on `inset` and `fromBounds`).
+- **Truthy conditions & null-check cleanup:** Adds truthy/falsy condition support (`corpus/feature/TruthyConditions.vex`) and flags redundant null comparisons (`corpus/err/err_redundant_null_cmp.vex`).
+
+### Compiler & C23 Codegen
+
+- **Direct generic monomorphization:** `Vec2..4<T>` monomorphizes directly to Clang `ext_vector_type(N)` for SIMD-capable scalars (`i8..i64`, `u8..u64`, `bytes`, `f16`, `f32`, `f64`, `fix64`), while `Mat2..4<T>` and `Rect<T>` emit column-major and `x/y/w/h` value structs.
+- **Generic Q32.32 `vecN<fix64>` & overload mangling fixes:** Wires Q32.32 fixed-point argument conversion on generic value-class constructors, resolves mangled local types for `VecN_fix64` multiplication and casts, substitutes `T` on `VecN_T`/`Rect_T` member field inference, and includes generic type arguments in overload resolution and C symbol mangling (e.g. `Math_rebase__vec3_fix64_vec3_fix64`).
+- **Primitive wrapper preservation:** Preserves primitive wrapper values (such as `array<T>`) across member field assignments and static call arguments instead of prematurely unwrapping to raw slices.
 
 ## [0.1.4] -- 2026-12-19
 
@@ -17,7 +32,7 @@ Notable features and changes in `vex-programming-language/vexlang`, ordered from
 - **`#bounded` summary inference:** Infers per-parameter bounds across functions, lifts preconditions to callers, warns on unused `#bounded` annotations (`[W-BOUNDED-UNUSED]`), and removes redundant runtime bounds checks when proved safe.
 - **`#export`, `#document`, `#manifest`, and `#platform_*`:** Adds explicit symbol exports, documentation/manifest annotations, and compile-time platform conditional blocks.
 - **Bounded varargs (`T...N`) and unqualified intra-class calls:** Supports fixed-upper-bound variadic parameters and lets methods inside a class call sibling methods without repeating the class prefix.
-- **Exact Q32.32 fixed-point (`fix64`), `vec2q`/`vec3q`/`vec4q`, `Math.rebase`, and `bit2`:** Completes the `bit1..bit64` bit-lane family, adds deterministic Q32.32 fixed-point math and vectors with camera-relative `Math.rebase(pos, origin)` conversion to floating-point vectors, and lowers them to CPU and GPU targets. `Math.rebase`, `Math.toRadians`, and `Math.toDegrees` are implemented in pure Vex in `core/lang/Math.vex`.
+- **Exact Q32.32 fixed-point (`fix64`), `vec2<fix64>`..`vec4<fix64>`, `Math.rebase`, and `bit2`:** Completes the `bit1..bit64` bit-lane family, adds deterministic Q32.32 fixed-point math and generic vectors with camera-relative `Math.rebase(pos, origin)` conversion to floating-point vectors, and lowers them to CPU and GPU targets. `Math.rebase`, `Math.toRadians`, and `Math.toDegrees` are implemented in pure Vex in `core/lang/Math.vex`.
 - **`Relational` cold registry:** Provides a built-in cold key/field store (`define`, `get`, `set`, `has`, `fields`) backed by `VexReTable` and 16-byte generational handles.
 
 ### Compiler, Runtime & Backends

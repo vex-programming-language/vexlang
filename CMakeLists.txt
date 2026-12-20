@@ -37,11 +37,10 @@ if(APPLE)
     enable_language(OBJC)
     add_executable(vexrun-gpu
         runtime/vexrun_gpu_main.c
-        ../core/shim/metal.m
-        ../core/shim/vulkan.c
-        ../core/shim/discovery.m
+        ../library/core/shim/metal.m
+        ../library/core/shim/vulkan.c
     )
-    target_include_directories(vexrun-gpu PRIVATE runtime ../core ../core/shim)
+    target_include_directories(vexrun-gpu PRIVATE runtime ../library/core ../library/core/shim)
     target_link_libraries(vexrun-gpu PRIVATE
         vex_rt
         "-framework Foundation"
@@ -57,9 +56,9 @@ if(APPLE)
 else()
     add_executable(vexrun-gpu
         runtime/vexrun_gpu_main.c
-        ../core/shim/vulkan.c
+        ../library/core/shim/vulkan.c
     )
-    target_include_directories(vexrun-gpu PRIVATE runtime ../core ../core/shim)
+    target_include_directories(vexrun-gpu PRIVATE runtime ../library/core ../library/core/shim)
     target_link_libraries(vexrun-gpu PRIVATE vex_rt dl)
     target_compile_options(vexrun-gpu PRIVATE -Os -Wall -Wextra -Wpedantic)
 endif()
