@@ -6,13 +6,11 @@
 #import core.lang.Point
 #import core.lang.UTF8
 #import core.lang.String
-#import core.lang.Vec
-#import core.lang.Mat
 #import core.io.File
 #import core.structures.ArrayList
 #import core.concurrent.Thread
-#import core.security.DarkVault
-#import core.security.SecureThread
+#import vex.security.DarkVault
+#import vex.security.SecureThread
 #import core.terminal.Terminal
 #import core.graphics.GraphicsBackend
 
@@ -84,14 +82,17 @@ class VexV0FrozenSuite {
         SecureThread st = SecureThread(SecureThread.CAP_SECRET_READ | SecureThread.CAP_CRYPTO);
         bool capOk = SecureThread.hasCapability(st, SecureThread.CAP_CRYPTO);
         DarkVault vault = SecureThread.vault(st);
-        u8[] secret = DarkVault.allocSecret(vault, 16);
+        array<u8> secretBuf = DarkVault.allocSecret(vault, 16);
+        u8[] secret = Array.view(secretBuf);
         if (secret.len < 1) {
+            deconstruct(secretBuf);
             deconstruct(st);
             return 1;
         }
         secret[0] = 0xAB;
         DarkVault.scrub(secret);
         bool scrubOk = secret[0] == 0;
+        deconstruct(secretBuf);
         deconstruct(st);
 
         Terminal term = Terminal(120, 40);
@@ -109,18 +110,18 @@ class VexV0FrozenSuite {
         bytes cpCount = UTF8.codePointCount("a\xc3\xa9z");
         deconstruct(ubuf);
 
-        vec2<f32> v2a = vec2<f32>(3.0, 4.0);
+        vec2<f32> v2a = Vec2(3.0, 4.0);
         f64 v2len = v2a.length();
-        f32 v2dot = v2a.dot(vec2<f32>(1.0, 0.0));
-        vec3<f32> vx = vec3<f32>(1.0, 0.0, 0.0);
-        vec3<f32> vy = vec3<f32>(0.0, 1.0, 0.0);
+        f32 v2dot = v2a.dot(Vec2(1.0, 0.0));
+        vec3<f32> vx = Vec3(1.0, 0.0, 0.0);
+        vec3<f32> vy = Vec3(0.0, 1.0, 0.0);
         vec3<f32> vz = vx.cross(vy);
-        f32 vdot = vz.dot(vec3<f32>(0.0, 0.0, 1.0));
-        vec3<f32> vnorm = vec3<f32>(0.0, 5.0, 0.0).normalize();
+        f32 vdot = vz.dot(Vec3(0.0, 0.0, 1.0));
+        vec3<f32> vnorm = Vec3<f32>(0.0, 5.0, 0.0).normalize();
         mat4<f32> mt = Mat4.translate<f32>(10.0, 20.0, 30.0);
         mat4<f32> ms = Mat4.scaling<f32>(2.0, 2.0, 2.0);
         mat4<f32> mts = mt.mul(ms);
-        vec4<f32> mp = mts.mulVec(vec4<f32>(1.0, 2.0, 3.0, 1.0));
+        vec4<f32> mp = mts.mulVec(Vec4(1.0, 2.0, 3.0, 1.0));
 
         utf8[] fsep = File.separator;
         utf8[] psep = File.pathSeparator;

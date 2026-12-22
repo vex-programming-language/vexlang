@@ -1,0 +1,129 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package feature
+
+#import vex.lang.Console
+
+/**
+ * End-to-end verification suite for Phase 3 memory primitives:
+ * fixed-width inline strings (`str256` / `str512`), OS-paged bulk storage
+ * (`paged<T>`), and emitter last-use auto-deconstruct for non-escaping locals.
+ *
+ * Scope and Limitations:
+ * - Exercises positive runtime parity across both the VM (`vexc run`) and
+ *   native ARM64 Mach-O (`vexc build`) backends.
+ * - Compile-time rejection gates (`[VARUTF]`, `[PAGED-SIZE]`, `[EXTERN-ABI]`)
+ *   are verified separately via `vexc check`.
+ *
+ * Example:
+ * ```vex
+ * vexc run language/corpus/feature/Phase3MemorySuite.vex
+ * ```
+ */
+class Phase3MemorySuite {
+
+    /**
+     * Exercises `str256` (32 B) and `str512` (64 B) fixed-width strings,
+     * `paged<array<u64>>` unlinked-file mmap + eviction + growth, and
+     * emitter last-use auto-deconstruct on `string` and `paged<T>`.
+     */
+    fn main() {
+        str256 short32 = "hello";
+        str256 full32 = "0123456789abcdef0123456789abcdef";
+        str512 full64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        Console.print("3A_s32=", short32, " len=", short32.len, " size=", short32.size, " eq=", short32 == "hello");
+        Console.print("3A_f32=", full32, " len=", full32.len, " size=", full32.size, " ch31=", full32[31]);
+        Console.print("3A_f64_len=", full64.len, " size=", full64.size, " ch63=", full64[63]);
+        short32 = "world!";
+        Console.print("3A_re=", short32, " len=", short32.len);
+
+        array<u64> buf = Array(2048);
+        buf[0] = 42;
+        buf[1024] = 1337;
+        buf[2047] = 99999;
+        paged<array<u64>> cold = buf;
+        Console.print("3B_alive=", Paged.isAlive(cold), " bytes=", Paged.byteSize(cold));
+        Paged.sync(cold);
+        Paged.evict(cold);
+        array<u64> view = cold;
+        if (view.len < 2048) return;
+        Console.print("3B_read=", view[0], ",", view[1024], ",", view[2047], " len=", view.len);
+
+        array<u64> bigger = Array(4096);
+        bigger[0] = 777;
+        bigger[4095] = 8888;
+        cold = bigger;
+        Paged.evict(cold);
+        array<u64> view2 = cold;
+        if (view2.len < 4096) return;
+        Console.print("3B_grow=", view2[0], ",", view2[4095], " bytes=", Paged.byteSize(cold));
+        deconstruct(cold);
+        deconstruct(bigger);
+        deconstruct(buf);
+
+        string autoStr = "auto";
+        autoStr += "-";
+        autoStr += short32;
+        Console.print("3C_str=", autoStr, " len=", autoStr.len);
+
+        array<u64> autoSrc = Array(2048);
+        autoSrc[0] = 555;
+        autoSrc[2047] = 666;
+        paged<array<u64>> autoCold = autoSrc;
+        Paged.evict(autoCold);
+        array<u64> autoView = autoCold;
+        if (autoView.len < 2048) return;
+        Console.print("3C_paged=", autoView[0], ",", autoView[2047], " bytes=", Paged.byteSize(autoCold));
+
+        paged<array<u8>> growing;
+        array<u8> chunkA = Array(10000);
+        chunkA[0] = (u8) 11;
+        chunkA[9999] = (u8) 22;
+        bytes offA = Paged.append(growing, chunkA);
+        array<u8> chunkB = Array(10000);
+        chunkB[0] = (u8) 33;
+        chunkB[9999] = (u8) 44;
+        bytes offB = Paged.append(growing, chunkB);
+        array<u8> chunkC = Array(15000);
+        chunkC[0] = (u8) 55;
+        chunkC[14999] = (u8) 66;
+        bytes offC = Paged.append(growing, chunkC);
+        Paged.evict(growing);
+        array<u8> gView = growing;
+        if (gView.len < 35000) return;
+        Console.print("3D_append=", offA, ",", offB, ",", offC, " bytes=", Paged.byteSize(growing),
+                      " alive=", Paged.isAlive(growing),
+                      " vals=", gView[0], ",", gView[9999], ",", gView[10000], ",", gView[19999], ",",
+                      gView[20000], ",", gView[34999]);
+        deconstruct(growing);
+
+        paged<array<u8>> recycled;
+        bytes offR = Paged.append(recycled, chunkA);
+        array<u8> rView = recycled;
+        if (rView.len < 10000) return;
+        Console.print("3D_reuse=", offR, " bytes=", Paged.byteSize(recycled),
+                      " vals=", rView[0], ",", rView[9999]);
+        deconstruct(recycled);
+        Paged.clearCache();
+
+        deconstruct(chunkC);
+        deconstruct(chunkB);
+        deconstruct(chunkA);
+    }
+}
