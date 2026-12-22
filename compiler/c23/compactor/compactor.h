@@ -441,23 +441,6 @@ fn vex_compactor_dump(readonly VexCompUnit *unit, FILE *out);
 fn vex_compactor_print_docs(readonly VexCompUnit *unit, FILE *out);
 
 /**
- * Emits only the C23 header declaration file for a VexCompUnit (used for dynamic .dylib/.so externs).
- * @param unit   loaded VexCompUnit
- * @param outDir destination directory for generated C23 header
- * @return true on success
- */
-bool vex_compactor_emit_c_header(readonly VexCompUnit *unit, string outDir);
-
-/**
- * Lowers a VexCompUnit into thin C23 header and source files in outDir.
- * @param unit     loaded VexCompUnit
- * @param outDir   destination directory for generated C23 files
- * @param emitMain true to emit C int main() if the unit defines static main()
- * @return true on success
- */
-bool vex_compactor_emit_c(readonly VexCompUnit *unit, string outDir, bool emitMain);
-
-/**
  * Lowers a VexCompUnit directly into Apple Silicon ARM64 macOS Mach-O assembly (.s).
  * @param unit     loaded VexCompUnit
  * @param out      destination output stream for generated ARM64 assembly
