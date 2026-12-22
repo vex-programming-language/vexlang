@@ -682,9 +682,12 @@ static bool VexDoctor_analyzeMethod(readonly VexOverseer *ov, readonly VexFile *
     if (emitDiag && !mc.hadError && mc.mir && !(*meth).isHotcode && !(*f).isHotcode) {
         for (bytes s = 0u; s < mc.slotCount; s++) {
             readonly VexDocSlot *sl = &mc.slots[s];
+            bool allowReassign = VexStr_equalsC((*sl).typeName, "string") ||
+                                 VexStr_equalsC((*sl).typeName, "paged") ||
+                                 VexStr_equalsC((*sl).typeName, "Paged");
             if (!(*sl).isParam && !(*sl).isSelfField && (*sl).declStmt &&
                 (*sl).hasOwningDecl && !(*sl).everEscaped &&
-                !(*sl).everReassigned && !(*sl).everDeconstructed) {
+                (!(*sl).everReassigned || allowReassign) && !(*sl).everDeconstructed) {
                 vex_mir_record_proof(mc.mir, mc.mirMethod, (*sl).declStmt,
                                      VEX_CHECK_AUTO_DROP, VEX_PROOF_SAFE,
                                      0u, (*sl).declLine, (*sl).declCol);
@@ -728,10 +731,11 @@ static bool VexDoctor_isHostOnlyPrimitive(VexStr name)
            VexStr_equalsC(name, "probable") || VexStr_equalsC(name, "Probable") ||
            VexStr_equalsC(name, "reactive") || VexStr_equalsC(name, "Reactive") ||
            VexStr_equalsC(name, "virtual") || VexStr_equalsC(name, "Virtual") ||
-           VexStr_equalsC(name, "parallel") || VexStr_equalsC(name, "Parallel") ||
+           VexStr_equalsC(name, "Discrete") ||
            VexStr_equalsC(name, "mail") || VexStr_equalsC(name, "Mail") ||
            VexStr_equalsC(name, "secure") || VexStr_equalsC(name, "Secure") ||
            VexStr_equalsC(name, "transient") || VexStr_equalsC(name, "Transient") ||
+           VexStr_equalsC(name, "paged") || VexStr_equalsC(name, "Paged") ||
            VexStr_equalsC(name, "Annotation") || VexStr_equalsC(name, "Object") ||
            VexStr_equalsC(name, "String");
 }
@@ -1001,7 +1005,7 @@ static bool VexDoctor_stmtsReachMethod(readonly VexOverseer *ov,
 
 
 
-static fn VexDoctor_addDiscreteVar(VexDocDiscreteCtx *ctx, VexStr name, VexStr typeName, bool isFnVar)
+static fn VexDoctor_addDiscreteVar(VexDocDiscreteCtx *ctx, VexStr name, VexStr typeName, bool isFnVar, bool fnIsDiscrete)
 {
     if (name.len == 0u) {
         return;
@@ -1010,6 +1014,7 @@ static fn VexDoctor_addDiscreteVar(VexDocDiscreteCtx *ctx, VexStr name, VexStr t
         if (VexStr_equals((*ctx).vars[i].name, name)) {
             (*ctx).vars[i].typeName = typeName;
             (*ctx).vars[i].isFnVar = isFnVar;
+            (*ctx).vars[i].fnIsDiscrete = fnIsDiscrete;
             return;
         }
     }
@@ -1017,6 +1022,7 @@ static fn VexDoctor_addDiscreteVar(VexDocDiscreteCtx *ctx, VexStr name, VexStr t
         (*ctx).vars[(*ctx).varCount].name = name;
         (*ctx).vars[(*ctx).varCount].typeName = typeName;
         (*ctx).vars[(*ctx).varCount].isFnVar = isFnVar;
+        (*ctx).vars[(*ctx).varCount].fnIsDiscrete = fnIsDiscrete;
         (*ctx).varCount = (*ctx).varCount + 1u;
     }
 }
@@ -1029,6 +1035,84 @@ static readonly VexDocDiscreteVar *VexDoctor_findDiscreteVar(readonly VexDocDisc
         }
     }
     return nullptr;
+}
+
+static bool VexDoctor_exprIsDiscreteFn(readonly VexDocDiscreteCtx *ctx, readonly VexExpr *fnExpr,
+                                       bool *outKnown, VexStr *outOwner, VexStr *outName)
+{
+    if (outKnown) {
+        *outKnown = false;
+    }
+    if (outOwner) {
+        memset(outOwner, 0, sizeof(VexStr));
+    }
+    if (outName) {
+        memset(outName, 0, sizeof(VexStr));
+    }
+    if (!ctx || !fnExpr) {
+        return false;
+    }
+    if ((*fnExpr).kind == VEX_EXPR_FN_REF) {
+        readonly VexFile *kCls = vex_overseer_find_class((*ctx).ov, (*fnExpr).as.fnRef.owner);
+        readonly VexMethod *kMeth = kCls ? vex_overseer_find_method(kCls, (*fnExpr).as.fnRef.target) : nullptr;
+        if (kCls && kMeth) {
+            if (outKnown) {
+                *outKnown = true;
+            }
+            if (outOwner) {
+                *outOwner = (*fnExpr).as.fnRef.owner;
+            }
+            if (outName) {
+                *outName = (*fnExpr).as.fnRef.target;
+            }
+            return (*kCls).isDiscrete || (*kMeth).isDiscrete;
+        }
+        return false;
+    }
+    if ((*fnExpr).kind == VEX_EXPR_MEMBER && (*fnExpr).as.member.object &&
+        (*(*fnExpr).as.member.object).kind == VEX_EXPR_IDENT) {
+        VexStr own = (*(*fnExpr).as.member.object).as.lit;
+        readonly VexFile *kCls = vex_overseer_find_class((*ctx).ov, own);
+        readonly VexMethod *kMeth = kCls ? vex_overseer_find_method(kCls, (*fnExpr).as.member.field) : nullptr;
+        if (kCls && kMeth) {
+            if (outKnown) {
+                *outKnown = true;
+            }
+            if (outOwner) {
+                *outOwner = own;
+            }
+            if (outName) {
+                *outName = (*fnExpr).as.member.field;
+            }
+            return (*kCls).isDiscrete || (*kMeth).isDiscrete;
+        }
+        return false;
+    }
+    if ((*fnExpr).kind == VEX_EXPR_IDENT) {
+        readonly VexDocDiscreteVar *dv = VexDoctor_findDiscreteVar(ctx, (*fnExpr).as.lit);
+        if (dv && (*dv).isFnVar) {
+            if (outKnown) {
+                *outKnown = true;
+            }
+            if (outName) {
+                *outName = (*fnExpr).as.lit;
+            }
+            return (*dv).fnIsDiscrete;
+        }
+        if ((*ctx).file) {
+            readonly VexMethod *kMeth = vex_overseer_find_method((*ctx).file, (*fnExpr).as.lit);
+            if (kMeth) {
+                if (outKnown) {
+                    *outKnown = true;
+                }
+                if (outName) {
+                    *outName = (*fnExpr).as.lit;
+                }
+                return (*(*ctx).file).isDiscrete || (*kMeth).isDiscrete;
+            }
+        }
+    }
+    return false;
 }
 
 static VexStr VexDoctor_inferDiscreteArgType(readonly VexDocDiscreteCtx *ctx, readonly VexExpr *arg)
@@ -1165,6 +1249,29 @@ static fn VexDoctor_checkDiscreteExpr(VexDocDiscreteCtx *ctx, readonly VexExpr *
             break;
         case VEX_EXPR_CALL: {
             readonly VexExpr *cal = (*e).as.call.callee;
+            if (cal && (*cal).kind == VEX_EXPR_MEMBER && (*cal).as.member.object &&
+                (*(*cal).as.member.object).kind == VEX_EXPR_IDENT &&
+                VexStr_equalsC((*(*cal).as.member.object).as.lit, "Discrete") &&
+                VexStr_equalsC((*cal).as.member.field, "run") &&
+                (*e).as.call.argCount >= 1u) {
+                bool kKnown = false;
+                VexStr kOwner;
+                VexStr kName;
+                bool kDiscrete = VexDoctor_exprIsDiscreteFn(ctx, (*e).as.call.args[0], &kKnown, &kOwner, &kName);
+                if (kKnown && !kDiscrete) {
+                    if (kOwner.len > 0u) {
+                        vex_err_discrete_parallel_kernel_must_annotated_discrete(
+                            (*(*ctx).file).filename, (u32) ((*e).line), (u32) ((*e).col),
+                            VexStr_fromParts(kOwner.data, (bytes) ((i32) kOwner.len)),
+                            VexStr_fromParts(kName.data, (bytes) ((i32) kName.len)));
+                    } else {
+                        vex_err_discrete_parallel_kernel_must_annotated_discrete_file_line_col(
+                            (*(*ctx).file).filename, (u32) ((*e).line), (u32) ((*e).col),
+                            VexStr_fromParts(kName.data, (bytes) ((i32) kName.len)));
+                    }
+                    (*ctx).hadError = true;
+                }
+            }
             if ((*ctx).inDiscrete && cal) {
                 readonly VexFile *cls = nullptr;
                 VexStr mname;
@@ -1353,35 +1460,22 @@ static fn VexDoctor_checkDiscreteStmt(VexDocDiscreteCtx *ctx, readonly VexStmt *
                     }
                 }
             }
-            if ((*s).as.varDecl.init && !(*s).as.varDecl.isSlice &&
-                (VexStr_equalsC((*s).as.varDecl.typeName, "parallel") ||
-                 VexStr_equalsC((*s).as.varDecl.typeName, "Parallel"))) {
-                readonly VexExpr *pinit = (*s).as.varDecl.init;
-                if ((*pinit).kind == VEX_EXPR_FN_REF) {
-                    readonly VexFile *kCls = vex_overseer_find_class((*ctx).ov, (*pinit).as.fnRef.owner);
-                    readonly VexMethod *kMeth = kCls ? vex_overseer_find_method(kCls, (*pinit).as.fnRef.target) : nullptr;
-                    if (kCls && kMeth && !(*kCls).isDiscrete && !(*kMeth).isDiscrete) {
-                        vex_err_discrete_parallel_kernel_must_annotated_discrete(
-                            (*(*ctx).file).filename, (u32) ((*s).line), (u32) ((*s).col),
-                            VexStr_fromParts((*pinit).as.fnRef.owner.data, (bytes) ((i32) (*pinit).as.fnRef.owner.len)),
-                            VexStr_fromParts((*pinit).as.fnRef.target.data, (bytes) ((i32) (*pinit).as.fnRef.target.len)));
-                        (*ctx).hadError = true;
-                    }
-                } else if ((*pinit).kind == VEX_EXPR_IDENT && (*ctx).file) {
-                    readonly VexMethod *kMeth = vex_overseer_find_method((*ctx).file, (*pinit).as.lit);
-                    if (kMeth && !(*(*ctx).file).isDiscrete && !(*kMeth).isDiscrete) {
-                        vex_err_discrete_parallel_kernel_must_annotated_discrete_file_line_col(
-                            (*(*ctx).file).filename, (u32) ((*s).line), (u32) ((*s).col),
-                            VexStr_fromParts((*pinit).as.lit.data, (bytes) ((i32) (*pinit).as.lit.len)));
-                        (*ctx).hadError = true;
-                    }
-                }
+            bool fnDisc = false;
+            if ((*s).as.varDecl.isFnVar && (*s).as.varDecl.init) {
+                fnDisc = VexDoctor_exprIsDiscreteFn(ctx, (*s).as.varDecl.init, nullptr, nullptr, nullptr);
             }
             VexDoctor_checkDiscreteExpr(ctx, (*s).as.varDecl.init);
-            VexDoctor_addDiscreteVar(ctx, (*s).as.varDecl.varName, (*s).as.varDecl.typeName, (*s).as.varDecl.isFnVar);
+            VexDoctor_addDiscreteVar(ctx, (*s).as.varDecl.varName, (*s).as.varDecl.typeName, (*s).as.varDecl.isFnVar, fnDisc);
             break;
         }
         case VEX_STMT_ASSIGN:
+            if ((*s).as.assign.target && (*(*s).as.assign.target).kind == VEX_EXPR_IDENT) {
+                readonly VexDocDiscreteVar *dv = VexDoctor_findDiscreteVar(ctx, (*(*s).as.assign.target).as.lit);
+                if (dv && (*dv).isFnVar) {
+                    bool fnDisc = VexDoctor_exprIsDiscreteFn(ctx, (*s).as.assign.value, nullptr, nullptr, nullptr);
+                    VexDoctor_addDiscreteVar(ctx, (*dv).name, (*dv).typeName, true, fnDisc);
+                }
+            }
             VexDoctor_checkDiscreteExpr(ctx, (*s).as.assign.target);
             VexDoctor_checkDiscreteExpr(ctx, (*s).as.assign.value);
             break;
@@ -1417,7 +1511,7 @@ static fn VexDoctor_checkDiscreteStmt(VexDocDiscreteCtx *ctx, readonly VexStmt *
                     (*ctx).hadError = true;
                 }
                 VexDoctor_checkDiscreteExpr(ctx, (*iv).init);
-                VexDoctor_addDiscreteVar(ctx, (*iv).varName, (*iv).typeName, false);
+                VexDoctor_addDiscreteVar(ctx, (*iv).varName, (*iv).typeName, false, false);
             }
             VexDoctor_checkDiscreteExpr(ctx, (*s).as.forC.cond);
             VexDoctor_checkDiscreteExpr(ctx, (*s).as.forC.step);
@@ -1429,7 +1523,7 @@ static fn VexDoctor_checkDiscreteStmt(VexDocDiscreteCtx *ctx, readonly VexStmt *
         case VEX_STMT_FOR_IN: {
             bytes saved = (*ctx).varCount;
             VexDoctor_checkDiscreteExpr(ctx, (*s).as.forIn.iterable);
-            VexDoctor_addDiscreteVar(ctx, (*s).as.forIn.varName, (*s).as.forIn.typeName, false);
+            VexDoctor_addDiscreteVar(ctx, (*s).as.forIn.varName, (*s).as.forIn.typeName, false, false);
             VexDoctor_checkDiscreteStmts(ctx, (*s).as.forIn.body, (*s).as.forIn.bodyCount);
             (*ctx).varCount = saved;
             break;
@@ -1551,7 +1645,7 @@ static bool VexDoctor_checkDiscreteMethod(readonly VexOverseer *ov,
         VexStr pty = (*m).params[p].typeName.len > 0u
                      ? (*m).params[p].typeName
                      : ((*m).params[p].isSelf ? (*f).className : VexStr_fromC(""));
-        VexDoctor_addDiscreteVar(&ctx, (*m).params[p].name, pty, (*m).params[p].isFnParam);
+        VexDoctor_addDiscreteVar(&ctx, (*m).params[p].name, pty, (*m).params[p].isFnParam, false);
     }
     VexDoctor_checkDiscreteStmts(&ctx, (*m).body, (*m).bodyCount);
     return !ctx.hadError;

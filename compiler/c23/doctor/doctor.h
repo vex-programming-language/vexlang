@@ -231,6 +231,7 @@ typedef struct VexDocDiscreteVar {
     VexStr name;
     VexStr typeName;
     bool   isFnVar;
+    bool   fnIsDiscrete;
 } VexDocDiscreteVar;
 
 typedef struct VexDocDiscreteCtx {

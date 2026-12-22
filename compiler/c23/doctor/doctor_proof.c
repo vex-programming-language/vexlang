@@ -349,7 +349,15 @@ static bool VexDoctor_exprIsOwningAlloc(readonly VexDocMethodCtx *mc, bytes idx,
 
 static bool VexDoctor_exprIsOwningDecl(readonly VexDocMethodCtx *mc, bytes idx, readonly VexExpr *e)
 {
-    if (!mc || !e || idx >= (*mc).slotCount) {
+    if (!mc || idx >= (*mc).slotCount) {
+        return false;
+    }
+    if (!e) {
+        readonly VexDocSlot *usl = &(*mc).slots[idx];
+        if (!(*usl).isSlice &&
+            (VexStr_equalsC((*usl).typeName, "paged") || VexStr_equalsC((*usl).typeName, "Paged"))) {
+            return true;
+        }
         return false;
     }
     if ((*e).kind == VEX_EXPR_NULL) {
@@ -367,6 +375,24 @@ static bool VexDoctor_exprIsOwningDecl(readonly VexDocMethodCtx *mc, bytes idx, 
         if (cls && !(*cls).isScalar && !(*cls).isPrimitive && (*sl).isHandle && !(*sl).isSlice) {
             return true;
         }
+    }
+    if (!(*sl).isSlice && VexStr_equalsC((*sl).typeName, "string")) {
+        return true;
+    }
+    if (!(*sl).isSlice &&
+        (VexStr_equalsC((*sl).typeName, "paged") || VexStr_equalsC((*sl).typeName, "Paged"))) {
+        if ((*e).kind == VEX_EXPR_MEMBER || (*e).kind == VEX_EXPR_INDEX) {
+            return false;
+        }
+        if ((*e).kind == VEX_EXPR_IDENT) {
+            bytes srcIdx = VexDoctor_findSlot(mc, (*e).as.lit, false);
+            if (srcIdx != (bytes) -1 && srcIdx < (*mc).slotCount &&
+                (VexStr_equalsC((*mc).slots[srcIdx].typeName, "paged") ||
+                 VexStr_equalsC((*mc).slots[srcIdx].typeName, "Paged"))) {
+                return false;
+            }
+        }
+        return true;
     }
     if (!(*sl).isSlice &&
         (VexStr_equalsC((*sl).typeName, "virtual") || VexStr_equalsC((*sl).typeName, "Virtual") ||
@@ -1644,8 +1670,7 @@ fn VexDoctor_checkExprUse(VexDocMethodCtx *mc, readonly VexDocState *st,
                             vex_warn_w_mem_004_maybe_unchecked_read((*(*mc).file).filename, (u32)((*e).line), (u32)((*e).col));
                         }
                     }
-                    if (VexStr_equalsC(objName, "Thread") || VexStr_equalsC(objName, "Future") ||
-                        VexStr_equalsC(objName, "Parallel")) {
+                    if (VexStr_equalsC(objName, "Thread") || VexStr_equalsC(objName, "Future")) {
                         for (bytes ai = 0u; ai < (*e).as.call.argCount; ai++) {
                             if (VexDoctor_exprHasLocalView(mc, st, (*e).as.call.args[ai])) {
                                 vex_warn_w_thread_005_view_escapes_task((*(*mc).file).filename, (u32)((*e).line), (u32)((*e).col));
@@ -1856,9 +1881,12 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                     (*st).nullSt[idx] = VEX_NULL_NON_NULL;
                 }
             } else {
+                bool isPagedDecl = !(*mc).slots[idx].isSlice &&
+                                   (VexStr_equalsC((*mc).slots[idx].typeName, "paged") ||
+                                    VexStr_equalsC((*mc).slots[idx].typeName, "Paged"));
                 (*st).nullSt[idx] = (*s).as.varDecl.init
                                         ? VexDoctor_evalExprNull(mc, st, (*s).as.varDecl.init)
-                                        : VEX_NULL_DEFINITELY_NULL;
+                                        : (isPagedDecl ? VEX_NULL_NON_NULL : VEX_NULL_DEFINITELY_NULL);
             }
 
             if (emitDiag) {
