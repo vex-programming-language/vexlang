@@ -283,6 +283,18 @@ static bool vex_prim_parse_varutf_cap(VexStr name, string prefix, bytes prefixLe
 
 bool vex_prim_is_varutf8(VexStr name, u32 *outCap)
 {
+    if (VexStr_equalsC(name, "str256")) {
+        if (outCap) {
+            *outCap = 32u;
+        }
+        return true;
+    }
+    if (VexStr_equalsC(name, "str512")) {
+        if (outCap) {
+            *outCap = 64u;
+        }
+        return true;
+    }
     return vex_prim_parse_varutf_cap(name, "varutf8_", 8u, outCap);
 }
 
