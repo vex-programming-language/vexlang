@@ -39,13 +39,13 @@ class ViewportDemo {
     }
 
     construct(u32 w, u32 h) {
-        self.bounds = rect<u32>(0, 0, w, h);
-        self.velocity = vec2<f32>(3.0, 4.0);
+        self.bounds = Rect(0, 0, w, h);
+        self.velocity = Vec2(3.0, 4.0);
     }
 
     #hotcode
     bool isInside(self, u32 px, u32 py) {
-        return self.bounds.contains(vec2<u32>(px, py));
+        return self.bounds.contains(Vec2(px, py));
     }
 
     i32 main() {
@@ -57,6 +57,7 @@ class ViewportDemo {
 }
 ```
 
+- Lowercase `#primitive` aliases (`vec2<T>`, `mat2<T>`, `rect<T>`, `array<T>`, `mail<T>`) are type-position only (`[PRIM-CTOR]`). Construct via PascalCase `ClassName(...)` with target-type inference (`vec2<u32> x = Vec2(23, 23);`, `array<u32> arr = Array(233);`), and initialize single-value boxed primitives directly by value (`mail<u32> stuff = 32;`).
 - `vecN<T>` lowers directly to Clang `ext_vector_type(N)` in C23 and native GPU vectors on `#discrete` kernels.
 - Mixed-dimension or mixed-scalar math (`vec2<u64> * vec3<f32>`, `vec2<u64> * vec2<f32>`) is a compile-time error (`[OP-MATH]`).
 - `rect<T>` rejects raw `+ - * /` (`[OP-RECT]`) and uses explicit `#discrete`/`#hotcode` methods (`translate`, `scale`, `inset`, `expand`, `intersect`, `unite`, `contains`) with unsigned-safe zero-clamping.

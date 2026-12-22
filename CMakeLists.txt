@@ -34,24 +34,17 @@ if(APPLE)
 endif()
 
 if(APPLE)
-    enable_language(OBJC)
     add_executable(vexrun-gpu
         runtime/vexrun_gpu_main.c
-        ../library/core/shim/metal.m
         ../library/core/shim/vulkan.c
     )
     target_include_directories(vexrun-gpu PRIVATE runtime ../library/core ../library/core/shim)
     target_link_libraries(vexrun-gpu PRIVATE
         vex_rt
+        objc
         "-framework Foundation"
-        "-framework Metal"
-        "-framework QuartzCore"
-        "-framework IOSurface"
-        "-framework AppKit"
-        "-framework CoreGraphics"
-        "-framework IOKit"
     )
-    target_compile_options(vexrun-gpu PRIVATE -Os $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Wpedantic>)
+    target_compile_options(vexrun-gpu PRIVATE -Os -Wall -Wextra -Wpedantic)
     target_link_options(vexrun-gpu PRIVATE -Wl,-dead_strip)
 else()
     add_executable(vexrun-gpu
@@ -95,18 +88,26 @@ add_executable(vexrun-script
 target_link_libraries(vexrun-script PRIVATE vex_rt vex_front)
 target_compile_options(vexrun-script PRIVATE -Wall -Wextra -Wpedantic)
 
+add_library(vex_shims STATIC
+    ../library/core/shim/watch_os.c
+    ../volatile/shim/tty_os.c
+    runtime/vex_runtime.c
+)
+target_include_directories(vex_shims PRIVATE runtime ../library/core ../library/core/shim ../volatile ../volatile/shim)
+target_compile_options(vex_shims PRIVATE -Os -Wall -Wextra)
+if(APPLE)
+    target_compile_options(vex_shims PRIVATE -mmacosx-version-min=14.0)
+endif()
+
 add_executable(vexc
-    compiler/c23/compactor/compactor_emit.c
     compiler/c23/compactor/vex_emit_arm64_macos.c
-    compiler/c23/emit/emit_c_types.c
-    compiler/c23/emit/emit_c_expr.c
-    compiler/c23/emit/emit_c.c
     compiler/c23/cli/cli.c
     compiler/c23/main.c
 )
 
 target_include_directories(vexc PRIVATE compiler/c23 runtime)
 target_link_libraries(vexc PRIVATE vex_front vex_rt)
+add_dependencies(vexc vex_shims)
 target_compile_options(vexc PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(vex-lsp
