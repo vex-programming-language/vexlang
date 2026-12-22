@@ -4,8 +4,9 @@
 #include "overseer/overseer.h"
 
 /**
- * Lowers all `#discrete` methods referenced via `GpuCompute.fromDiscrete(...)`
- * into Metal Shading Language (`.metal`) and Vulkan GLSL 450 / SPIR-V (`.comp` + `.spv`),
+ * Lowers all `#discrete` methods referenced via `GraphicsCompute.fromDiscrete(...)`,
+ * `VertexCompute.fromDiscrete(...)`, and `FragmentCompute.fromDiscrete(...)`
+ * into Metal Shading Language (`.metal`) and Vulkan GLSL 450 / SPIR-V (`.comp`/`.vert`/`.frag` + `.spv`),
  * and writes `<outDir>/vex_gpu_shaders.h` with embedded MSL strings and SPIR-V paths.
  *
  * @param ov             validated program overseer
@@ -29,8 +30,14 @@ typedef enum VexGpuTarget {
     VEX_GPU_GLSL  = 1
 } VexGpuTarget;
 
+typedef enum VexGpuStage {
+    VEX_GPU_STAGE_COMPUTE  = 0,
+    VEX_GPU_STAGE_VERTEX   = 1,
+    VEX_GPU_STAGE_FRAGMENT = 2
+} VexGpuStage;
+
 /**
- * Lowers a single `#discrete` method into MSL or GLSL 450 source text in the arena.
+ * Lowers a single `#discrete` compute method into MSL or GLSL 450 source text in the arena.
  *
  * @param ov     validated program overseer
  * @param cls    owning class AST
@@ -47,9 +54,32 @@ bool vex_emit_gpu_shader_source(readonly VexOverseer *ov,
                                 VexCompilerArena *arena,
                                 VexStr *outSrc);
 
+/**
+ * Lowers a single `#discrete` method for a specific GPU pipeline stage
+ * (`VEX_GPU_STAGE_COMPUTE`, `VEX_GPU_STAGE_VERTEX`, or `VEX_GPU_STAGE_FRAGMENT`)
+ * into MSL or GLSL 450 source text in the arena.
+ *
+ * @param ov     validated program overseer
+ * @param cls    owning class AST
+ * @param meth   entry `#discrete` method AST
+ * @param target VEX_GPU_METAL or VEX_GPU_GLSL
+ * @param stage  GPU pipeline stage to emit
+ * @param arena  compiler arena receiving the output string buffer
+ * @param outSrc receives the emitted shader source string
+ * @return true on success, false if arguments are invalid
+ */
+bool vex_emit_gpu_stage_shader_source(readonly VexOverseer *ov,
+                                      readonly VexFile *cls,
+                                      readonly VexMethod *meth,
+                                      VexGpuTarget target,
+                                      VexGpuStage stage,
+                                      VexCompilerArena *arena,
+                                      VexStr *outSrc);
+
 typedef struct VexGpuKernelRef {
     readonly VexFile   *cls;
     readonly VexMethod *meth;
+    VexGpuStage         stage;
 } VexGpuKernelRef;
 
 typedef struct VexGpuKernelList {
@@ -84,6 +114,7 @@ typedef struct VexGpuBuf {
 typedef struct VexGpuEmitCtx {
     readonly VexOverseer *ov;
     VexGpuTarget          target;
+    VexGpuStage           stage;
     readonly VexFile     *curCls;
     readonly VexMethod   *curMeth;
     readonly VexMethod   *entryMeth;
