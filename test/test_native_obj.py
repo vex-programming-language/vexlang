@@ -733,8 +733,8 @@ def main():
         gpu_gen_dir = os.path.join(tmp, "gpu_gen")
         with open(gpu_app_path, "w", encoding="utf-8") as f:
             f.write(
-                "#import core.graphics.GpuDevice\n"
-                "#import core.graphics.GpuCompute\n"
+                "#import core.graphics.GraphicsDevice\n"
+                "#import core.graphics.GraphicsCompute\n"
                 "#import core.lang.Math\n"
                 "class GpuFixKernel {\n"
                 "    #discrete\n"
@@ -747,8 +747,8 @@ def main():
                 "        vec3f rel = Math.rebase(pos[gid], origin);\n"
                 "        outPos[gid] = rel * wf;\n"
                 "    }\n"
-                "    fn setup(GpuDevice dev) {\n"
-                "        GpuCompute k = GpuCompute.fromDiscrete(dev, GpuFixKernel::transform);\n"
+                "    fn setup(GraphicsDevice dev) {\n"
+                "        GraphicsCompute k = GraphicsCompute.fromDiscrete(dev, GpuFixKernel::transform);\n"
                 "        k.close();\n"
                 "    }\n"
                 "}\n"
