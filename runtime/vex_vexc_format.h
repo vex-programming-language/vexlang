@@ -64,6 +64,7 @@
 #define VEX_CREG_SECURE        (1u << 1u)
 #define VEX_CREG_TRANSIENT     (1u << 2u)
 #define VEX_CREG_SCRUB_ON_KILL (1u << 3u)
+#define VEX_CREG_PAGED         (1u << 4u)
 
 #define VEX_CIFLAG_PROVED_BOUNDS  (1u << 0u)
 #define VEX_CIFLAG_PROVED_SLICE   (1u << 1u)
@@ -202,5 +203,9 @@
 #define VEX_DECON_SLICE     1u
 #define VEX_DECON_SECURE    2u
 #define VEX_DECON_TRANSIENT 3u
+#define VEX_DECON_STRING    4u
+#define VEX_DECON_PAGED     5u
+
+#define VEX_STR_BUF_MAGIC   0x56585354524200FFULL
 
 #endif

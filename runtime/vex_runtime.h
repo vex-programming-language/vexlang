@@ -594,6 +594,51 @@ typedef enum VexFaultPolicy {
 typedef struct VexArenaChunk VexArenaChunk;
 typedef struct VexArena VexArena;
 
+bool      vex_str_buf_is_owned(VexString s);
+bytes     vex_str_buf_size(VexString s);
+VexString vex_str_buf_alloc(VexArena *arena, bytes minCap);
+VexString vex_str_buf_reserve(VexArena *arena, VexString s, bytes minCap);
+VexString vex_str_buf_append_bytes(VexArena *arena, VexString s, const u8 *data, bytes extra);
+VexString vex_str_buf_append_i64(VexArena *arena, VexString s, i64 v);
+VexString vex_str_buf_append_u64(VexArena *arena, VexString s, u64 v);
+VexString vex_str_buf_clear(VexString s);
+void      vex_str_buf_free(VexArena *arena, VexString s, const char *file, u32 line);
+VexString vex_str_fixed_pack(VexArena *arena, VexString src, bytes cap);
+
+/**
+ * Unlinked-file mmap(MAP_SHARED) control block backing paged<T>.
+ *
+ * u64   magic      - VEX_PAGED_MAGIC when live
+ * i32   fd         - unlinked temporary file descriptor (-1 when closed)
+ * u8   *base       - mmap(PROT_NONE) reservation base with [0, mapLen) MAP_SHARED
+ * bytes mapLen     - committed 16 KiB-aligned mmap length in bytes (>= 16384)
+ * bytes payloadLen - logical payload length in bytes
+ * bytes elemCount  - element count for slice payloads
+ * bytes elemSize   - single element byte width
+ * bytes reserveLen - reserved PROT_NONE virtual address window in bytes
+ */
+typedef struct VexPagedBox {
+    u64   magic;
+    i32   fd;
+    u8   *base;
+    bytes mapLen;
+    bytes payloadLen;
+    bytes elemCount;
+    bytes elemSize;
+    bytes reserveLen;
+} VexPagedBox;
+
+u64   vex_paged_alloc(bytes elemSize);
+fn    vex_paged_write_slice(u64 handle, const void *src, bytes elemCount);
+bytes vex_paged_append_slice(u64 handle, const void *src, bytes elemCount);
+fn    vex_paged_read_slice(u64 handle, void **outPtr, bytes *outLen);
+fn    vex_paged_evict(u64 handle);
+fn    vex_paged_sync(u64 handle);
+bool  vex_paged_is_alive(u64 handle);
+bytes vex_paged_byte_size(u64 handle);
+fn    vex_paged_free(u64 handle);
+fn    vex_paged_clear_cache(void);
+
 /**
  * Saved arena watermark restored when leaving a temporary scope.
  * @field arena  owning VexArena pointer
@@ -2844,6 +2889,45 @@ static inline void *vex_dyn_resolve(const char *libName, const char *symName)
     return sym;
 #endif
 }
+
+/**
+ * Allocates a GPU-resident buffer via Metal (dlopen + objc_msgSend on Apple)
+ * or CPU fallback, optionally uploading initData immediately.
+ * @param outDevice receives the owning GPU device handle (0 if CPU fallback)
+ * @param initData  optional source bytes to upload immediately
+ * @param byteLen   number of bytes to allocate
+ * @return opaque non-zero buffer handle, or 0 on failure or zero length
+ */
+u64 vex_virtual_alloc(u64 *outDevice, const void *initData, bytes byteLen);
+
+/**
+ * Uploads byteLen bytes from CPU srcData into a virtual<T> buffer at byteOffset.
+ * @param device     owning GPU device handle (0 if CPU fallback)
+ * @param gpuBuf     buffer handle returned by vex_virtual_alloc
+ * @param byteOffset destination byte offset inside gpuBuf
+ * @param srcData    source CPU memory pointer
+ * @param byteLen    number of bytes to upload
+ * @return true on success
+ */
+bool vex_virtual_upload(u64 device, u64 gpuBuf, bytes byteOffset, const void *srcData, bytes byteLen);
+
+/**
+ * Reads back byteLen bytes from a virtual<T> buffer at byteOffset into CPU dstData.
+ * @param device     owning GPU device handle (0 if CPU fallback)
+ * @param gpuBuf     buffer handle returned by vex_virtual_alloc
+ * @param byteOffset source byte offset inside gpuBuf
+ * @param dstData    destination CPU memory pointer
+ * @param byteLen    number of bytes to read back
+ * @return true on success
+ */
+bool vex_virtual_readback(u64 device, u64 gpuBuf, bytes byteOffset, void *dstData, bytes byteLen);
+
+/**
+ * Releases a virtual<T> buffer (GPU or CPU fallback). Idempotent for 0.
+ * @param device owning GPU device handle (0 if CPU fallback)
+ * @param gpuBuf buffer handle returned by vex_virtual_alloc
+ */
+fn vex_virtual_free(u64 device, u64 gpuBuf);
 
 #include "vex_relational.h"
 

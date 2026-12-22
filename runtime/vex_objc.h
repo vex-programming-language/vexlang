@@ -11,7 +11,6 @@ extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 extern id objc_retain(id obj);
 extern void objc_release(id obj);
-extern void *MTLCreateSystemDefaultDevice(void);
 
 /**
  * ABI-compatible CGRect layout (origin + size in f64).
@@ -50,6 +49,28 @@ typedef struct VexObjCClearColor {
     f64 b;
     f64 a;
 } VexObjCClearColor;
+
+/**
+ * ABI-compatible MTLOrigin / MTLSize 3D integer triple (x/w, y/h, z/d).
+ * @field a x or width
+ * @field b y or height
+ * @field c z or depth
+ */
+typedef struct VexObjCMtlSize {
+    u64 a;
+    u64 b;
+    u64 c;
+} VexObjCMtlSize;
+
+/**
+ * ABI-compatible MTLRegion layout (origin + size, 6 x u64).
+ * @field origin 3D origin in texels
+ * @field size   3D extent in texels
+ */
+typedef struct VexObjCMtlRegion {
+    VexObjCMtlSize origin;
+    VexObjCMtlSize size;
+} VexObjCMtlRegion;
 
 static inline u64 vex_objc_get_class(string name)
 {
@@ -96,7 +117,27 @@ static inline fn vex_objc_release(u64 obj)
 
 static inline u64 vex_objc_default_metal_device(void)
 {
-    return (u64) (uintptr_t) MTLCreateSystemDefaultDevice();
+#if defined(VEX_SOFTWARE_ONLY) || defined(VEX_FORCE_VULKAN)
+    return 0u;
+#else
+    typedef void *(*VexMtlCreateDevFn)(void);
+    static VexMtlCreateDevFn s_createDev = nullptr;
+    static bool s_probed = false;
+    if (!s_probed) {
+        s_probed = true;
+        void *h = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
+        if (h) {
+            void *sym = dlsym(h, "MTLCreateSystemDefaultDevice");
+            if (sym) {
+                memcpy(&s_createDev, &sym, sizeof(s_createDev));
+            }
+        }
+    }
+    if (!s_createDev) {
+        return 0u;
+    }
+    return (u64) (uintptr_t) s_createDev();
+#endif
 }
 
 static inline u64 vex_objc_ns_string(string utf8Str)
@@ -260,6 +301,104 @@ static inline fn vex_objc_send_clear_color(u64 target, u64 sel,
     call((id) (uintptr_t) target, (SEL) (uintptr_t) sel, c);
 }
 
+static inline string vex_objc_send_cstr(u64 target, u64 sel)
+{
+    if (target == 0u || sel == 0u) {
+        return VEX_STR_EMPTY;
+    }
+    typedef const char *(*VexObjCSendCStrFn)(id, SEL);
+    VexObjCSendCStrFn call = (VexObjCSendCStrFn) objc_msgSend;
+    const char *raw = call((id) (uintptr_t) target, (SEL) (uintptr_t) sel);
+    if (!raw) {
+        return VEX_STR_EMPTY;
+    }
+    return vex_string_copy_cstr(vex_ctx_arena(), raw, strlen(raw));
+}
+
+static inline fn vex_objc_send_replace_region(u64 tex, u64 sel,
+                                              u64 x, u64 y, u64 w, u64 h,
+                                              u64 mip, u64 bytesAddr, u64 bytesPerRow)
+{
+    if (tex == 0u || sel == 0u || bytesAddr == 0u) {
+        return;
+    }
+    VexObjCMtlRegion region;
+    region.origin.a = x;
+    region.origin.b = y;
+    region.origin.c = 0u;
+    region.size.a = w;
+    region.size.b = h;
+    region.size.c = 1u;
+    typedef fn (*VexObjCReplaceRegionFn)(id, SEL, VexObjCMtlRegion, u64, const void *, u64);
+    VexObjCReplaceRegionFn call = (VexObjCReplaceRegionFn) objc_msgSend;
+    call((id) (uintptr_t) tex, (SEL) (uintptr_t) sel, region, mip, (const void *) (uintptr_t) bytesAddr, bytesPerRow);
+}
+
+static inline fn vex_objc_send_get_bytes(u64 tex, u64 sel,
+                                         u64 dstAddr, u64 bytesPerRow,
+                                         u64 x, u64 y, u64 w, u64 h, u64 mip)
+{
+    if (tex == 0u || sel == 0u || dstAddr == 0u) {
+        return;
+    }
+    VexObjCMtlRegion region;
+    region.origin.a = x;
+    region.origin.b = y;
+    region.origin.c = 0u;
+    region.size.a = w;
+    region.size.b = h;
+    region.size.c = 1u;
+    typedef fn (*VexObjCGetBytesFn)(id, SEL, void *, u64, VexObjCMtlRegion, u64);
+    VexObjCGetBytesFn call = (VexObjCGetBytesFn) objc_msgSend;
+    call((id) (uintptr_t) tex, (SEL) (uintptr_t) sel, (void *) (uintptr_t) dstAddr, bytesPerRow, region, mip);
+}
+
+static inline fn vex_objc_send_dispatch_threads(u64 enc, u64 sel,
+                                                u64 gx, u64 gy, u64 gz,
+                                                u64 tx, u64 ty, u64 tz)
+{
+    if (enc == 0u || sel == 0u) {
+        return;
+    }
+    VexObjCMtlSize grid;
+    grid.a = gx;
+    grid.b = gy;
+    grid.c = gz;
+    VexObjCMtlSize group;
+    group.a = tx;
+    group.b = ty;
+    group.c = tz;
+    typedef fn (*VexObjCDispatchFn)(id, SEL, VexObjCMtlSize, VexObjCMtlSize);
+    VexObjCDispatchFn call = (VexObjCDispatchFn) objc_msgSend;
+    call((id) (uintptr_t) enc, (SEL) (uintptr_t) sel, grid, group);
+}
+
+static inline u64 vex_objc_send_new_library(u64 dev, u64 sel, u64 nsSource, u64 opts)
+{
+    if (dev == 0u || sel == 0u || nsSource == 0u) {
+        return 0u;
+    }
+    id err = nullptr;
+    typedef id (*VexObjCNewLibFn)(id, SEL, id, id, id *);
+    VexObjCNewLibFn call = (VexObjCNewLibFn) objc_msgSend;
+    id lib = call((id) (uintptr_t) dev, (SEL) (uintptr_t) sel,
+                  (id) (uintptr_t) nsSource, (id) (uintptr_t) opts, &err);
+    return (u64) (uintptr_t) lib;
+}
+
+static inline u64 vex_objc_send_new_compute_pipeline(u64 dev, u64 sel, u64 fnHandle)
+{
+    if (dev == 0u || sel == 0u || fnHandle == 0u) {
+        return 0u;
+    }
+    id err = nullptr;
+    typedef id (*VexObjCNewPipeFn)(id, SEL, id, id *);
+    VexObjCNewPipeFn call = (VexObjCNewPipeFn) objc_msgSend;
+    id pipe = call((id) (uintptr_t) dev, (SEL) (uintptr_t) sel,
+                   (id) (uintptr_t) fnHandle, &err);
+    return (u64) (uintptr_t) pipe;
+}
+
 #else
 
 static inline u64 vex_objc_get_class(string name) { (void) name; return 0u; }
@@ -283,6 +422,12 @@ static inline vec4d vex_objc_send_rect(u64 target, u64 sel) { (void) target; (vo
 static inline fn vex_objc_send_set_size(u64 target, u64 sel, f64 w, f64 h) { (void) target; (void) sel; (void) w; (void) h; }
 static inline u64 vex_objc_send_init_rect(u64 target, u64 sel, f64 x, f64 y, f64 w, f64 h, u64 a0, u64 a1, u64 a2) { (void) target; (void) sel; (void) x; (void) y; (void) w; (void) h; (void) a0; (void) a1; (void) a2; return 0u; }
 static inline fn vex_objc_send_clear_color(u64 target, u64 sel, f64 r, f64 g, f64 b, f64 a) { (void) target; (void) sel; (void) r; (void) g; (void) b; (void) a; }
+static inline string vex_objc_send_cstr(u64 target, u64 sel) { (void) target; (void) sel; return VEX_STR_EMPTY; }
+static inline fn vex_objc_send_replace_region(u64 tex, u64 sel, u64 x, u64 y, u64 w, u64 h, u64 mip, u64 bytesAddr, u64 bytesPerRow) { (void) tex; (void) sel; (void) x; (void) y; (void) w; (void) h; (void) mip; (void) bytesAddr; (void) bytesPerRow; }
+static inline fn vex_objc_send_get_bytes(u64 tex, u64 sel, u64 dstAddr, u64 bytesPerRow, u64 x, u64 y, u64 w, u64 h, u64 mip) { (void) tex; (void) sel; (void) dstAddr; (void) bytesPerRow; (void) x; (void) y; (void) w; (void) h; (void) mip; }
+static inline fn vex_objc_send_dispatch_threads(u64 enc, u64 sel, u64 gx, u64 gy, u64 gz, u64 tx, u64 ty, u64 tz) { (void) enc; (void) sel; (void) gx; (void) gy; (void) gz; (void) tx; (void) ty; (void) tz; }
+static inline u64 vex_objc_send_new_library(u64 dev, u64 sel, u64 nsSource, u64 opts) { (void) dev; (void) sel; (void) nsSource; (void) opts; return 0u; }
+static inline u64 vex_objc_send_new_compute_pipeline(u64 dev, u64 sel, u64 fnHandle) { (void) dev; (void) sel; (void) fnHandle; return 0u; }
 
 #endif
 

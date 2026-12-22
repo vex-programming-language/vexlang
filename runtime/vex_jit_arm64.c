@@ -318,7 +318,7 @@ static bool vex_jit_rt_gpu_from_discrete(VexVmThread *t, u64 devHandle, u16 shad
 {
     *outPipe = 0u;
     *outDev = nullptr;
-    if (!vex_vm_check_cap_gate(t, VEX_CAP_GPU, "GpuCompute.fromDiscrete")) {
+    if (!vex_vm_check_cap_gate(t, VEX_CAP_GPU, "GraphicsCompute.fromDiscrete")) {
         return false;
     }
     const VexVmUnit *unit = (*t).unit;

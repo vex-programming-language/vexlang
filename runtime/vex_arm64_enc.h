@@ -1209,6 +1209,14 @@ fn vex_a64_addv_4s(VexArm64Buf *b, u32 sd, u32 vn);
 fn vex_a64_fmov_w_s(VexArm64Buf *b, u32 rd, u32 sn);
 
 /**
+ * Emits FMOV sd, wn (moves 32-bit GPR into 32-bit scalar S register).
+ * @param b  destination buffer
+ * @param sd destination scalar S register
+ * @param rn source 32-bit GPR
+ */
+fn vex_a64_fmov_s_w(VexArm64Buf *b, u32 sd, u32 rn);
+
+/**
  * Emits SMULH xd, xn, xm (signed high 64 bits of 64x64 multiply).
  * @param b  destination buffer
  * @param rd destination 64-bit GPR

@@ -50,6 +50,24 @@ static const char * vex_m_name(const VexVmUnit *u, u16 idx)
     return (*u).names[idx].text;
 }
 
+static u64 vex_m_coexist_type_tag(const char *name)
+{
+    u64 h = 14695981039346656037ULL;
+    if (name) {
+        const char *start = name;
+        for (const char *p = name; *p != '\0' && *p != '<'; p++) {
+            if (*p == '.') {
+                start = p + 1;
+            }
+        }
+        for (const char *p = start; *p != '\0' && *p != '<'; p++) {
+            h = h ^ (u64) (u8) *p;
+            h = h * 1099511628211ULL;
+        }
+    }
+    return h | 1ULL;
+}
+
 static u32 vex_m_intern_str(VexMachoCtx *mc, const char * s)
 {
     if (!s) {
@@ -141,6 +159,14 @@ static fn vex_m_emit_adrp_bss(VexMachoCtx *mc, VexArm64Buf *b, u32 rd, u32 bssOf
     vex_m_add_adrp(mc, idx, rd, 2u, bssOff);
 }
 
+static fn vex_m_emit_adrp_method(VexMachoCtx *mc, VexArm64Buf *b, u32 rd, u32 globalMethodIdx)
+{
+    u32 idx = vex_a64_pos(b);
+    vex_a64_adrp(b, rd, 0);
+    vex_a64_add_imm(b, rd, rd, 0u);
+    vex_m_add_adrp(mc, idx, rd, 3u, globalMethodIdx);
+}
+
 static fn vex_m_emit_bl_stub(VexMachoCtx *mc, VexArm64Buf *b, u32 stubId)
 {
     u32 idx = vex_a64_pos(b);
@@ -228,8 +254,6 @@ static fn vex_m_emit_stubs(VexMachoCtx *mc, VexArm64Buf *b)
         vex_a64_cmp_reg(b, 1u, 3u);
         u32 lenNeqBr = vex_a64_pos(b);
         vex_a64_b_cond(b, VEX_A64_NE, 0);
-        u32 emptyBr = vex_a64_pos(b);
-        vex_a64_cbz(b, 1u, 0);
         vex_a64_cmp_reg(b, 0u, 2u);
         u32 samePtrBr = vex_a64_pos(b);
         vex_a64_b_cond(b, VEX_A64_EQ, 0);
@@ -237,6 +261,8 @@ static fn vex_m_emit_stubs(VexMachoCtx *mc, VexArm64Buf *b)
         vex_a64_cbz(b, 0u, 0);
         u32 nullBBr = vex_a64_pos(b);
         vex_a64_cbz(b, 2u, 0);
+        u32 emptyBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 1u, 0);
         u32 loopTop = vex_a64_pos(b);
         vex_a64_ldrb(b, 9u, 0u, 0u);
         vex_a64_ldrb(b, 10u, 2u, 0u);
@@ -263,35 +289,31 @@ static fn vex_m_emit_stubs(VexMachoCtx *mc, VexArm64Buf *b)
 
     (*mc).stubs.allocOff = vex_a64_pos(b);
     {
-        vex_a64_add_imm(b, 9u, 0u, 15u);
-        vex_a64_mov_imm64(b, 10u, ~15ULL);
-        vex_a64_and_reg(b, 9u, 9u, 10u);
-        vex_a64_cmp_imm(b, 9u, 0u);
-        u32 nzBr = vex_a64_pos(b);
-        vex_a64_b_cond(b, VEX_A64_NE, 0);
+        vex_a64_movz(b, 9u, 8192u, 0u);
+        vex_a64_cmp_reg(b, 0u, 9u);
+        u32 largeBr = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HI, 0);
         vex_a64_movz(b, 9u, 16u, 0u);
-        vex_a64_patch_bcond(b, nzBr, vex_a64_pos(b));
-        vex_m_emit_adrp_data(mc, b, 11u, 0u);
-        vex_a64_add_imm(b, 12u, 11u, 16u);
-        vex_a64_ldr_x(b, 13u, 12u, 0u);
-        u32 flLoop = vex_a64_pos(b);
-        u32 flMiss = vex_a64_pos(b);
-        vex_a64_cbz(b, 13u, 0);
-        vex_a64_sub_imm(b, 15u, 13u, 16u);
-        vex_a64_ldr_x(b, 14u, 15u, 0u);
-        vex_a64_cmp_reg(b, 14u, 9u);
-        u32 flHit = vex_a64_pos(b);
+        vex_a64_movz(b, 10u, 32u, 0u);
+        u32 scLoop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 9u, 0u);
+        u32 scDone = vex_a64_pos(b);
         vex_a64_b_cond(b, VEX_A64_HS, 0);
-        vex_a64_mov_reg(b, 12u, 13u);
-        vex_a64_ldr_x(b, 13u, 13u, 0u);
-        vex_a64_b(b, (i32) flLoop - (i32) vex_a64_pos(b));
-        vex_a64_patch_bcond(b, flHit, vex_a64_pos(b));
+        vex_a64_add_reg(b, 9u, 9u, 9u);
+        vex_a64_add_imm(b, 10u, 10u, 8u);
+        vex_a64_b(b, (i32) scLoop - (i32) vex_a64_pos(b));
+        vex_a64_patch_bcond(b, scDone, vex_a64_pos(b));
+        vex_m_emit_adrp_data(mc, b, 11u, 0u);
+        vex_a64_add_reg(b, 12u, 11u, 10u);
+        vex_a64_ldr_x(b, 13u, 12u, 0u);
+        u32 binMiss = vex_a64_pos(b);
+        vex_a64_cbz(b, 13u, 0);
         vex_a64_ldr_x(b, 14u, 13u, 0u);
         vex_a64_str_x(b, 14u, 12u, 0u);
         vex_a64_mov_reg(b, 0u, 13u);
         u32 toZeroBr = vex_a64_pos(b);
         vex_a64_b(b, 0);
-        vex_a64_patch_cbz(b, flMiss, vex_a64_pos(b));
+        vex_a64_patch_cbz(b, binMiss, vex_a64_pos(b));
         vex_a64_ldr_x(b, 12u, 11u, 0u);
         vex_a64_ldr_x(b, 13u, 11u, 8u);
         vex_a64_add_imm(b, 14u, 9u, 16u);
@@ -300,21 +322,84 @@ static fn vex_m_emit_stubs(VexMachoCtx *mc, VexArm64Buf *b)
         u32 oomBr = vex_a64_pos(b);
         vex_a64_b_cond(b, VEX_A64_HI, 0);
         vex_a64_str_x(b, 9u, 12u, 0u);
-        vex_a64_str_x(b, 12u, 12u, 8u);
+        vex_a64_str_x(b, 10u, 12u, 8u);
         vex_a64_add_imm(b, 0u, 12u, 16u);
         vex_a64_str_x(b, 15u, 11u, 0u);
         vex_a64_patch_b(b, toZeroBr, vex_a64_pos(b));
         vex_a64_mov_reg(b, 12u, 0u);
-        u32 zDone = vex_a64_pos(b);
-        vex_a64_cbz(b, 9u, 0);
         u32 zLoop = vex_a64_pos(b);
         vex_a64_stp_off(b, 31u, 31u, 12u, 0);
         vex_a64_add_imm(b, 12u, 12u, 16u);
         vex_a64_sub_imm(b, 9u, 9u, 16u);
         vex_a64_cbnz(b, 9u, (i32) zLoop - (i32) vex_a64_pos(b));
-        vex_a64_patch_cbz(b, zDone, vex_a64_pos(b));
         vex_a64_ret(b);
         vex_a64_patch_bcond(b, oomBr, vex_a64_pos(b));
+        vex_a64_sub_sp(b, 80u, 16u);
+        vex_a64_stp_off(b, 1u, 2u, 31u, 0);
+        vex_a64_stp_off(b, 3u, 4u, 31u, 16);
+        vex_a64_stp_off(b, 5u, 9u, 31u, 32);
+        vex_a64_stp_off(b, 10u, 11u, 31u, 48);
+        vex_a64_str_x(b, 14u, 31u, 64u);
+        vex_a64_movz(b, 0u, 0u, 0u);
+        vex_a64_mov_imm64(b, 1u, 16ULL * 1024ULL);
+        vex_a64_movz(b, 2u, 3u, 0u);
+        vex_a64_movz(b, 3u, 0x1002u, 0u);
+        vex_a64_mov_imm64(b, 4u, ~0ULL);
+        vex_a64_movz(b, 5u, 0u, 0u);
+        vex_a64_movz(b, 16u, 197u, 0u);
+        vex_a64_svc(b, 0x80u);
+        u32 slabMmapFailBr = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_ldr_x(b, 14u, 31u, 64u);
+        vex_a64_ldp_off(b, 10u, 11u, 31u, 48);
+        vex_a64_ldp_off(b, 5u, 9u, 31u, 32);
+        vex_a64_ldp_off(b, 3u, 4u, 31u, 16);
+        vex_a64_ldp_off(b, 1u, 2u, 31u, 0);
+        vex_a64_add_sp(b, 80u, 16u);
+        vex_a64_mov_imm64(b, 12u, 16ULL * 1024ULL);
+        vex_a64_add_reg(b, 13u, 0u, 12u);
+        vex_a64_str_x(b, 13u, 11u, 8u);
+        vex_a64_mov_reg(b, 12u, 0u);
+        vex_a64_add_reg(b, 15u, 12u, 14u);
+        vex_a64_str_x(b, 9u, 12u, 0u);
+        vex_a64_str_x(b, 10u, 12u, 8u);
+        vex_a64_add_imm(b, 0u, 12u, 16u);
+        vex_a64_str_x(b, 15u, 11u, 0u);
+        vex_a64_ret(b);
+        vex_a64_patch_bcond(b, largeBr, vex_a64_pos(b));
+        vex_a64_sub_sp(b, 64u, 16u);
+        vex_a64_stp_off(b, 1u, 2u, 31u, 0);
+        vex_a64_stp_off(b, 3u, 4u, 31u, 16);
+        vex_a64_str_x(b, 5u, 31u, 32u);
+        vex_a64_mov_imm64(b, 10u, 16399ULL);
+        vex_a64_add_reg(b, 1u, 0u, 10u);
+        vex_a64_mov_imm64(b, 10u, ~16383ULL);
+        vex_a64_and_reg(b, 1u, 1u, 10u);
+        vex_a64_str_x(b, 1u, 31u, 48u);
+        vex_a64_movz(b, 0u, 0u, 0u);
+        vex_a64_movz(b, 2u, 3u, 0u);
+        vex_a64_movz(b, 3u, 0x1002u, 0u);
+        vex_a64_mov_imm64(b, 4u, ~0ULL);
+        vex_a64_movz(b, 5u, 0u, 0u);
+        vex_a64_movz(b, 16u, 197u, 0u);
+        vex_a64_svc(b, 0x80u);
+        u32 largeMmapFailBr = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_ldr_x(b, 12u, 31u, 48u);
+        vex_a64_ldr_x(b, 5u, 31u, 32u);
+        vex_a64_ldp_off(b, 3u, 4u, 31u, 16);
+        vex_a64_ldp_off(b, 1u, 2u, 31u, 0);
+        vex_a64_add_sp(b, 64u, 16u);
+        vex_a64_sub_imm(b, 12u, 12u, 16u);
+        vex_a64_str_x(b, 12u, 0u, 0u);
+        vex_a64_str_x(b, 31u, 0u, 8u);
+        vex_a64_add_imm(b, 0u, 0u, 16u);
+        vex_a64_ret(b);
+        vex_a64_patch_bcond(b, slabMmapFailBr, vex_a64_pos(b));
+        vex_a64_add_sp(b, 80u, 16u);
+        vex_m_emit_bl_stub(mc, b, 10u);
+        vex_a64_patch_bcond(b, largeMmapFailBr, vex_a64_pos(b));
+        vex_a64_add_sp(b, 64u, 16u);
         vex_m_emit_bl_stub(mc, b, 10u);
     }
 
@@ -324,6 +409,9 @@ static fn vex_m_emit_stubs(VexMachoCtx *mc, VexArm64Buf *b)
         vex_a64_cbz(b, 0u, 0);
         vex_a64_sub_imm(b, 9u, 0u, 16u);
         vex_a64_ldr_x(b, 10u, 9u, 0u);
+        vex_a64_ldr_x(b, 14u, 9u, 8u);
+        u32 directMunmapBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 14u, 0);
         vex_a64_add_reg(b, 11u, 0u, 10u);
         vex_m_emit_adrp_data(mc, b, 12u, 0u);
         vex_a64_ldr_x(b, 13u, 12u, 0u);
@@ -333,9 +421,20 @@ static fn vex_m_emit_stubs(VexMachoCtx *mc, VexArm64Buf *b)
         vex_a64_str_x(b, 9u, 12u, 0u);
         vex_a64_ret(b);
         vex_a64_patch_bcond(b, nonLifoBr, vex_a64_pos(b));
-        vex_a64_ldr_x(b, 14u, 12u, 16u);
-        vex_a64_str_x(b, 14u, 0u, 0u);
-        vex_a64_str_x(b, 0u, 12u, 16u);
+        vex_a64_add_reg(b, 15u, 12u, 14u);
+        vex_a64_ldr_x(b, 13u, 15u, 0u);
+        vex_a64_str_x(b, 13u, 0u, 0u);
+        vex_a64_str_x(b, 0u, 15u, 0u);
+        vex_a64_ret(b);
+        vex_a64_patch_cbz(b, directMunmapBr, vex_a64_pos(b));
+        vex_a64_sub_sp(b, 16u, 16u);
+        vex_a64_str_x(b, 1u, 31u, 0u);
+        vex_a64_mov_reg(b, 0u, 9u);
+        vex_a64_add_imm(b, 1u, 10u, 16u);
+        vex_a64_movz(b, 16u, 73u, 0u);
+        vex_a64_svc(b, 0x80u);
+        vex_a64_ldr_x(b, 1u, 31u, 0u);
+        vex_a64_add_sp(b, 16u, 16u);
         vex_a64_patch_cbz(b, nullBr, vex_a64_pos(b));
         vex_a64_ret(b);
     }
@@ -590,6 +689,493 @@ static fn vex_m_emit_stubs(VexMachoCtx *mc, VexArm64Buf *b)
         vex_a64_patch_bcond(b, divRet, vex_a64_pos(b));
         vex_a64_ret(b);
     }
+
+    (*mc).stubs.splitLineOff = vex_a64_pos(b);
+    {
+        vex_a64_stp_pre(b, 29u, 30u, 31u, -64);
+        vex_a64_mov_sp(b, 29u, 31u);
+        vex_a64_stp_off(b, 19u, 20u, 31u, 16);
+        vex_a64_stp_off(b, 21u, 22u, 31u, 32);
+        vex_a64_stp_off(b, 23u, 24u, 31u, 48);
+        vex_a64_mov_reg(b, 19u, 0u);
+        vex_a64_mov_reg(b, 20u, 1u);
+        u32 emptyBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 20u, 0);
+        vex_a64_movz(b, 21u, 1u, 0u);
+        vex_a64_movz(b, 22u, 0u, 0u);
+        u32 cntLoop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 22u, 20u);
+        u32 cntDone = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_ldrb_reg(b, 10u, 19u, 22u);
+        vex_a64_cmp_imm(b, 10u, 10u);
+        u32 cntNotNl = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_NE, 0);
+        vex_a64_add_imm(b, 21u, 21u, 1u);
+        vex_a64_patch_bcond(b, cntNotNl, vex_a64_pos(b));
+        vex_a64_add_imm(b, 22u, 22u, 1u);
+        vex_a64_b(b, (i32) cntLoop - (i32) vex_a64_pos(b));
+        vex_a64_patch_bcond(b, cntDone, vex_a64_pos(b));
+        vex_a64_lsl_imm64(b, 0u, 21u, 4u);
+        vex_m_emit_bl_stub(mc, b, 2u);
+        vex_a64_mov_reg(b, 23u, 0u);
+        vex_a64_movz(b, 22u, 0u, 0u);
+        vex_a64_movz(b, 24u, 0u, 0u);
+        vex_a64_movz(b, 9u, 0u, 0u);
+        u32 fillLoop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 22u, 20u);
+        u32 fillDone = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_ldrb_reg(b, 10u, 19u, 22u);
+        vex_a64_cmp_imm(b, 10u, 10u);
+        u32 fillNotNl = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_NE, 0);
+        vex_a64_sub_reg(b, 11u, 22u, 24u);
+        u32 noCr1 = vex_a64_pos(b);
+        vex_a64_cbz(b, 11u, 0);
+        vex_a64_sub_imm(b, 14u, 22u, 1u);
+        vex_a64_ldrb_reg(b, 15u, 19u, 14u);
+        vex_a64_cmp_imm(b, 15u, 13u);
+        u32 noCr2 = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_NE, 0);
+        vex_a64_sub_imm(b, 11u, 11u, 1u);
+        vex_a64_patch_cbz(b, noCr1, vex_a64_pos(b));
+        vex_a64_patch_bcond(b, noCr2, vex_a64_pos(b));
+        vex_a64_add_reg(b, 12u, 19u, 24u);
+        vex_a64_lsl_imm64(b, 13u, 9u, 4u);
+        vex_a64_add_reg(b, 13u, 23u, 13u);
+        vex_a64_stp_off(b, 12u, 11u, 13u, 0);
+        vex_a64_add_imm(b, 9u, 9u, 1u);
+        vex_a64_add_imm(b, 24u, 22u, 1u);
+        vex_a64_patch_bcond(b, fillNotNl, vex_a64_pos(b));
+        vex_a64_add_imm(b, 22u, 22u, 1u);
+        vex_a64_b(b, (i32) fillLoop - (i32) vex_a64_pos(b));
+        vex_a64_patch_bcond(b, fillDone, vex_a64_pos(b));
+        vex_a64_sub_reg(b, 11u, 20u, 24u);
+        u32 noCr3 = vex_a64_pos(b);
+        vex_a64_cbz(b, 11u, 0);
+        vex_a64_sub_imm(b, 14u, 20u, 1u);
+        vex_a64_ldrb_reg(b, 15u, 19u, 14u);
+        vex_a64_cmp_imm(b, 15u, 13u);
+        u32 noCr4 = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_NE, 0);
+        vex_a64_sub_imm(b, 11u, 11u, 1u);
+        vex_a64_patch_cbz(b, noCr3, vex_a64_pos(b));
+        vex_a64_patch_bcond(b, noCr4, vex_a64_pos(b));
+        vex_a64_add_reg(b, 12u, 19u, 24u);
+        vex_a64_lsl_imm64(b, 13u, 9u, 4u);
+        vex_a64_add_reg(b, 13u, 23u, 13u);
+        vex_a64_stp_off(b, 12u, 11u, 13u, 0);
+        vex_a64_add_imm(b, 9u, 9u, 1u);
+        vex_a64_mov_reg(b, 0u, 23u);
+        vex_a64_mov_reg(b, 1u, 9u);
+        u32 doneBr = vex_a64_pos(b);
+        vex_a64_b(b, 0);
+        vex_a64_patch_cbz(b, emptyBr, vex_a64_pos(b));
+        vex_a64_movz(b, 0u, 0u, 0u);
+        vex_a64_movz(b, 1u, 0u, 0u);
+        vex_a64_patch_b(b, doneBr, vex_a64_pos(b));
+        vex_a64_ldp_off(b, 19u, 20u, 31u, 16);
+        vex_a64_ldp_off(b, 21u, 22u, 31u, 32);
+        vex_a64_ldp_off(b, 23u, 24u, 31u, 48);
+        vex_a64_ldp_post(b, 29u, 30u, 31u, 64);
+        vex_a64_ret(b);
+    }
+
+    (*mc).stubs.u64ToStrOff = vex_a64_pos(b);
+    {
+        vex_a64_stp_pre(b, 29u, 30u, 31u, -64);
+        vex_a64_mov_sp(b, 29u, 31u);
+        vex_a64_add_imm(b, 9u, 31u, 47u);
+        vex_a64_mov_reg(b, 10u, 9u);
+        vex_a64_movz(b, 11u, 10u, 0u);
+        u32 nzBr = vex_a64_pos(b);
+        vex_a64_cbnz(b, 0u, 0);
+        vex_a64_sub_imm(b, 9u, 9u, 1u);
+        vex_a64_movz(b, 12u, (u16) '0', 0u);
+        vex_a64_strb(b, 12u, 9u, 0u);
+        u32 doneDigits = vex_a64_pos(b);
+        vex_a64_b(b, 0);
+        u32 loopLbl = vex_a64_pos(b);
+        vex_a64_patch_cbz(b, nzBr, loopLbl);
+        vex_a64_udiv(b, 12u, 0u, 11u);
+        vex_a64_msub(b, 13u, 12u, 11u, 0u);
+        vex_a64_add_imm(b, 13u, 13u, (u32) '0');
+        vex_a64_sub_imm(b, 9u, 9u, 1u);
+        vex_a64_strb(b, 13u, 9u, 0u);
+        vex_a64_mov_reg(b, 0u, 12u);
+        vex_a64_cbnz(b, 0u, (i32) loopLbl - (i32) vex_a64_pos(b));
+        vex_a64_patch_b(b, doneDigits, vex_a64_pos(b));
+        vex_a64_sub_reg(b, 11u, 10u, 9u);
+        vex_a64_stp_off(b, 9u, 11u, 31u, 48);
+        vex_a64_add_imm(b, 0u, 11u, 1u);
+        vex_m_emit_bl_stub(mc, b, 2u);
+        vex_a64_ldp_off(b, 9u, 1u, 31u, 48);
+        vex_a64_movz(b, 12u, 0u, 0u);
+        u32 cpLoop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 12u, 1u);
+        u32 cpDone = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_ldrb_reg(b, 13u, 9u, 12u);
+        vex_a64_strb_reg(b, 13u, 0u, 12u);
+        vex_a64_add_imm(b, 12u, 12u, 1u);
+        vex_a64_b(b, (i32) cpLoop - (i32) vex_a64_pos(b));
+        vex_a64_patch_bcond(b, cpDone, vex_a64_pos(b));
+        vex_a64_strb_reg(b, 31u, 0u, 1u);
+        vex_a64_ldp_post(b, 29u, 30u, 31u, 64);
+        vex_a64_ret(b);
+    }
+
+    (*mc).stubs.i64ToStrOff = vex_a64_pos(b);
+    {
+        vex_a64_stp_pre(b, 29u, 30u, 31u, -64);
+        vex_a64_mov_sp(b, 29u, 31u);
+        vex_a64_movz(b, 14u, 0u, 0u);
+        vex_a64_cmp_imm(b, 0u, 0u);
+        u32 posBr = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_GE, 0);
+        vex_a64_neg(b, 0u, 0u);
+        vex_a64_movz(b, 14u, 1u, 0u);
+        vex_a64_patch_bcond(b, posBr, vex_a64_pos(b));
+        vex_a64_add_imm(b, 9u, 31u, 47u);
+        vex_a64_mov_reg(b, 10u, 9u);
+        vex_a64_movz(b, 11u, 10u, 0u);
+        u32 nzBr = vex_a64_pos(b);
+        vex_a64_cbnz(b, 0u, 0);
+        vex_a64_sub_imm(b, 9u, 9u, 1u);
+        vex_a64_movz(b, 12u, (u16) '0', 0u);
+        vex_a64_strb(b, 12u, 9u, 0u);
+        u32 doneDigits = vex_a64_pos(b);
+        vex_a64_b(b, 0);
+        u32 loopLbl = vex_a64_pos(b);
+        vex_a64_patch_cbz(b, nzBr, loopLbl);
+        vex_a64_udiv(b, 12u, 0u, 11u);
+        vex_a64_msub(b, 13u, 12u, 11u, 0u);
+        vex_a64_add_imm(b, 13u, 13u, (u32) '0');
+        vex_a64_sub_imm(b, 9u, 9u, 1u);
+        vex_a64_strb(b, 13u, 9u, 0u);
+        vex_a64_mov_reg(b, 0u, 12u);
+        vex_a64_cbnz(b, 0u, (i32) loopLbl - (i32) vex_a64_pos(b));
+        vex_a64_patch_b(b, doneDigits, vex_a64_pos(b));
+        u32 noMinus = vex_a64_pos(b);
+        vex_a64_cbz(b, 14u, 0);
+        vex_a64_sub_imm(b, 9u, 9u, 1u);
+        vex_a64_movz(b, 12u, (u16) '-', 0u);
+        vex_a64_strb(b, 12u, 9u, 0u);
+        vex_a64_patch_cbz(b, noMinus, vex_a64_pos(b));
+        vex_a64_sub_reg(b, 11u, 10u, 9u);
+        vex_a64_stp_off(b, 9u, 11u, 31u, 48);
+        vex_a64_add_imm(b, 0u, 11u, 1u);
+        vex_m_emit_bl_stub(mc, b, 2u);
+        vex_a64_ldp_off(b, 9u, 1u, 31u, 48);
+        vex_a64_movz(b, 12u, 0u, 0u);
+        u32 cpLoop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 12u, 1u);
+        u32 cpDone = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_ldrb_reg(b, 13u, 9u, 12u);
+        vex_a64_strb_reg(b, 13u, 0u, 12u);
+        vex_a64_add_imm(b, 12u, 12u, 1u);
+        vex_a64_b(b, (i32) cpLoop - (i32) vex_a64_pos(b));
+        vex_a64_patch_bcond(b, cpDone, vex_a64_pos(b));
+        vex_a64_strb_reg(b, 31u, 0u, 1u);
+        vex_a64_ldp_post(b, 29u, 30u, 31u, 64);
+        vex_a64_ret(b);
+    }
+
+    (*mc).stubs.strAppendOff = vex_a64_pos(b);
+    {
+        u32 emptyPtrBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 2u, 0);
+        u32 emptyLenBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 3u, 0);
+        vex_a64_movz(b, 14u, 0u, 0u);
+        u32 nullDstBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 0u, 0);
+        vex_a64_movz(b, 9u, 15u, 0u);
+        vex_a64_and_reg(b, 9u, 0u, 9u);
+        u32 unalignedBr = vex_a64_pos(b);
+        vex_a64_cbnz(b, 9u, 0);
+        vex_a64_sub_imm(b, 9u, 0u, 16u);
+        vex_a64_ldr_x(b, 10u, 9u, 0u);
+        vex_a64_mov_imm64(b, 11u, VEX_STR_BUF_MAGIC);
+        vex_a64_cmp_reg(b, 10u, 11u);
+        u32 notOwnedBr = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_NE, 0);
+        vex_a64_ldr_x(b, 14u, 9u, 8u);
+        vex_a64_patch_cbz(b, nullDstBr, vex_a64_pos(b));
+        vex_a64_patch_cbz(b, unalignedBr, vex_a64_pos(b));
+        vex_a64_patch_bcond(b, notOwnedBr, vex_a64_pos(b));
+        vex_a64_add_reg(b, 15u, 1u, 3u);
+        vex_a64_cmp_reg(b, 14u, 15u);
+        u32 needGrowBr = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_LO, 0);
+        vex_a64_cmp_reg(b, 2u, 0u);
+        u32 aliasGrowBr = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_EQ, 0);
+        vex_a64_add_reg(b, 9u, 0u, 1u);
+        vex_a64_movz(b, 10u, 0u, 0u);
+        u32 fastCpLoop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 10u, 3u);
+        u32 fastCpDone = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_ldrb_reg(b, 11u, 2u, 10u);
+        vex_a64_strb_reg(b, 11u, 9u, 10u);
+        vex_a64_add_imm(b, 10u, 10u, 1u);
+        vex_a64_b(b, (i32) fastCpLoop - (i32) vex_a64_pos(b));
+        vex_a64_patch_bcond(b, fastCpDone, vex_a64_pos(b));
+        vex_a64_strb_reg(b, 31u, 0u, 15u);
+        vex_a64_mov_reg(b, 1u, 15u);
+        vex_a64_patch_cbz(b, emptyPtrBr, vex_a64_pos(b));
+        vex_a64_patch_cbz(b, emptyLenBr, vex_a64_pos(b));
+        vex_a64_ret(b);
+        vex_a64_patch_bcond(b, needGrowBr, vex_a64_pos(b));
+        vex_a64_patch_bcond(b, aliasGrowBr, vex_a64_pos(b));
+        vex_a64_mov_reg(b, 12u, 14u);
+        u32 hasCapBr = vex_a64_pos(b);
+        vex_a64_cbnz(b, 12u, 0);
+        vex_a64_movz(b, 12u, 16u, 0u);
+        vex_a64_patch_cbz(b, hasCapBr, vex_a64_pos(b));
+        u32 capLoop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 12u, 15u);
+        u32 capDone = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_add_reg(b, 12u, 12u, 12u);
+        vex_a64_b(b, (i32) capLoop - (i32) vex_a64_pos(b));
+        vex_a64_patch_bcond(b, capDone, vex_a64_pos(b));
+        vex_a64_stp_pre(b, 29u, 30u, 31u, -80);
+        vex_a64_mov_sp(b, 29u, 31u);
+        vex_a64_stp_off(b, 0u, 1u, 31u, 16);
+        vex_a64_stp_off(b, 2u, 3u, 31u, 32);
+        vex_a64_stp_off(b, 14u, 15u, 31u, 48);
+        vex_a64_str_x(b, 12u, 31u, 64u);
+        vex_a64_add_imm(b, 0u, 12u, 17u);
+        vex_m_emit_bl_stub(mc, b, 2u);
+        vex_a64_ldr_x(b, 12u, 31u, 64u);
+        vex_a64_ldp_off(b, 14u, 15u, 31u, 48);
+        vex_a64_ldp_off(b, 2u, 3u, 31u, 32);
+        vex_a64_ldp_off(b, 9u, 10u, 31u, 16);
+        vex_a64_mov_imm64(b, 11u, VEX_STR_BUF_MAGIC);
+        vex_a64_str_x(b, 11u, 0u, 0u);
+        vex_a64_str_x(b, 12u, 0u, 8u);
+        vex_a64_add_imm(b, 0u, 0u, 16u);
+        u32 skipOldPtr = vex_a64_pos(b);
+        vex_a64_cbz(b, 9u, 0);
+        vex_a64_movz(b, 11u, 0u, 0u);
+        u32 oldCpLoop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 11u, 10u);
+        u32 oldCpDone = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_ldrb_reg(b, 13u, 9u, 11u);
+        vex_a64_strb_reg(b, 13u, 0u, 11u);
+        vex_a64_add_imm(b, 11u, 11u, 1u);
+        vex_a64_b(b, (i32) oldCpLoop - (i32) vex_a64_pos(b));
+        vex_a64_patch_bcond(b, oldCpDone, vex_a64_pos(b));
+        vex_a64_patch_cbz(b, skipOldPtr, vex_a64_pos(b));
+        vex_a64_add_reg(b, 12u, 0u, 10u);
+        vex_a64_movz(b, 11u, 0u, 0u);
+        u32 addCpLoop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 11u, 3u);
+        u32 addCpDone = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_ldrb_reg(b, 13u, 2u, 11u);
+        vex_a64_strb_reg(b, 13u, 12u, 11u);
+        vex_a64_add_imm(b, 11u, 11u, 1u);
+        vex_a64_b(b, (i32) addCpLoop - (i32) vex_a64_pos(b));
+        vex_a64_patch_bcond(b, addCpDone, vex_a64_pos(b));
+        vex_a64_strb_reg(b, 31u, 0u, 15u);
+        u32 noOldFree = vex_a64_pos(b);
+        vex_a64_cbz(b, 14u, 0);
+        vex_a64_sub_imm(b, 9u, 9u, 16u);
+        vex_a64_str_x(b, 31u, 9u, 0u);
+        vex_a64_stp_off(b, 0u, 15u, 31u, 16);
+        vex_a64_mov_reg(b, 0u, 9u);
+        vex_m_emit_bl_stub(mc, b, 3u);
+        vex_a64_ldp_off(b, 0u, 15u, 31u, 16);
+        vex_a64_patch_cbz(b, noOldFree, vex_a64_pos(b));
+        vex_a64_mov_reg(b, 1u, 15u);
+        vex_a64_ldp_post(b, 29u, 30u, 31u, 80);
+        vex_a64_ret(b);
+    }
+
+    (*mc).stubs.strReserveOff = vex_a64_pos(b);
+    {
+        vex_a64_movz(b, 14u, 0u, 0u);
+        u32 nullDstBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 0u, 0);
+        vex_a64_movz(b, 9u, 15u, 0u);
+        vex_a64_and_reg(b, 9u, 0u, 9u);
+        u32 unalignedBr = vex_a64_pos(b);
+        vex_a64_cbnz(b, 9u, 0);
+        vex_a64_sub_imm(b, 9u, 0u, 16u);
+        vex_a64_ldr_x(b, 10u, 9u, 0u);
+        vex_a64_mov_imm64(b, 11u, VEX_STR_BUF_MAGIC);
+        vex_a64_cmp_reg(b, 10u, 11u);
+        u32 notOwnedBr = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_NE, 0);
+        vex_a64_ldr_x(b, 14u, 9u, 8u);
+        vex_a64_patch_cbz(b, nullDstBr, vex_a64_pos(b));
+        vex_a64_patch_cbz(b, unalignedBr, vex_a64_pos(b));
+        vex_a64_patch_bcond(b, notOwnedBr, vex_a64_pos(b));
+        vex_a64_mov_reg(b, 15u, 2u);
+        vex_a64_cmp_reg(b, 15u, 1u);
+        u32 tgtGeLen = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_mov_reg(b, 15u, 1u);
+        vex_a64_patch_bcond(b, tgtGeLen, vex_a64_pos(b));
+        u32 mustAllocBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 14u, 0);
+        vex_a64_cmp_reg(b, 14u, 15u);
+        u32 tooSmallBr = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_LO, 0);
+        vex_a64_ret(b);
+        vex_a64_patch_cbz(b, mustAllocBr, vex_a64_pos(b));
+        vex_a64_patch_bcond(b, tooSmallBr, vex_a64_pos(b));
+        vex_a64_movz(b, 12u, 16u, 0u);
+        u32 rCapLoop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 12u, 15u);
+        u32 rCapDone = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_add_reg(b, 12u, 12u, 12u);
+        vex_a64_b(b, (i32) rCapLoop - (i32) vex_a64_pos(b));
+        vex_a64_patch_bcond(b, rCapDone, vex_a64_pos(b));
+        vex_a64_stp_pre(b, 29u, 30u, 31u, -64);
+        vex_a64_mov_sp(b, 29u, 31u);
+        vex_a64_stp_off(b, 0u, 1u, 31u, 16);
+        vex_a64_stp_off(b, 14u, 12u, 31u, 32);
+        vex_a64_add_imm(b, 0u, 12u, 17u);
+        vex_m_emit_bl_stub(mc, b, 2u);
+        vex_a64_ldp_off(b, 14u, 12u, 31u, 32);
+        vex_a64_ldp_off(b, 9u, 10u, 31u, 16);
+        vex_a64_mov_imm64(b, 11u, VEX_STR_BUF_MAGIC);
+        vex_a64_str_x(b, 11u, 0u, 0u);
+        vex_a64_str_x(b, 12u, 0u, 8u);
+        vex_a64_add_imm(b, 0u, 0u, 16u);
+        u32 rSkipOld = vex_a64_pos(b);
+        vex_a64_cbz(b, 9u, 0);
+        vex_a64_movz(b, 11u, 0u, 0u);
+        u32 rOldLoop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 11u, 10u);
+        u32 rOldDone = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_ldrb_reg(b, 13u, 9u, 11u);
+        vex_a64_strb_reg(b, 13u, 0u, 11u);
+        vex_a64_add_imm(b, 11u, 11u, 1u);
+        vex_a64_b(b, (i32) rOldLoop - (i32) vex_a64_pos(b));
+        vex_a64_patch_bcond(b, rOldDone, vex_a64_pos(b));
+        vex_a64_patch_cbz(b, rSkipOld, vex_a64_pos(b));
+        vex_a64_strb_reg(b, 31u, 0u, 10u);
+        u32 rNoFree = vex_a64_pos(b);
+        vex_a64_cbz(b, 14u, 0);
+        vex_a64_sub_imm(b, 9u, 9u, 16u);
+        vex_a64_str_x(b, 31u, 9u, 0u);
+        vex_a64_stp_off(b, 0u, 10u, 31u, 16);
+        vex_a64_mov_reg(b, 0u, 9u);
+        vex_m_emit_bl_stub(mc, b, 3u);
+        vex_a64_ldp_off(b, 0u, 10u, 31u, 16);
+        vex_a64_patch_cbz(b, rNoFree, vex_a64_pos(b));
+        vex_a64_mov_reg(b, 1u, 10u);
+        vex_a64_ldp_post(b, 29u, 30u, 31u, 64);
+        vex_a64_ret(b);
+    }
+
+    (*mc).stubs.strDeconOff = vex_a64_pos(b);
+    {
+        u32 nullBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 0u, 0);
+        vex_a64_movz(b, 9u, 15u, 0u);
+        vex_a64_and_reg(b, 9u, 0u, 9u);
+        u32 unalignedBr = vex_a64_pos(b);
+        vex_a64_cbnz(b, 9u, 0);
+        vex_a64_sub_imm(b, 9u, 0u, 16u);
+        vex_a64_ldr_x(b, 10u, 9u, 0u);
+        vex_a64_mov_imm64(b, 11u, VEX_STR_BUF_MAGIC);
+        vex_a64_cmp_reg(b, 10u, 11u);
+        u32 notOwnedBr = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_NE, 0);
+        vex_a64_str_x(b, 31u, 9u, 0u);
+        vex_a64_stp_pre(b, 29u, 30u, 31u, -16);
+        vex_a64_mov_reg(b, 0u, 9u);
+        vex_m_emit_bl_stub(mc, b, 3u);
+        vex_a64_ldp_post(b, 29u, 30u, 31u, 16);
+        vex_a64_patch_cbz(b, nullBr, vex_a64_pos(b));
+        vex_a64_patch_cbz(b, unalignedBr, vex_a64_pos(b));
+        vex_a64_patch_bcond(b, notOwnedBr, vex_a64_pos(b));
+        vex_a64_ret(b);
+    }
+}
+
+static fn vex_m_emit_paged_ensure(VexMachoCtx *mc, VexArm64Buf *b)
+{
+    u32 munmapSym = vex_m_intern_ext_sym(mc, "munmap");
+    u32 ftruncSym = vex_m_intern_ext_sym(mc, "ftruncate");
+    u32 mmapSym = vex_m_intern_ext_sym(mc, "mmap");
+    vex_a64_ldr_x(b, 14u, 9u, 24u);
+    vex_a64_cmp_reg(b, 13u, 14u);
+    u32 peFits = vex_a64_pos(b);
+    vex_a64_b_cond(b, VEX_A64_LS, 0);
+    vex_a64_mov_imm64(b, 15u, 16383ULL);
+    vex_a64_add_reg(b, 14u, 13u, 15u);
+    vex_a64_mov_imm64(b, 15u, ~16383ULL);
+    vex_a64_and_reg(b, 14u, 14u, 15u);
+    vex_a64_str_x(b, 14u, 31u, 32u);
+    vex_a64_ldr_x(b, 0u, 9u, 8u);
+    vex_a64_mov_reg(b, 1u, 14u);
+    vex_m_emit_bl_extern(mc, b, ftruncSym);
+    vex_a64_ldr_x(b, 9u, 31u, 0u);
+    vex_a64_ldr_x(b, 14u, 31u, 32u);
+    vex_a64_ldr_x(b, 15u, 9u, 56u);
+    vex_a64_cmp_reg(b, 14u, 15u);
+    u32 peGrowRes = vex_a64_pos(b);
+    vex_a64_b_cond(b, VEX_A64_HI, 0);
+    vex_a64_ldr_x(b, 0u, 9u, 16u);
+    vex_a64_mov_reg(b, 1u, 14u);
+    vex_a64_movz(b, 2u, 3u, 0u);
+    vex_a64_movz(b, 3u, 0x11u, 0u);
+    vex_a64_ldr_x(b, 4u, 9u, 8u);
+    vex_a64_movz(b, 5u, 0u, 0u);
+    vex_m_emit_bl_extern(mc, b, mmapSym);
+    vex_a64_ldr_x(b, 9u, 31u, 0u);
+    vex_a64_str_x(b, 0u, 9u, 16u);
+    vex_a64_ldr_x(b, 14u, 31u, 32u);
+    vex_a64_str_x(b, 14u, 9u, 24u);
+    u32 peDoneBr = vex_a64_pos(b);
+    vex_a64_b(b, 0);
+    vex_a64_patch_bcond(b, peGrowRes, vex_a64_pos(b));
+    u32 peResLoop = vex_a64_pos(b);
+    vex_a64_cmp_reg(b, 15u, 14u);
+    u32 peResOk = vex_a64_pos(b);
+    vex_a64_b_cond(b, VEX_A64_HS, 0);
+    vex_a64_add_reg(b, 15u, 15u, 15u);
+    vex_a64_b(b, (i32) peResLoop - (i32) vex_a64_pos(b));
+    vex_a64_patch_bcond(b, peResOk, vex_a64_pos(b));
+    vex_a64_str_x(b, 15u, 31u, 40u);
+    vex_a64_ldr_x(b, 0u, 9u, 16u);
+    vex_a64_ldr_x(b, 1u, 9u, 56u);
+    vex_m_emit_bl_extern(mc, b, munmapSym);
+    vex_a64_movz(b, 0u, 0u, 0u);
+    vex_a64_ldr_x(b, 1u, 31u, 40u);
+    vex_a64_movz(b, 2u, 0u, 0u);
+    vex_a64_movz(b, 3u, 0x1002u, 0u);
+    vex_a64_mov_imm64(b, 4u, ~0ULL);
+    vex_a64_movz(b, 5u, 0u, 0u);
+    vex_m_emit_bl_extern(mc, b, mmapSym);
+    vex_a64_ldr_x(b, 9u, 31u, 0u);
+    vex_a64_str_x(b, 0u, 9u, 16u);
+    vex_a64_ldr_x(b, 1u, 31u, 32u);
+    vex_a64_movz(b, 2u, 3u, 0u);
+    vex_a64_movz(b, 3u, 0x11u, 0u);
+    vex_a64_ldr_x(b, 4u, 9u, 8u);
+    vex_a64_movz(b, 5u, 0u, 0u);
+    vex_m_emit_bl_extern(mc, b, mmapSym);
+    vex_a64_ldr_x(b, 9u, 31u, 0u);
+    vex_a64_str_x(b, 0u, 9u, 16u);
+    vex_a64_ldr_x(b, 14u, 31u, 32u);
+    vex_a64_str_x(b, 14u, 9u, 24u);
+    vex_a64_ldr_x(b, 15u, 31u, 40u);
+    vex_a64_str_x(b, 15u, 9u, 56u);
+    vex_a64_patch_b(b, peDoneBr, vex_a64_pos(b));
+    vex_a64_patch_bcond(b, peFits, vex_a64_pos(b));
 }
 
 static bool vex_m_reg_is_fix64(const VexVmUnit *unit, const VexVmMethod *m, u16 reg)
@@ -605,16 +1191,17 @@ static u8 vex_m_type_kind(const char * tn, bool isSlice)
     if (isSlice) {
         return 4u;
     }
-    if (tn && vex_cstr_eq(tn, "range")) {
+    if (tn && (vex_cstr_eq(tn, "range") || vex_cstr_eq(tn, "Range"))) {
         return 4u;
     }
     if (!tn || tn[0] == '\0' || vex_cstr_eq(tn, "void") || vex_cstr_eq(tn, "fn")) {
         return 0u;
     }
-    if (vex_cstr_eq(tn, "string") || vex_cstr_eq(tn, "str")) {
+    if (vex_cstr_eq(tn, "string") || vex_cstr_eq(tn, "str") ||
+        vex_cstr_eq(tn, "str256") || vex_cstr_eq(tn, "str512")) {
         return 2u;
     }
-    if (vex_cstr_eq(tn, "u8") || vex_cstr_eq(tn, "u16") || vex_cstr_eq(tn, "u32") ||
+    if (vex_cstr_eq(tn, "u8") || vex_cstr_eq(tn, "u16") || vex_cstr_eq(tn, "u32") || vex_cstr_eq(tn, "paged") ||
         vex_cstr_eq(tn, "u64") || vex_cstr_eq(tn, "bytes") || vex_cstr_eq(tn, "bool") ||
         vex_cstr_eq(tn, "utf8") || vex_cstr_eq(tn, "rgba8") ||
         vex_cstr_eq(tn, "bit1") || vex_cstr_eq(tn, "bit2") || vex_cstr_eq(tn, "bit4") ||
@@ -636,6 +1223,83 @@ static u8 vex_m_type_kind(const char * tn, bool isSlice)
 static bool vex_m_is_pair_kind(u8 kind)
 {
     return kind == 2u || kind == 4u || kind == 5u;
+}
+
+/**
+ * Returns the lane count (2, 3, or 4) when a register holds a vec2/vec3/vec4 primitive.
+ * @param unit owning bytecode unit
+ * @param m    method descriptor
+ * @param reg  virtual register index
+ * @return 2, 3, 4 for vector primitives, or 0 otherwise
+ */
+static u32 vex_m_vec_lanes(const VexVmUnit *unit, const VexVmMethod *m, u16 reg)
+{
+    if (!m || !(*m).regTypes || reg >= (*m).regCount) {
+        return 0u;
+    }
+    const char *tn = vex_m_name(unit, (*m).regTypes[reg].typeIdx);
+    if (!tn || tn[0] == '\0') {
+        return 0u;
+    }
+    if (vex_cstr_eq(tn, "vec2") || vex_cstr_eq(tn, "Vec2")) {
+        return 2u;
+    }
+    if (vex_cstr_eq(tn, "vec3") || vex_cstr_eq(tn, "Vec3")) {
+        return 3u;
+    }
+    if (vex_cstr_eq(tn, "vec4") || vex_cstr_eq(tn, "Vec4")) {
+        return 4u;
+    }
+    return 0u;
+}
+
+/**
+ * Resolves the scalar element storage kind for a vec2/vec3/vec4 register.
+ * @param unit     owning bytecode unit
+ * @param m        method descriptor
+ * @param reg      virtual register index
+ * @param outFix64 optional output set true when element type is fix64
+ * @return storage kind (0=signed, 1=unsigned, 3=float)
+ */
+static u8 vex_m_vec_elem_kind(const VexVmUnit *unit, const VexVmMethod *m, u16 reg, bool *outFix64)
+{
+    if (outFix64) {
+        *outFix64 = false;
+    }
+    if (!m || !(*m).regTypes || reg >= (*m).regCount) {
+        return 3u;
+    }
+    u16 eti = (*m).regTypes[reg].elemTypeIdx;
+    if (eti == 0u) {
+        return 3u;
+    }
+    const char *en = vex_m_name(unit, eti);
+    if (!en || en[0] == '\0') {
+        return 3u;
+    }
+    if (vex_cstr_eq(en, "fix64")) {
+        if (outFix64) {
+            *outFix64 = true;
+        }
+        return 0u;
+    }
+    if (vex_cstr_eq(en, "b16") || vex_cstr_eq(en, "f16") ||
+        vex_cstr_eq(en, "f32") || vex_cstr_eq(en, "f64")) {
+        return 3u;
+    }
+    return vex_m_type_kind(en, false);
+}
+
+static bytes vex_m_elem_size_for_reg(const VexVmUnit *unit, const VexVmMethod *m, u16 reg, u16 hint)
+{
+    if (m && reg < (*m).regCount && (*m).regTypes) {
+        u16 eti = (*m).regTypes[reg].elemTypeIdx;
+        const char * et = vex_m_name(unit, eti);
+        if (et[0] != '\0' && vex_m_is_pair_kind(vex_m_type_kind(et, false))) {
+            return 16u;
+        }
+    }
+    return vex_vm_elem_size_for_reg(unit, m, reg, hint);
 }
 
 static u64 vex_m_cast_const_int(u64 val, const char * dt)
@@ -679,11 +1343,46 @@ static u64 vex_m_cast_const_int(u64 val, const char * dt)
  * @param clsName class or symbol prefix name
  * @return matching unit pointer, or nullptr when not found
  */
+/**
+ * Normalizes lowercase math primitive aliases (vec2..vec4, mat2..mat4, rect) to their owning class names.
+ * @param clsName raw type or class name
+ * @return canonical class name for unit and method lookup
+ */
+static const char *vex_m_canonical_class(const char *clsName)
+{
+    if (!clsName || clsName[0] == '\0') {
+        return clsName;
+    }
+    if (vex_cstr_eq(clsName, "vec2")) {
+        return "Vec2";
+    }
+    if (vex_cstr_eq(clsName, "vec3")) {
+        return "Vec3";
+    }
+    if (vex_cstr_eq(clsName, "vec4")) {
+        return "Vec4";
+    }
+    if (vex_cstr_eq(clsName, "mat2")) {
+        return "Mat2";
+    }
+    if (vex_cstr_eq(clsName, "mat3")) {
+        return "Mat3";
+    }
+    if (vex_cstr_eq(clsName, "mat4")) {
+        return "Mat4";
+    }
+    if (vex_cstr_eq(clsName, "rect")) {
+        return "Rect";
+    }
+    return clsName;
+}
+
 static const VexVmUnit *vex_m_find_unit_by_class(const VexMachoCtx *mc, const char * clsName)
 {
     if (!mc || !clsName || clsName[0] == '\0') {
         return nullptr;
     }
+    clsName = vex_m_canonical_class(clsName);
     for (u32 ui = 0u; ui < (*mc).unitCount; ui++) {
         const VexVmUnit *u = (*mc).units[ui];
         if (!u) {
@@ -735,13 +1434,17 @@ static u8 vex_m_field_kind(const VexVmUnit *owner, const VexVmField *f)
 {
     const char * tn = vex_m_name(owner, (*f).typeIdx);
     bool isSl = false;
-    if (tn) {
+    if (!isSl && tn) {
         bytes n = strlen(tn);
         if (n >= 2u && tn[n - 2u] == '[' && tn[n - 1u] == ']') {
             isSl = true;
         }
     }
-    return vex_m_type_kind(tn, isSl);
+    u8 k = vex_m_type_kind(tn, isSl);
+    if (!isSl && (*f).sizeBytes == 16u && (k == 0u || k == 1u || k == 3u)) {
+        return 4u;
+    }
+    return k;
 }
 
 /**
@@ -767,17 +1470,27 @@ static bool vex_m_find_field_meta_any(const VexMachoCtx *mc, const VexVmUnit *un
     if ((*m).regTypes && objReg < (*m).regCount) {
         const char * clsN = vex_m_name(unit, (*m).regTypes[objReg].typeIdx);
         const VexVmUnit *owner = vex_m_find_unit_by_class(mc, clsN);
-        if (owner && (*owner).fields) {
-            for (u32 fi = 0u; fi < (*owner).fieldCount; fi++) {
-                if (vex_cstr_eq(vex_m_name(owner, (*owner).fields[fi].nameIdx), want)) {
-                    *outOff = (*owner).fields[fi].offsetBytes;
-                    *outSz = (*owner).fields[fi].sizeBytes > 0u ? (*owner).fields[fi].sizeBytes : 8u;
-                    if (outKind) {
-                        *outKind = vex_m_field_kind(owner, &(*owner).fields[fi]);
+        for (u32 depth = 0u; owner && depth < 16u; depth++) {
+            if ((*owner).fields) {
+                for (u32 fi = 0u; fi < (*owner).fieldCount; fi++) {
+                    if (vex_cstr_eq(vex_m_name(owner, (*owner).fields[fi].nameIdx), want)) {
+                        *outOff = (*owner).fields[fi].offsetBytes;
+                        *outSz = (*owner).fields[fi].sizeBytes > 0u ? (*owner).fields[fi].sizeBytes : 8u;
+                        if (outKind) {
+                            *outKind = vex_m_field_kind(owner, &(*owner).fields[fi]);
+                        }
+                        return true;
                     }
-                    return true;
                 }
             }
+            if ((*owner).parentTypeIdx == 0u) {
+                break;
+            }
+            const char * pn = vex_m_name(owner, (*owner).parentTypeIdx);
+            if (!pn || pn[0] == '\0') {
+                break;
+            }
+            owner = vex_m_find_unit_by_class(mc, pn);
         }
     }
     if (unit && (*unit).fields) {
@@ -836,37 +1549,133 @@ static bool vex_m_callee_param_is_pair(const VexMachoCtx *mc, u32 tgtMethodIdx, 
 }
 
 static u32 vex_m_find_method(const VexMachoCtx *mc, const VexVmUnit *prefer,
-                             const char * clsName, const char * fnName)
+                             const char * clsName, const char * fnName, u32 nArgs)
 {
+    u32 fallback = 0xFFFFFFFFu;
     if (clsName && clsName[0] != '\0') {
+        clsName = vex_m_canonical_class(clsName);
         for (u32 i = 0u; i < (*mc).methodCount; i++) {
             const VexVmUnit *u = (*mc).mUnits[i];
             if (((*u).className && vex_cstr_eq((*u).className, clsName)) ||
                 ((*u).symbolPrefix && vex_cstr_eq((*u).symbolPrefix, clsName))) {
                 if (vex_cstr_eq(vex_m_name(u, (*(*mc).methods[i]).nameIdx), fnName)) {
-                    return i;
+                    if ((u32) (*(*mc).methods[i]).paramCount == nArgs) {
+                        return i;
+                    }
+                    if (fallback == 0xFFFFFFFFu) {
+                        fallback = i;
+                    }
                 }
             }
+        }
+        if (fallback != 0xFFFFFFFFu) {
+            return fallback;
         }
     }
     if (prefer) {
         for (u32 i = 0u; i < (*mc).methodCount; i++) {
             if ((*mc).mUnits[i] == prefer &&
                 vex_cstr_eq(vex_m_name((*mc).mUnits[i], (*(*mc).methods[i]).nameIdx), fnName)) {
-                return i;
+                if ((u32) (*(*mc).methods[i]).paramCount == nArgs) {
+                    return i;
+                }
+                if (fallback == 0xFFFFFFFFu) {
+                    fallback = i;
+                }
             }
+        }
+        if (fallback != 0xFFFFFFFFu) {
+            return fallback;
         }
     }
     for (u32 i = 0u; i < (*mc).methodCount; i++) {
         if (vex_cstr_eq(vex_m_name((*mc).mUnits[i], (*(*mc).methods[i]).nameIdx), fnName)) {
-            return i;
+            if ((u32) (*(*mc).methods[i]).paramCount == nArgs) {
+                return i;
+            }
+            if (fallback == 0xFFFFFFFFu) {
+                fallback = i;
+            }
         }
+    }
+    return fallback;
+}
+
+/**
+ * Returns true when unit inherits from baseName via its parentTypeIdx chain.
+ * @param mc       whole-image Mach-O context
+ * @param u        candidate subclass unit
+ * @param baseName target ancestor class name
+ * @return true when u is a strict subclass of baseName
+ */
+static bool vex_m_unit_inherits_from(const VexMachoCtx *mc, const VexVmUnit *u, const char * baseName)
+{
+    if (!mc || !u || !baseName || baseName[0] == '\0') {
+        return false;
+    }
+    const VexVmUnit *cur = u;
+    for (u32 depth = 0u; depth < 16u && cur; depth++) {
+        if ((*cur).parentTypeIdx == 0u) {
+            return false;
+        }
+        const char * pn = vex_m_name(cur, (*cur).parentTypeIdx);
+        if (!pn || pn[0] == '\0') {
+            return false;
+        }
+        if (vex_cstr_eq(pn, baseName)) {
+            return true;
+        }
+        cur = vex_m_find_unit_by_class(mc, pn);
+    }
+    return false;
+}
+
+/**
+ * Resolves the most-specific method implementation along u's inheritance chain.
+ * @param mc     whole-image Mach-O context
+ * @param u      concrete starting unit
+ * @param fnName method name
+ * @param nArgs  call arity
+ * @return method table index or 0xFFFFFFFFu when not found
+ */
+static u32 vex_m_find_method_in_chain(const VexMachoCtx *mc, const VexVmUnit *u,
+                                      const char * fnName, u32 nArgs)
+{
+    const VexVmUnit *cur = u;
+    for (u32 depth = 0u; depth < 16u && cur; depth++) {
+        u32 fallback = 0xFFFFFFFFu;
+        for (u32 i = 0u; i < (*mc).methodCount; i++) {
+            if ((*mc).mUnits[i] == cur &&
+                vex_cstr_eq(vex_m_name(cur, (*(*mc).methods[i]).nameIdx), fnName)) {
+                if ((u32) (*(*mc).methods[i]).paramCount == nArgs) {
+                    return i;
+                }
+                if (fallback == 0xFFFFFFFFu) {
+                    fallback = i;
+                }
+            }
+        }
+        if (fallback != 0xFFFFFFFFu) {
+            return fallback;
+        }
+        if ((*cur).parentTypeIdx == 0u) {
+            break;
+        }
+        const char * pn = vex_m_name(cur, (*cur).parentTypeIdx);
+        if (!pn || pn[0] == '\0') {
+            break;
+        }
+        cur = vex_m_find_unit_by_class(mc, pn);
     }
     return 0xFFFFFFFFu;
 }
 
 static u32 vex_m_load_sv(VexArm64Buf *b, const VexMachoMState *st, u32 sv, u32 scratch)
 {
+    if (sv >= (*st).svCount) {
+        vex_a64_movz(b, scratch, 0u, 0u);
+        return scratch;
+    }
     const VexMachoSv *s = &(*st).svs[sv];
     if ((*s).physReg >= 0) {
         return (u32) (*s).physReg;
@@ -887,6 +1696,17 @@ static u32 vex_m_load_vreg(VexArm64Buf *b, const VexMachoMState *st, u16 vreg, u
         return scratch;
     }
     return vex_m_load_sv(b, st, sv, scratch);
+}
+
+static u32 vex_m_load_truthy(VexArm64Buf *b, const VexMachoMState *st, u16 vreg, u32 scratch)
+{
+    if (vreg < (*st).regCount) {
+        u8 k = (*st).kinds[vreg];
+        if ((k == 2u || k == 4u || k == 5u) && (*st).vregToSvHi[vreg] != 0xFFFFFFFFu) {
+            return vex_m_load_sv(b, st, (*st).vregToSvHi[vreg], scratch);
+        }
+    }
+    return vex_m_load_vreg(b, st, vreg, scratch);
 }
 
 static fn vex_m_load_vreg_into(VexArm64Buf *b, const VexMachoMState *st, u16 vreg, u32 dst)
@@ -910,6 +1730,9 @@ static fn vex_m_load_vreg_into(VexArm64Buf *b, const VexMachoMState *st, u16 vre
 
 static fn vex_m_store_sv(VexArm64Buf *b, const VexMachoMState *st, u32 sv, u32 src)
 {
+    if (sv >= (*st).svCount) {
+        return;
+    }
     const VexMachoSv *s = &(*st).svs[sv];
     if ((*s).physReg >= 0) {
         vex_a64_mov_reg(b, (u32) (*s).physReg, src);
@@ -918,8 +1741,21 @@ static fn vex_m_store_sv(VexArm64Buf *b, const VexMachoMState *st, u32 sv, u32 s
     }
 }
 
+static fn vex_m_store_pair_x0_x1(VexArm64Buf *b, const VexMachoMState *st, u32 dst)
+{
+    vex_a64_mov_reg(b, 9u, 0u);
+    vex_a64_mov_reg(b, 10u, 1u);
+    vex_m_store_sv(b, st, (*st).vregToSvLo[dst], 9u);
+    if ((*st).vregToSvHi[dst] != 0xFFFFFFFFu) {
+        vex_m_store_sv(b, st, (*st).vregToSvHi[dst], 10u);
+    }
+}
+
 static u32 vex_m_dst_sv(const VexMachoMState *st, u32 sv, u32 scratch)
 {
+    if (sv >= (*st).svCount) {
+        return scratch;
+    }
     const VexMachoSv *s = &(*st).svs[sv];
     return (*s).physReg >= 0 ? (u32) (*s).physReg : scratch;
 }
@@ -1014,11 +1850,17 @@ static bool vex_m_instr_calls(const VexVmUnit *u, const VexVmMethod *m, const Ve
     if (op == VEX_OP_ALLOC_OBJ_VAL || op == VEX_OP_ALLOC_SLICE_VAL ||
         op == VEX_OP_DECONSTRUCT_VAL || op == VEX_OP_CALL_LOCAL_VAL ||
         op == VEX_OP_CALL_CLASS_VAL || op == VEX_OP_CALL_BUILTIN_VAL ||
-        op == VEX_OP_CALL_EXTERN_VAL || op == VEX_OP_TRAP_VAL) {
+        op == VEX_OP_CALL_EXTERN_VAL || op == VEX_OP_CALL_INDIRECT_VAL ||
+        op == VEX_OP_TRAP_VAL) {
         return true;
     }
     if (op == VEX_OP_DIV_VAL &&
         (vex_m_reg_is_fix64(u, m, (*ins).dst) || vex_m_reg_is_fix64(u, m, (*ins).a))) {
+        return true;
+    }
+    if ((op == VEX_OP_ADD_VAL || op == VEX_OP_SUB_VAL ||
+         op == VEX_OP_MUL_VAL || op == VEX_OP_DIV_VAL) &&
+        (vex_m_vec_lanes(u, m, (*ins).dst) >= 2u || vex_m_vec_lanes(u, m, (*ins).a) >= 2u)) {
         return true;
     }
     if (op == VEX_OP_INDEX_GET_VAL || op == VEX_OP_INDEX_SET_VAL) {
@@ -1409,7 +2251,7 @@ static bool vex_m_match_vec_loop(const VexMachoMState *st, u32 hdrPc, VexMachoVe
                 !vex_m_vec_dead_after(st, dst, endPc) || valCount >= 16u) {
                 return false;
             }
-            bytes esz = vex_vm_elem_size_for_reg(unit, m, sl, (*ins).c);
+            bytes esz = vex_m_elem_size_for_reg(unit, m, sl, (*ins).c);
             u8 ek = (*st).kinds[dst];
             if ((esz != 4u && esz != 8u) || (ek == 3u && esz != 8u) || (ek != 0u && ek != 1u && ek != 3u)) {
                 return false;
@@ -1581,7 +2423,7 @@ static bool vex_m_match_vec_loop(const VexMachoMState *st, u32 hdrPc, VexMachoVe
                 return false;
             }
             const VexMachoVecVal *v = &vals[iv];
-            bytes dsz = vex_vm_elem_size_for_reg(unit, m, dsl, (*ins).c);
+            bytes dsz = vex_m_elem_size_for_reg(unit, m, dsl, (*ins).c);
             if (dsz != (bytes) (*v).elemSize) {
                 return false;
             }
@@ -1899,6 +2741,100 @@ static fn vex_m_emit_vec_loop(VexArm64Buf *b, const VexMachoMState *st, const Ve
     vex_a64_patch_b(b, doneBr, vex_a64_pos(b));
 }
 
+/**
+ * Emits elementwise arithmetic (+, -, *, /) for vec2/vec3/vec4 registers (and scalar broadcast).
+ * @param mc     Mach-O image context
+ * @param b      ARM64 instruction buffer
+ * @param st     method compilation state
+ * @param unit   owning bytecode unit
+ * @param m      method descriptor
+ * @param op     arithmetic opcode (ADD, SUB, MUL, DIV)
+ * @param dst    destination vector register
+ * @param a      left operand register
+ * @param bOp    right operand register (vector or scalar broadcast)
+ * @param vLanes vector lane count (2, 3, or 4)
+ */
+static fn vex_m_emit_vec_binop(VexMachoCtx *mc, VexArm64Buf *b, VexMachoMState *st,
+                               const VexVmUnit *unit, const VexVmMethod *m,
+                               u8 op, u16 dst, u16 a, u16 bOp, u32 vLanes)
+{
+    bool isFix64 = false;
+    u32 aLanes = vex_m_vec_lanes(unit, m, a);
+    u32 bLanes = vex_m_vec_lanes(unit, m, bOp);
+    u16 typeSrc = aLanes >= 2u ? a : (bLanes >= 2u ? bOp : dst);
+    u8 elemKind = vex_m_vec_elem_kind(unit, m, typeSrc, &isFix64);
+    u64 tag = 1ULL;
+    if ((*m).regTypes && dst < (*m).regCount) {
+        const char *tn = vex_m_name(unit, (*m).regTypes[dst].typeIdx);
+        if (tn && tn[0] != '\0') {
+            tag = vex_m_coexist_type_tag(tn);
+        }
+    }
+    vex_a64_mov_imm64(b, 0u, (u64) (vLanes * 8u));
+    vex_m_emit_bl_stub(mc, b, 2u);
+    vex_a64_mov_reg(b, 15u, 0u);
+    for (u32 lane = 0u; lane < vLanes; lane++) {
+        u32 byteOff = lane * 8u;
+        if (aLanes >= 2u) {
+            u32 baseA = vex_m_load_sv(b, st, (*st).vregToSvHi[a], 16u);
+            vex_a64_ldr_x(b, 9u, baseA, byteOff);
+        } else {
+            u32 ra = vex_m_load_vreg(b, st, a, 9u);
+            if (ra != 9u) {
+                vex_a64_mov_reg(b, 9u, ra);
+            }
+        }
+        if (bLanes >= 2u) {
+            u32 baseB = vex_m_load_sv(b, st, (*st).vregToSvHi[bOp], 17u);
+            vex_a64_ldr_x(b, 10u, baseB, byteOff);
+        } else {
+            u32 rb = vex_m_load_vreg(b, st, bOp, 10u);
+            if (rb != 10u) {
+                vex_a64_mov_reg(b, 10u, rb);
+            }
+        }
+        if (elemKind == 3u) {
+            vex_a64_fmov_d_x(b, 0u, 9u);
+            vex_a64_fmov_d_x(b, 1u, 10u);
+            if (op == VEX_OP_ADD_VAL) {
+                vex_a64_fadd_d(b, 0u, 0u, 1u);
+            } else if (op == VEX_OP_SUB_VAL) {
+                vex_a64_fsub_d(b, 0u, 0u, 1u);
+            } else if (op == VEX_OP_MUL_VAL) {
+                vex_a64_fmul_d(b, 0u, 0u, 1u);
+            } else {
+                vex_a64_fdiv_d(b, 0u, 0u, 1u);
+            }
+            vex_a64_fmov_x_d(b, 9u, 0u);
+        } else if (isFix64 && op == VEX_OP_MUL_VAL) {
+            vex_a64_mul(b, 16u, 9u, 10u);
+            vex_a64_smulh(b, 17u, 9u, 10u);
+            vex_a64_extr(b, 9u, 17u, 16u, 32u);
+        } else if (isFix64 && op == VEX_OP_DIV_VAL) {
+            vex_a64_stp_pre(b, 15u, 31u, 31u, -16);
+            vex_a64_mov_reg(b, 0u, 9u);
+            vex_a64_mov_reg(b, 1u, 10u);
+            vex_m_emit_bl_stub(mc, b, 12u);
+            vex_a64_mov_reg(b, 9u, 0u);
+            vex_a64_ldp_post(b, 15u, 17u, 31u, 16);
+        } else if (op == VEX_OP_ADD_VAL) {
+            vex_a64_add_reg(b, 9u, 9u, 10u);
+        } else if (op == VEX_OP_SUB_VAL) {
+            vex_a64_sub_reg(b, 9u, 9u, 10u);
+        } else if (op == VEX_OP_MUL_VAL) {
+            vex_a64_mul(b, 9u, 9u, 10u);
+        } else if (elemKind == 1u) {
+            vex_a64_udiv(b, 9u, 9u, 10u);
+        } else {
+            vex_a64_sdiv(b, 9u, 9u, 10u);
+        }
+        vex_a64_str_x(b, 9u, 15u, byteOff);
+    }
+    vex_m_store_sv(b, st, (*st).vregToSvHi[dst], 15u);
+    vex_a64_mov_imm64(b, 9u, tag);
+    vex_m_store_sv(b, st, (*st).vregToSvLo[dst], 9u);
+}
+
 static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
 {
     const VexVmUnit *unit = (*mc).mUnits[mIdx];
@@ -1984,7 +2920,8 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
         if (op == VEX_OP_INDEX_GET_VAL && (*ins).a < rc && (*ins).dst < rc) {
             bool isSl = (*m).regTypes && ((*m).regTypes[(*ins).a].flags & VEX_CREG_SLICE) != 0u;
             const char * tn = (*m).regTypes ? vex_m_name(unit, (*m).regTypes[(*ins).a].typeIdx) : "";
-            if (!isSl && (vex_cstr_eq(tn, "string") || vex_cstr_eq(tn, "str"))) {
+            if (!isSl && (vex_cstr_eq(tn, "string") || vex_cstr_eq(tn, "str") ||
+                          vex_cstr_eq(tn, "str256") || vex_cstr_eq(tn, "str512"))) {
                 st.kinds[(*ins).dst] = 1u;
             }
         } else if (op == VEX_OP_SLICE_LEN_VAL && (*ins).dst < rc) {
@@ -2012,18 +2949,31 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
         } else if (op == VEX_OP_ALLOC_OBJ_VAL && (*ins).dst < rc) {
             st.kinds[(*ins).dst] = 5u;
         } else if (op == VEX_OP_GET_FIELD_VAL && (*ins).a < rc && (*ins).dst < rc) {
-            u32 fOff = 0u;
-            u32 fSz = 0u;
-            u8 fKind = 0u;
-            if (vex_m_find_field_meta_any(mc, unit, m, (*ins).a, (*ins).b, &fOff, &fSz, &fKind)) {
-                st.kinds[(*ins).dst] = fKind;
+            bool dstSl = (*m).regTypes && ((*m).regTypes[(*ins).dst].flags & VEX_CREG_SLICE) != 0u;
+            if (dstSl) {
+                st.kinds[(*ins).dst] = 4u;
+            } else if (vex_m_vec_lanes(unit, m, (*ins).a) >= 2u) {
+                st.kinds[(*ins).dst] = vex_m_vec_elem_kind(unit, m, (*ins).a, nullptr);
+            } else {
+                u32 fOff = 0u;
+                u32 fSz = 0u;
+                u8 fKind = 0u;
+                bool matched = vex_m_find_field_meta_any(mc, unit, m, (*ins).a, (*ins).b, &fOff, &fSz, &fKind);
+                if (matched &&
+                    ((*ins).c == 0u || (u32) (*ins).c == fSz) &&
+                    ((*ins).imm == 0 || (u32) (*ins).imm == fOff)) {
+                    st.kinds[(*ins).dst] = fKind;
+                } else if ((*ins).c == 16u && !vex_m_is_pair_kind(st.kinds[(*ins).dst])) {
+                    st.kinds[(*ins).dst] = (*ins).d != 0u ? 5u : 4u;
+                }
             }
         }
         if ((op == VEX_OP_JMP_VAL || op == VEX_OP_BR_IF_FALSE_VAL) && (*ins).dst < (*m).labelCount) {
             st.labelRefs[(*ins).dst] = st.labelRefs[(*ins).dst] + 1u;
         }
         if (op == VEX_OP_CALL_LOCAL_VAL || op == VEX_OP_CALL_CLASS_VAL ||
-            op == VEX_OP_CALL_BUILTIN_VAL || op == VEX_OP_CALL_EXTERN_VAL) {
+            op == VEX_OP_CALL_BUILTIN_VAL || op == VEX_OP_CALL_EXTERN_VAL ||
+            op == VEX_OP_CALL_INDIRECT_VAL) {
             st.hasAnyCall = true;
         }
     }
@@ -2050,7 +3000,7 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
         if ((*ins).dst >= rc || st.defCount[(*ins).dst] != 1u) {
             continue;
         }
-        if (op == VEX_OP_CONST_I64_VAL && st.kinds[(*ins).dst] <= 2u) {
+        if (op == VEX_OP_CONST_I64_VAL && st.kinds[(*ins).dst] <= 1u) {
             st.isConst[(*ins).dst] = true;
             st.constVal[(*ins).dst] = (*ins).imm;
         } else if (op == VEX_OP_CONST_BOOL_VAL) {
@@ -2151,6 +3101,9 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
         } else if (op == VEX_OP_CALL_LOCAL_VAL || op == VEX_OP_CALL_CLASS_VAL ||
                    op == VEX_OP_CALL_BUILTIN_VAL || op == VEX_OP_CALL_EXTERN_VAL) {
             vex_m_touch(&st, (*ins).dst, pc, w);
+        } else if (op == VEX_OP_CALL_INDIRECT_VAL) {
+            vex_m_touch(&st, (*ins).dst, pc, w);
+            vex_m_touch(&st, (*ins).a, pc, w);
         } else {
             vex_m_touch(&st, (*ins).dst, pc, w);
             vex_m_touch(&st, (*ins).a, pc, w);
@@ -2563,6 +3516,11 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                     u32 dr = vex_m_dst_sv(&st, st.vregToSvLo[dst], 9u);
                     vex_a64_mov_imm64(b, dr, imm);
                     vex_m_store_sv(b, &st, st.vregToSvLo[dst], dr);
+                    if (vex_m_is_pair_kind(st.kinds[dst]) && st.vregToSvHi[dst] != 0xFFFFFFFFu) {
+                        u32 dh = vex_m_dst_sv(&st, st.vregToSvHi[dst], 10u);
+                        vex_a64_movz(b, dh, 0u, 0u);
+                        vex_m_store_sv(b, &st, st.vregToSvHi[dst], dh);
+                    }
                 }
                 break;
 
@@ -2604,6 +3562,32 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         vex_a64_mov_imm64(b, drHi, (u64) (*mc).strs[sidx].len);
                         vex_m_store_sv(b, &st, st.vregToSvHi[dst], drHi);
                     }
+                }
+                break;
+
+            case VEX_OP_CONST_FN_VAL:
+                if (dst < rc) {
+                    u32 dr = vex_m_dst_sv(&st, st.vregToSvLo[dst], 9u);
+                    if (a == 0xFFFFu) {
+                        vex_a64_movz(b, dr, (u16) bOp, 0u);
+                    } else {
+                        u32 tgtGlobal = 0xFFFFFFFFu;
+                        if ((u32) bOp < (*unit).methodCount) {
+                            const VexVmMethod *targetM = &(*unit).methods[bOp];
+                            for (u32 gi = 0u; gi < (*mc).methodCount; gi++) {
+                                if ((*mc).mUnits[gi] == unit && (*mc).methods[gi] == targetM) {
+                                    tgtGlobal = gi;
+                                    break;
+                                }
+                            }
+                        }
+                        if (tgtGlobal != 0xFFFFFFFFu) {
+                            vex_m_emit_adrp_method(mc, b, dr, tgtGlobal);
+                        } else {
+                            vex_a64_movz(b, dr, 0u, 0u);
+                        }
+                    }
+                    vex_m_store_sv(b, &st, st.vregToSvLo[dst], dr);
                 }
                 break;
 
@@ -2650,6 +3634,14 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
 
             case VEX_OP_ADD_VAL:
                 if (dst < rc && a < rc && bOp < rc) {
+                    u32 vLanes = vex_m_vec_lanes(unit, m, dst);
+                    if (vLanes == 0u) {
+                        vLanes = vex_m_vec_lanes(unit, m, a);
+                    }
+                    if (vLanes >= 2u && st.vregToSvHi[dst] != 0xFFFFFFFFu) {
+                        vex_m_emit_vec_binop(mc, b, &st, unit, m, op, dst, a, bOp, vLanes);
+                        break;
+                    }
                     u32 ra = vex_m_load_vreg(b, &st, a, 9u);
                     u32 dr = vex_m_dst_sv(&st, st.vregToSvLo[dst], 9u);
                     if (st.kinds[dst] == 3u || st.kinds[a] == 3u || st.kinds[bOp] == 3u) {
@@ -2670,6 +3662,14 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
 
             case VEX_OP_SUB_VAL:
                 if (dst < rc && a < rc && bOp < rc) {
+                    u32 vLanes = vex_m_vec_lanes(unit, m, dst);
+                    if (vLanes == 0u) {
+                        vLanes = vex_m_vec_lanes(unit, m, a);
+                    }
+                    if (vLanes >= 2u && st.vregToSvHi[dst] != 0xFFFFFFFFu) {
+                        vex_m_emit_vec_binop(mc, b, &st, unit, m, op, dst, a, bOp, vLanes);
+                        break;
+                    }
                     u32 ra = vex_m_load_vreg(b, &st, a, 9u);
                     u32 dr = vex_m_dst_sv(&st, st.vregToSvLo[dst], 9u);
                     if (st.kinds[dst] == 3u || st.kinds[a] == 3u || st.kinds[bOp] == 3u) {
@@ -2690,6 +3690,14 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
 
             case VEX_OP_MUL_VAL:
                 if (dst < rc && a < rc && bOp < rc) {
+                    u32 vLanes = vex_m_vec_lanes(unit, m, dst);
+                    if (vLanes == 0u) {
+                        vLanes = vex_m_vec_lanes(unit, m, a);
+                    }
+                    if (vLanes >= 2u && st.vregToSvHi[dst] != 0xFFFFFFFFu) {
+                        vex_m_emit_vec_binop(mc, b, &st, unit, m, op, dst, a, bOp, vLanes);
+                        break;
+                    }
                     u32 ra = vex_m_load_vreg(b, &st, a, 9u);
                     u32 rb = vex_m_load_vreg(b, &st, bOp, 10u);
                     u32 dr = vex_m_dst_sv(&st, st.vregToSvLo[dst], 9u);
@@ -2712,6 +3720,16 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
             case VEX_OP_DIV_VAL:
             case VEX_OP_MOD_VAL:
                 if (dst < rc && a < rc && bOp < rc) {
+                    if (op == VEX_OP_DIV_VAL) {
+                        u32 vLanes = vex_m_vec_lanes(unit, m, dst);
+                        if (vLanes == 0u) {
+                            vLanes = vex_m_vec_lanes(unit, m, a);
+                        }
+                        if (vLanes >= 2u && st.vregToSvHi[dst] != 0xFFFFFFFFu) {
+                            vex_m_emit_vec_binop(mc, b, &st, unit, m, op, dst, a, bOp, vLanes);
+                            break;
+                        }
+                    }
                     u32 ra = vex_m_load_vreg(b, &st, a, 9u);
                     u32 rb = vex_m_load_vreg(b, &st, bOp, 10u);
                     u32 dr = vex_m_dst_sv(&st, st.vregToSvLo[dst], 9u);
@@ -2829,7 +3847,7 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
 
             case VEX_OP_NOT_VAL:
                 if (dst < rc && a < rc) {
-                    u32 ra = vex_m_load_vreg(b, &st, a, 9u);
+                    u32 ra = vex_m_load_truthy(b, &st, a, 9u);
                     u32 dr = vex_m_dst_sv(&st, st.vregToSvLo[dst], 9u);
                     vex_a64_cmp_imm(b, ra, 0u);
                     vex_a64_cset(b, dr, VEX_A64_EQ);
@@ -2907,8 +3925,8 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
 
             case VEX_OP_AND_VAL:
                 if (dst < rc && a < rc && bOp < rc) {
-                    u32 ra = vex_m_load_vreg(b, &st, a, 9u);
-                    u32 rb = vex_m_load_vreg(b, &st, bOp, 10u);
+                    u32 ra = vex_m_load_truthy(b, &st, a, 9u);
+                    u32 rb = vex_m_load_truthy(b, &st, bOp, 10u);
                     u32 dr = vex_m_dst_sv(&st, st.vregToSvLo[dst], 9u);
                     vex_a64_cmp_imm(b, ra, 0u);
                     vex_a64_cset(b, 9u, VEX_A64_NE);
@@ -2921,8 +3939,8 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
 
             case VEX_OP_OR_VAL:
                 if (dst < rc && a < rc && bOp < rc) {
-                    u32 ra = vex_m_load_vreg(b, &st, a, 9u);
-                    u32 rb = vex_m_load_vreg(b, &st, bOp, 10u);
+                    u32 ra = vex_m_load_truthy(b, &st, a, 9u);
+                    u32 rb = vex_m_load_truthy(b, &st, bOp, 10u);
                     u32 dr = vex_m_dst_sv(&st, st.vregToSvLo[dst], 9u);
                     vex_a64_orr_reg(b, 9u, ra, rb);
                     vex_a64_cmp_imm(b, 9u, 0u);
@@ -3014,12 +4032,22 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                     } else if (vex_cstr_eq(dt, "u32") || vex_cstr_eq(dt, "bit32") || vex_cstr_eq(dt, "rgba8")) {
                         vex_a64_uxtw(b, dr, ra);
                     } else if (vex_cstr_eq(dt, "bool")) {
-                        vex_a64_cmp_imm(b, ra, 0u);
+                        u32 rt = vex_m_load_truthy(b, &st, a, 9u);
+                        vex_a64_cmp_imm(b, rt, 0u);
                         vex_a64_cset(b, dr, VEX_A64_NE);
                     } else {
                         vex_a64_mov_reg(b, dr, ra);
                     }
                     vex_m_store_sv(b, &st, st.vregToSvLo[dst], dr);
+                    if (vex_m_is_pair_kind(st.kinds[dst]) && vex_m_is_pair_kind(st.kinds[a]) &&
+                        st.vregToSvHi[dst] != 0xFFFFFFFFu && st.vregToSvHi[a] != 0xFFFFFFFFu) {
+                        u32 rah = vex_m_load_sv(b, &st, st.vregToSvHi[a], 10u);
+                        u32 drh = vex_m_dst_sv(&st, st.vregToSvHi[dst], 10u);
+                        if (drh != rah) {
+                            vex_a64_mov_reg(b, drh, rah);
+                        }
+                        vex_m_store_sv(b, &st, st.vregToSvHi[dst], drh);
+                    }
                 }
                 break;
 
@@ -3045,7 +4073,7 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         i32 backOff = (i32) zeroLoopPos - (i32) vex_a64_pos(b);
                         vex_a64_cbnz(b, 17u, backOff);
                     } else {
-                        bytes esz = vex_vm_elem_size_for_reg(unit, m, dst, c);
+                        bytes esz = vex_m_elem_size_for_reg(unit, m, dst, c);
                         vex_m_load_vreg_into(b, &st, bOp, 0u);
                         vex_a64_cmp_imm(b, 0u, 0u);
                         u32 lenOkBr = vex_a64_pos(b);
@@ -3065,9 +4093,20 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
             case VEX_OP_ALLOC_OBJ_VAL:
                 if (dst < rc) {
                     u64 sz = vex_m_find_class_struct_size(mc, unit, m, dst, imm);
+                    u32 vLanes = vex_m_vec_lanes(unit, m, dst);
+                    if (vLanes >= 2u) {
+                        sz = (u64) (vLanes * 8u);
+                    }
+                    u64 tag = 1ULL;
+                    if ((*m).regTypes) {
+                        const char *tn = vex_m_name(unit, (*m).regTypes[dst].typeIdx);
+                        if (tn && tn[0] != '\0') {
+                            tag = vex_m_coexist_type_tag(tn);
+                        }
+                    }
                     vex_a64_mov_imm64(b, 0u, sz);
                     vex_m_emit_bl_stub(mc, b, 2u);
-                    vex_a64_movz(b, 9u, 1u, 0u);
+                    vex_a64_mov_imm64(b, 9u, tag);
                     vex_m_store_sv(b, &st, st.vregToSvLo[dst], 9u);
                     vex_m_store_sv(b, &st, st.vregToSvHi[dst], 0u);
                 }
@@ -3091,6 +4130,100 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         vex_a64_movz(b, 9u, 0u, 0u);
                         vex_m_store_sv(b, &st, st.vregToSvLo[a], 9u);
                         vex_m_store_sv(b, &st, st.vregToSvHi[a], 9u);
+                    } else if (bOp == VEX_DECON_STRING) {
+                        u32 ptrR = vex_m_load_sv(b, &st, st.vregToSvLo[a], 0u);
+                        vex_a64_mov_reg(b, 0u, ptrR);
+                        vex_m_emit_bl_stub(mc, b, 18u);
+                        vex_a64_movz(b, 9u, 0u, 0u);
+                        vex_m_store_sv(b, &st, st.vregToSvLo[a], 9u);
+                        vex_m_store_sv(b, &st, st.vregToSvHi[a], 9u);
+                    } else if (bOp == VEX_DECON_PAGED) {
+                        u32 msyncSym = vex_m_intern_ext_sym(mc, "msync");
+                        u32 madvSym = vex_m_intern_ext_sym(mc, "madvise");
+                        u32 mmapSym = vex_m_intern_ext_sym(mc, "mmap");
+                        u32 ftruncSym = vex_m_intern_ext_sym(mc, "ftruncate");
+                        u32 munmapSym = vex_m_intern_ext_sym(mc, "munmap");
+                        u32 closeSym = vex_m_intern_ext_sym(mc, "close");
+                        u32 hR = vex_m_load_sv(b, &st, st.vregToSvLo[a], 0u);
+                        vex_a64_mov_reg(b, 9u, hR);
+                        u32 pgNull = vex_a64_pos(b);
+                        vex_a64_cbz(b, 9u, 0);
+                        vex_a64_sub_sp(b, 32u, 16u);
+                        vex_a64_str_x(b, 9u, 31u, 0u);
+                        vex_a64_str_x(b, 31u, 9u, 32u);
+                        vex_a64_str_x(b, 31u, 9u, 40u);
+                        vex_m_emit_adrp_data(mc, b, 10u, 112u);
+                        vex_a64_ldr_x(b, 11u, 10u, 0u);
+                        vex_a64_cmp_imm(b, 11u, 8u);
+                        u32 pgPoolFull = vex_a64_pos(b);
+                        vex_a64_b_cond(b, VEX_A64_HS, 0);
+                        vex_a64_ldr_x(b, 0u, 9u, 16u);
+                        vex_a64_ldr_x(b, 1u, 9u, 24u);
+                        vex_a64_movz(b, 2u, 18u, 0u);
+                        vex_m_emit_bl_extern(mc, b, msyncSym);
+                        vex_a64_ldr_x(b, 9u, 31u, 0u);
+                        vex_a64_ldr_x(b, 0u, 9u, 16u);
+                        vex_a64_ldr_x(b, 1u, 9u, 24u);
+                        vex_a64_movz(b, 2u, 4u, 0u);
+                        vex_m_emit_bl_extern(mc, b, madvSym);
+                        vex_a64_ldr_x(b, 9u, 31u, 0u);
+                        vex_a64_ldr_x(b, 12u, 9u, 24u);
+                        vex_a64_movz(b, 13u, 16384u, 0u);
+                        vex_a64_cmp_reg(b, 12u, 13u);
+                        u32 pgNoShrink = vex_a64_pos(b);
+                        vex_a64_b_cond(b, VEX_A64_LS, 0);
+                        vex_a64_ldr_x(b, 0u, 9u, 16u);
+                        vex_a64_add_reg(b, 0u, 0u, 13u);
+                        vex_a64_sub_reg(b, 1u, 12u, 13u);
+                        vex_a64_movz(b, 2u, 0u, 0u);
+                        vex_a64_movz(b, 3u, 0x1012u, 0u);
+                        vex_a64_mov_imm64(b, 4u, ~0ULL);
+                        vex_a64_movz(b, 5u, 0u, 0u);
+                        vex_m_emit_bl_extern(mc, b, mmapSym);
+                        vex_a64_ldr_x(b, 9u, 31u, 0u);
+                        vex_a64_ldr_x(b, 0u, 9u, 8u);
+                        vex_a64_movz(b, 1u, 16384u, 0u);
+                        vex_m_emit_bl_extern(mc, b, ftruncSym);
+                        vex_a64_ldr_x(b, 9u, 31u, 0u);
+                        vex_a64_movz(b, 13u, 16384u, 0u);
+                        vex_a64_str_x(b, 13u, 9u, 24u);
+                        vex_a64_patch_bcond(b, pgNoShrink, vex_a64_pos(b));
+                        vex_a64_ldr_x(b, 9u, 31u, 0u);
+                        vex_a64_str_x(b, 31u, 9u, 0u);
+                        vex_m_emit_adrp_data(mc, b, 10u, 112u);
+                        vex_a64_ldr_x(b, 11u, 10u, 0u);
+                        vex_a64_lsl_imm(b, 12u, 11u, 3u);
+                        vex_a64_add_imm(b, 13u, 10u, 8u);
+                        vex_a64_add_reg(b, 13u, 13u, 12u);
+                        vex_a64_str_x(b, 9u, 13u, 0u);
+                        vex_a64_add_imm(b, 11u, 11u, 1u);
+                        vex_a64_str_x(b, 11u, 10u, 0u);
+                        u32 pgRecycled = vex_a64_pos(b);
+                        vex_a64_b(b, 0);
+                        vex_a64_patch_bcond(b, pgPoolFull, vex_a64_pos(b));
+                        vex_a64_ldr_x(b, 9u, 31u, 0u);
+                        vex_a64_ldr_x(b, 0u, 9u, 16u);
+                        vex_a64_ldr_x(b, 1u, 9u, 56u);
+                        u32 pgNoMap = vex_a64_pos(b);
+                        vex_a64_cbz(b, 0u, 0);
+                        vex_m_emit_bl_extern(mc, b, munmapSym);
+                        vex_a64_patch_cbz(b, pgNoMap, vex_a64_pos(b));
+                        vex_a64_ldr_x(b, 9u, 31u, 0u);
+                        vex_a64_ldr_x(b, 0u, 9u, 8u);
+                        vex_a64_cmp_imm(b, 0u, 0u);
+                        u32 pgNoFd = vex_a64_pos(b);
+                        vex_a64_b_cond(b, VEX_A64_LT, 0);
+                        vex_m_emit_bl_extern(mc, b, closeSym);
+                        vex_a64_patch_bcond(b, pgNoFd, vex_a64_pos(b));
+                        vex_a64_ldr_x(b, 0u, 31u, 0u);
+                        vex_a64_str_x(b, 31u, 0u, 0u);
+                        vex_a64_str_x(b, 31u, 0u, 16u);
+                        vex_m_emit_bl_stub(mc, b, 3u);
+                        vex_a64_patch_b(b, pgRecycled, vex_a64_pos(b));
+                        vex_a64_add_sp(b, 32u, 16u);
+                        vex_a64_patch_cbz(b, pgNull, vex_a64_pos(b));
+                        vex_a64_movz(b, 9u, 0u, 0u);
+                        vex_m_store_sv(b, &st, st.vregToSvLo[a], 9u);
                     } else if (bOp == VEX_DECON_SECURE || bOp == VEX_DECON_TRANSIENT) {
                         vex_a64_movz(b, 9u, 0u, 0u);
                         if (st.vregToSvLo[a] != 0xFFFFFFFFu) {
@@ -3145,7 +4278,21 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                 if (dst < rc && a < rc && bOp < rc) {
                     bool isSl = (*m).regTypes && ((*m).regTypes[a].flags & VEX_CREG_SLICE) != 0u;
                     bool isStr = !isSl && st.kinds[a] == 2u;
-                    if (isStr) {
+                    u32 vLanes = !isSl ? vex_m_vec_lanes(unit, m, a) : 0u;
+                    if (vLanes >= 2u && st.vregToSvHi[a] != 0xFFFFFFFFu) {
+                        u32 base = vex_m_load_sv(b, &st, st.vregToSvHi[a], 9u);
+                        u32 idxR = vex_m_load_vreg(b, &st, bOp, 10u);
+                        if ((fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u) {
+                            vex_a64_cmp_imm(b, idxR, vLanes);
+                            u32 okBr = vex_a64_pos(b);
+                            vex_a64_b_cond(b, VEX_A64_LO, 0);
+                            vex_m_emit_bl_stub(mc, b, 10u);
+                            vex_a64_patch_bcond(b, okBr, vex_a64_pos(b));
+                        }
+                        u32 dr = vex_m_dst_sv(&st, st.vregToSvLo[dst], 9u);
+                        vex_a64_ldr_x_reg_lsl3(b, dr, base, idxR);
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], dr);
+                    } else if (isStr) {
                         u32 base = vex_m_load_sv(b, &st, st.vregToSvLo[a], 9u);
                         u32 idxR = vex_m_load_vreg(b, &st, bOp, 10u);
                         if ((fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u) {
@@ -3160,7 +4307,7 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         vex_a64_ldrb_reg(b, dr, base, idxR);
                         vex_m_store_sv(b, &st, st.vregToSvLo[dst], dr);
                     } else {
-                        bytes esz = vex_vm_elem_size_for_reg(unit, m, a, c);
+                        bytes esz = vex_m_elem_size_for_reg(unit, m, a, c);
                         u32 base = vex_m_load_sv(b, &st, st.vregToSvLo[a], 9u);
                         u32 idxR = vex_m_load_vreg(b, &st, bOp, 10u);
                         if ((fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u) {
@@ -3171,13 +4318,15 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                             vex_m_emit_bl_stub(mc, b, 10u);
                             vex_a64_patch_bcond(b, okBr, vex_a64_pos(b));
                         }
-                        if (esz == 16u && st.vregToSvHi[dst] != 0xFFFFFFFFu) {
+                        if (esz == 16u) {
                             vex_a64_lsl_imm(b, 16u, idxR, 4u);
                             vex_a64_add_reg(b, 16u, base, 16u);
                             vex_a64_ldr_x(b, 9u, 16u, 0u);
                             vex_a64_ldr_x(b, 10u, 16u, 8u);
                             vex_m_store_sv(b, &st, st.vregToSvLo[dst], 9u);
-                            vex_m_store_sv(b, &st, st.vregToSvHi[dst], 10u);
+                            if (st.vregToSvHi[dst] != 0xFFFFFFFFu) {
+                                vex_m_store_sv(b, &st, st.vregToSvHi[dst], 10u);
+                            }
                         } else {
                             u32 dr = vex_m_dst_sv(&st, st.vregToSvLo[dst], 9u);
                             if (esz == 1u) {
@@ -3191,7 +4340,12 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                                     vex_a64_sxth(b, dr, dr);
                                 }
                             } else if (esz == 4u) {
-                                if (st.kinds[dst] == 1u) {
+                                if (st.kinds[dst] == 3u) {
+                                    vex_a64_ldr_w_reg_lsl2(b, 16u, base, idxR);
+                                    vex_a64_fmov_s_w(b, 0u, 16u);
+                                    vex_a64_fcvt_d_s(b, 0u, 0u);
+                                    vex_a64_fmov_x_d(b, dr, 0u);
+                                } else if (st.kinds[dst] == 1u) {
                                     vex_a64_ldr_w_reg_lsl2(b, dr, base, idxR);
                                 } else {
                                     vex_a64_ldrsw_reg_lsl2(b, dr, base, idxR);
@@ -3207,7 +4361,22 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
 
             case VEX_OP_INDEX_SET_VAL:
                 if (dst < rc && a < rc && bOp < rc) {
-                    bytes esz = vex_vm_elem_size_for_reg(unit, m, dst, c);
+                    u32 vLanes = vex_m_vec_lanes(unit, m, dst);
+                    if (vLanes >= 2u && st.vregToSvHi[dst] != 0xFFFFFFFFu) {
+                        u32 base = vex_m_load_sv(b, &st, st.vregToSvHi[dst], 9u);
+                        u32 idxR = vex_m_load_vreg(b, &st, a, 10u);
+                        if ((fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u) {
+                            vex_a64_cmp_imm(b, idxR, vLanes);
+                            u32 okBr = vex_a64_pos(b);
+                            vex_a64_b_cond(b, VEX_A64_LO, 0);
+                            vex_m_emit_bl_stub(mc, b, 10u);
+                            vex_a64_patch_bcond(b, okBr, vex_a64_pos(b));
+                        }
+                        u32 valR = vex_m_load_vreg(b, &st, bOp, 16u);
+                        vex_a64_str_x_reg_lsl3(b, valR, base, idxR);
+                        break;
+                    }
+                    bytes esz = vex_m_elem_size_for_reg(unit, m, dst, c);
                     u32 base = vex_m_load_sv(b, &st, st.vregToSvLo[dst], 9u);
                     u32 idxR = vex_m_load_vreg(b, &st, a, 10u);
                     if ((fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u) {
@@ -3218,13 +4387,17 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         vex_m_emit_bl_stub(mc, b, 10u);
                         vex_a64_patch_bcond(b, okBr, vex_a64_pos(b));
                     }
-                    if (esz == 16u && st.vregToSvHi[bOp] != 0xFFFFFFFFu) {
+                    if (esz == 16u) {
                         vex_a64_lsl_imm(b, 16u, idxR, 4u);
                         vex_a64_add_reg(b, 16u, base, 16u);
                         u32 loR = vex_m_load_sv(b, &st, st.vregToSvLo[bOp], 9u);
                         vex_a64_str_x(b, loR, 16u, 0u);
-                        u32 hiR = vex_m_load_sv(b, &st, st.vregToSvHi[bOp], 10u);
-                        vex_a64_str_x(b, hiR, 16u, 8u);
+                        if (st.vregToSvHi[bOp] != 0xFFFFFFFFu) {
+                            u32 hiR = vex_m_load_sv(b, &st, st.vregToSvHi[bOp], 10u);
+                            vex_a64_str_x(b, hiR, 16u, 8u);
+                        } else {
+                            vex_a64_str_x(b, 31u, 16u, 8u);
+                        }
                     } else {
                         u32 valR = vex_m_load_vreg(b, &st, bOp, 16u);
                         if (esz == 1u) {
@@ -3232,7 +4405,14 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         } else if (esz == 2u) {
                             vex_a64_strh_reg_lsl1(b, valR, base, idxR);
                         } else if (esz == 4u) {
-                            vex_a64_str_w_reg_lsl2(b, valR, base, idxR);
+                            if (st.kinds[bOp] == 3u) {
+                                vex_a64_fmov_d_x(b, 0u, valR);
+                                vex_a64_fcvt_s_d(b, 0u, 0u);
+                                vex_a64_fmov_w_s(b, 16u, 0u);
+                                vex_a64_str_w_reg_lsl2(b, 16u, base, idxR);
+                            } else {
+                                vex_a64_str_w_reg_lsl2(b, valR, base, idxR);
+                            }
                         } else {
                             vex_a64_str_x_reg_lsl3(b, valR, base, idxR);
                         }
@@ -3318,7 +4498,7 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
 
             case VEX_OP_SLICE_SUB_VAL:
                 if (dst < rc && a < rc && bOp < rc && c < rc) {
-                    bytes esz = vex_vm_elem_size_for_reg(unit, m, a, d);
+                    bytes esz = (st.kinds[a] == 2u) ? 1u : vex_m_elem_size_for_reg(unit, m, a, d);
                     u32 startR = vex_m_load_vreg(b, &st, bOp, 9u);
                     u32 endR = vex_m_load_vreg(b, &st, c, 10u);
                     u32 srcLenR = vex_m_load_sv(b, &st, st.vregToSvHi[a], 16u);
@@ -3367,14 +4547,27 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                     u32 fsz = c > 0u ? (u32) c : 8u;
                     u32 mo = 0u;
                     u32 ms = 0u;
-                    if (imm == 0u && vex_m_find_field_meta_any(mc, unit, m, a, bOp, &mo, &ms, nullptr)) {
+                    u32 vLanes = vex_m_vec_lanes(unit, m, a);
+                    if (vLanes >= 2u) {
+                        const char *vfn = vex_m_name(unit, bOp);
+                        if (vex_cstr_eq(vfn, "x") || vex_cstr_eq(vfn, "r")) {
+                            offset = 0u;
+                        } else if (vex_cstr_eq(vfn, "y") || vex_cstr_eq(vfn, "g")) {
+                            offset = 8u;
+                        } else if (vex_cstr_eq(vfn, "z") || vex_cstr_eq(vfn, "b")) {
+                            offset = 16u;
+                        } else if (vex_cstr_eq(vfn, "w") || vex_cstr_eq(vfn, "a")) {
+                            offset = 24u;
+                        }
+                        fsz = 8u;
+                    } else if (imm == 0u && vex_m_find_field_meta_any(mc, unit, m, a, bOp, &mo, &ms, nullptr)) {
                         offset = mo;
                         fsz = ms;
                     }
-                    u32 base = vex_m_load_sv(b, &st, st.vregToSvHi[a], 9u);
+                    u32 base = vex_m_load_sv(b, &st, st.vregToSvHi[a], 16u);
                     if (offset > 0u) {
-                        vex_a64_mov_imm64(b, 16u, (u64) offset);
-                        vex_a64_add_reg(b, 16u, base, 16u);
+                        vex_a64_mov_imm64(b, 17u, (u64) offset);
+                        vex_a64_add_reg(b, 16u, base, 17u);
                         base = 16u;
                     }
                     if ((vex_m_is_pair_kind(st.kinds[dst]) || fsz == 16u) &&
@@ -3414,7 +4607,20 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                     u32 fsz = (c > 0u && c <= 64u) ? (u32) c : 8u;
                     u32 mo = 0u;
                     u32 ms = 0u;
-                    if (imm == 0u && vex_m_find_field_meta_any(mc, unit, m, dst, a, &mo, &ms, nullptr)) {
+                    u32 vLanes = vex_m_vec_lanes(unit, m, dst);
+                    if (vLanes >= 2u) {
+                        const char *vfn = vex_m_name(unit, a);
+                        if (vex_cstr_eq(vfn, "x") || vex_cstr_eq(vfn, "r")) {
+                            offset = 0u;
+                        } else if (vex_cstr_eq(vfn, "y") || vex_cstr_eq(vfn, "g")) {
+                            offset = 8u;
+                        } else if (vex_cstr_eq(vfn, "z") || vex_cstr_eq(vfn, "b")) {
+                            offset = 16u;
+                        } else if (vex_cstr_eq(vfn, "w") || vex_cstr_eq(vfn, "a")) {
+                            offset = 24u;
+                        }
+                        fsz = 8u;
+                    } else if (imm == 0u && vex_m_find_field_meta_any(mc, unit, m, dst, a, &mo, &ms, nullptr)) {
                         offset = mo;
                         fsz = ms;
                     }
@@ -3447,7 +4653,7 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
 
             case VEX_OP_GET_MODVAR_VAL:
                 if (dst < rc && (u32) a < (*unit).modVarCount) {
-                    u32 dataOff = 24u + ((*mc).unitModVarBase[unitIdx] + (u32) a) * 16u;
+                    u32 dataOff = VEX_MACHO_DATA_HEADER_BYTES + ((*mc).unitModVarBase[unitIdx] + (u32) a) * 16u;
                     vex_m_emit_adrp_data(mc, b, 16u, dataOff);
                     if (vex_m_is_pair_kind(st.kinds[dst]) && st.vregToSvHi[dst] != 0xFFFFFFFFu) {
                         vex_a64_ldr_x(b, 9u, 16u, 0u);
@@ -3464,7 +4670,7 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
 
             case VEX_OP_SET_MODVAR_VAL:
                 if ((u32) dst < (*unit).modVarCount && a < rc) {
-                    u32 dataOff = 24u + ((*mc).unitModVarBase[unitIdx] + (u32) dst) * 16u;
+                    u32 dataOff = VEX_MACHO_DATA_HEADER_BYTES + ((*mc).unitModVarBase[unitIdx] + (u32) dst) * 16u;
                     vex_m_emit_adrp_data(mc, b, 16u, dataOff);
                     if (vex_m_is_pair_kind(st.kinds[a]) && st.vregToSvHi[a] != 0xFFFFFFFFu) {
                         u32 loR = vex_m_load_sv(b, &st, st.vregToSvLo[a], 9u);
@@ -3508,7 +4714,72 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                 if (nArgs > callArgCount) {
                     nArgs = callArgCount;
                 }
-                u32 tgt = vex_m_find_method(mc, unit, clsN, fnN);
+                if (isCls && clsN && fnN && vex_cstr_eq(fnN, "construct") && nArgs >= 2u) {
+                    u32 vLanes = 0u;
+                    if (vex_cstr_eq(clsN, "Vec2") || vex_cstr_eq(clsN, "vec2")) {
+                        vLanes = 2u;
+                    } else if (vex_cstr_eq(clsN, "Vec3") || vex_cstr_eq(clsN, "vec3")) {
+                        vLanes = 3u;
+                    } else if (vex_cstr_eq(clsN, "Vec4") || vex_cstr_eq(clsN, "vec4")) {
+                        vLanes = 4u;
+                    }
+                    if (vLanes >= 2u) {
+                        vex_a64_ldr_x_off(b, 16u, 31u, st.argSlotsOff + 8u, 17u);
+                        if (nArgs == 2u) {
+                            vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff + 16u, 17u);
+                            for (u32 vl = 0u; vl < vLanes; vl++) {
+                                vex_a64_str_x(b, 9u, 16u, vl * 8u);
+                            }
+                        } else {
+                            for (u32 vl = 0u; vl < vLanes && (vl + 1u) < nArgs; vl++) {
+                                vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff + (vl + 1u) * 16u, 17u);
+                                vex_a64_str_x(b, 9u, 16u, vl * 8u);
+                            }
+                        }
+                        callArgCount = 0u;
+                        break;
+                    }
+                }
+                if (isCls && clsN && fnN && vex_cstr_eq(clsN, "F64") && (vex_cstr_eq(fnN, "toBits") || vex_cstr_eq(fnN, "fromBits"))) {
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    if (nArgs >= 1u) {
+                        vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                    }
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                    callArgCount = 0u;
+                    break;
+                }
+                if (isCls && clsN && fnN && vex_cstr_eq(clsN, "F32") && vex_cstr_eq(fnN, "toBits")) {
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    if (nArgs >= 1u) {
+                        vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                        vex_a64_fmov_d_x(b, 0u, 0u);
+                        vex_a64_fcvt_s_d(b, 0u, 0u);
+                        vex_a64_fmov_w_s(b, 0u, 0u);
+                    }
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                    callArgCount = 0u;
+                    break;
+                }
+                if (isCls && clsN && fnN && vex_cstr_eq(clsN, "F32") && vex_cstr_eq(fnN, "fromBits")) {
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    if (nArgs >= 1u) {
+                        vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                        vex_a64_fmov_s_w(b, 0u, 0u);
+                        vex_a64_fcvt_d_s(b, 0u, 0u);
+                        vex_a64_fmov_x_d(b, 0u, 0u);
+                    }
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                    callArgCount = 0u;
+                    break;
+                }
+                u32 tgt = vex_m_find_method(mc, unit, clsN, fnN, nArgs);
                 if (tgt == 0xFFFFFFFFu) {
                     fprintf(stderr, "error: [vex-macho]: unresolved call '%s'\n", fnN);
                     (*mc).failed = true;
@@ -3565,15 +4836,59 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         stackOff = stackOff + 8u;
                     }
                 }
-                vex_m_emit_bl_method(mc, b, tgt);
+                const char * baseCls = isCls ? clsN : (unit ? (*unit).className : nullptr);
+                bool canVirt = baseCls && baseCls[0] != '\0' && !vex_cstr_eq(fnN, "construct") && nArgs >= 1u &&
+                               ((callArgRegs[0] < rc && vex_m_is_pair_kind(st.kinds[callArgRegs[0]])) ||
+                                vex_m_callee_param_is_pair(mc, tgt, 0u));
+                u64 ovTags[64];
+                u32 ovTgts[64];
+                u32 ovCount = 0u;
+                if (canVirt) {
+                    for (u32 ui = 0u; ui < (*mc).unitCount && ovCount < 64u; ui++) {
+                        const VexVmUnit *su = (*mc).units[ui];
+                        if (!su || !(*su).className || (*su).className[0] == '\0') {
+                            continue;
+                        }
+                        if (!vex_m_unit_inherits_from(mc, su, baseCls)) {
+                            continue;
+                        }
+                        u32 subTgt = vex_m_find_method_in_chain(mc, su, fnN, nArgs);
+                        if (subTgt != 0xFFFFFFFFu && subTgt != tgt) {
+                            ovTags[ovCount] = vex_m_coexist_type_tag((*su).className);
+                            ovTgts[ovCount] = subTgt;
+                            ovCount = ovCount + 1u;
+                        }
+                    }
+                }
+                if (ovCount == 0u) {
+                    vex_m_emit_bl_method(mc, b, tgt);
+                } else {
+                    u32 doneBrs[64];
+                    for (u32 oi = 0u; oi < ovCount; oi++) {
+                        vex_a64_mov_imm64(b, 16u, ovTags[oi]);
+                        vex_a64_cmp_reg(b, 0u, 16u);
+                        u32 nePos = vex_a64_pos(b);
+                        vex_a64_b_cond(b, VEX_A64_NE, 0);
+                        vex_m_emit_bl_method(mc, b, ovTgts[oi]);
+                        doneBrs[oi] = vex_a64_pos(b);
+                        vex_a64_b(b, 0);
+                        vex_a64_patch_bcond(b, nePos, vex_a64_pos(b));
+                    }
+                    vex_m_emit_bl_method(mc, b, tgt);
+                    u32 afterCall = vex_a64_pos(b);
+                    for (u32 oi = 0u; oi < ovCount; oi++) {
+                        vex_a64_patch_b(b, doneBrs[oi], afterCall);
+                    }
+                }
                 if (stackBytes > 0u) {
                     vex_a64_add_sp(b, stackBytes, 16u);
                 }
                 if (dst < rc) {
-                    vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
                     if (vex_m_is_pair_kind(st.kinds[dst]) &&
                         st.vregToSvHi[dst] != 0xFFFFFFFFu) {
-                        vex_m_store_sv(b, &st, st.vregToSvHi[dst], 1u);
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    } else {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
                     }
                 }
                 callArgCount = 0u;
@@ -3592,6 +4907,33 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                 vex_a64_movz(b, 1u, 0u, 0u);
                 u32 nullFnBr = vex_a64_pos(b);
                 vex_a64_cbz(b, 9u, 0);
+                vex_a64_cmp_imm(b, 9u, 1u);
+                u32 notPrintBr = vex_a64_pos(b);
+                vex_a64_b_cond(b, VEX_A64_NE, 0);
+                for (u32 ai = 0u; ai < nArgs; ai++) {
+                    u32 ar = callArgRegs[ai];
+                    vex_a64_ldr_x_off(b, 0u, 29u, st.argSlotsOff + ai * 16u, 17u);
+                    u8 ak = (ar < rc) ? st.kinds[ar] : 0u;
+                    const char * at = (ar < rc && (*m).regTypes) ? vex_m_name(unit, (*m).regTypes[ar].typeIdx) : "";
+                    if (ak == 2u) {
+                        vex_a64_ldr_x_off(b, 1u, 29u, st.argSlotsOff + ai * 16u + 8u, 17u);
+                        vex_m_emit_bl_stub(mc, b, 5u);
+                    } else if (ak == 3u) {
+                        vex_m_emit_bl_stub(mc, b, 11u);
+                    } else if (vex_cstr_eq(at, "bool")) {
+                        vex_m_emit_bl_stub(mc, b, 8u);
+                    } else if (ak == 1u) {
+                        vex_m_emit_bl_stub(mc, b, 6u);
+                    } else {
+                        vex_m_emit_bl_stub(mc, b, 7u);
+                    }
+                }
+                vex_m_emit_bl_stub(mc, b, 9u);
+                vex_a64_movz(b, 0u, 0u, 0u);
+                vex_a64_movz(b, 1u, 0u, 0u);
+                u32 printDoneBr = vex_a64_pos(b);
+                vex_a64_b(b, 0);
+                vex_a64_patch_bcond(b, notPrintBr, vex_a64_pos(b));
                 u32 argGpr = 0u;
                 for (u32 ai = 0u; ai < nArgs; ai++) {
                     u32 ar = callArgRegs[ai];
@@ -3609,11 +4951,13 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                 }
                 vex_a64_blr(b, 9u);
                 vex_a64_patch_cbz(b, nullFnBr, vex_a64_pos(b));
+                vex_a64_patch_b(b, printDoneBr, vex_a64_pos(b));
                 if (dst < rc) {
-                    vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
                     if (vex_m_is_pair_kind(st.kinds[dst]) &&
                         st.vregToSvHi[dst] != 0xFFFFFFFFu) {
-                        vex_m_store_sv(b, &st, st.vregToSvHi[dst], 1u);
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    } else {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
                     }
                 }
                 callArgCount = 0u;
@@ -3630,6 +4974,110 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                     if (dst < rc) {
                         vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
                     }
+                } else if (vex_cstr_eq(objN, "System") && vex_cstr_eq(mN, "currentTimeMillis")) {
+                    vex_a64_sub_sp(b, 16u, 16u);
+                    vex_a64_mov_sp(b, 0u, 31u);
+                    vex_a64_movz(b, 1u, 0u, 0u);
+                    vex_a64_movz(b, 2u, 0u, 0u);
+                    vex_a64_movz(b, 16u, 116u, 0u);
+                    vex_a64_svc(b, 0x80u);
+                    vex_a64_ldr_x(b, 9u, 31u, 0u);
+                    vex_a64_ldr_w(b, 10u, 31u, 8u);
+                    vex_a64_add_sp(b, 16u, 16u);
+                    vex_a64_movz(b, 11u, 1000u, 0u);
+                    vex_a64_mul(b, 9u, 9u, 11u);
+                    vex_a64_udiv(b, 10u, 10u, 11u);
+                    vex_a64_add_reg(b, 0u, 9u, 10u);
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "System") &&
+                           (vex_cstr_eq(mN, "pid") || vex_cstr_eq(mN, "processId"))) {
+                    vex_a64_movz(b, 16u, 20u, 0u);
+                    vex_a64_svc(b, 0x80u);
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "System") && vex_cstr_eq(mN, "pageSize")) {
+                    if (dst < rc) {
+                        vex_a64_movz(b, 0u, 16384u, 0u);
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "System") && vex_cstr_eq(mN, "cpuCount")) {
+                    if (dst < rc) {
+                        vex_a64_movz(b, 0u, 8u, 0u);
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "System") && vex_cstr_eq(mN, "osName")) {
+                    if (dst < rc) {
+                        u32 sidx = vex_m_intern_str(mc, "macos");
+                        vex_m_emit_adrp_str(mc, b, 0u, sidx);
+                        vex_a64_movz(b, 1u, 5u, 0u);
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "System") && vex_cstr_eq(mN, "arch")) {
+                    if (dst < rc) {
+                        u32 sidx = vex_m_intern_str(mc, "arm64");
+                        vex_m_emit_adrp_str(mc, b, 0u, sidx);
+                        vex_a64_movz(b, 1u, 5u, 0u);
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "System") && vex_cstr_eq(mN, "lineSeparator")) {
+                    if (dst < rc) {
+                        vex_m_emit_adrp_str(mc, b, 0u, (*mc).nlStrIdx);
+                        vex_a64_movz(b, 1u, 1u, 0u);
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "System") && vex_cstr_eq(mN, "env")) {
+                    u32 emptyIdx = vex_m_intern_str(mc, "");
+                    if (nArgs == 0u) {
+                        vex_m_emit_adrp_str(mc, b, 0u, emptyIdx);
+                        vex_a64_movz(b, 1u, 0u, 0u);
+                    } else {
+                        u32 getenvSym = vex_m_intern_ext_sym(mc, "getenv");
+                        vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                        vex_a64_ldr_x_off(b, 10u, 31u, st.argSlotsOff + 8u, 17u);
+                        vex_a64_stp_pre(b, 19u, 20u, 31u, -16);
+                        vex_a64_mov_reg(b, 19u, 9u);
+                        vex_a64_mov_reg(b, 20u, 10u);
+                        u32 emptyBr1 = vex_a64_pos(b);
+                        vex_a64_cbz(b, 19u, 0);
+                        u32 emptyBr2 = vex_a64_pos(b);
+                        vex_a64_cbz(b, 20u, 0);
+                        vex_a64_add_imm(b, 0u, 20u, 1u);
+                        vex_m_emit_bl_stub(mc, b, 2u);
+                        vex_a64_movz(b, 11u, 0u, 0u);
+                        u32 cpLoop = vex_a64_pos(b);
+                        vex_a64_cmp_reg(b, 11u, 20u);
+                        u32 cpDone = vex_a64_pos(b);
+                        vex_a64_b_cond(b, VEX_A64_HS, 0);
+                        vex_a64_ldrb_reg(b, 12u, 19u, 11u);
+                        vex_a64_strb_reg(b, 12u, 0u, 11u);
+                        vex_a64_add_imm(b, 11u, 11u, 1u);
+                        vex_a64_b(b, (i32) cpLoop - (i32) vex_a64_pos(b));
+                        vex_a64_patch_bcond(b, cpDone, vex_a64_pos(b));
+                        vex_a64_strb_reg(b, 31u, 0u, 20u);
+                        vex_m_emit_bl_extern(mc, b, getenvSym);
+                        u32 emptyBr3 = vex_a64_pos(b);
+                        vex_a64_cbz(b, 0u, 0);
+                        vex_a64_mov_reg(b, 19u, 0u);
+                        vex_m_emit_bl_stub(mc, b, 0u);
+                        vex_a64_mov_reg(b, 1u, 0u);
+                        vex_a64_mov_reg(b, 0u, 19u);
+                        u32 doneBr = vex_a64_pos(b);
+                        vex_a64_b(b, 0);
+                        u32 emptyLbl = vex_a64_pos(b);
+                        vex_a64_patch_cbz(b, emptyBr1, emptyLbl);
+                        vex_a64_patch_cbz(b, emptyBr2, emptyLbl);
+                        vex_a64_patch_cbz(b, emptyBr3, emptyLbl);
+                        vex_m_emit_adrp_str(mc, b, 0u, emptyIdx);
+                        vex_a64_movz(b, 1u, 0u, 0u);
+                        vex_a64_patch_b(b, doneBr, vex_a64_pos(b));
+                        vex_a64_ldp_post(b, 19u, 20u, 31u, 16);
+                    }
+                    if (dst < rc) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
                 } else if (vex_cstr_eq(objN, "System") && vex_cstr_eq(mN, "exit")) {
                     if (nArgs >= 1u) {
                         vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
@@ -3638,14 +5086,74 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                     }
                     vex_a64_movz(b, 16u, 1u, 0u);
                     vex_a64_svc(b, 0x80u);
+                } else if (vex_cstr_eq(objN, "System") && vex_cstr_eq(mN, "crash")) {
+                    if (nArgs >= 1u) {
+                        u32 ar0 = callArgRegs[0];
+                        u8 ak0 = (ar0 < rc) ? st.kinds[ar0] : 0u;
+                        if (ak0 == 2u) {
+                            vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff, 17u);
+                            vex_a64_ldr_x_off(b, 2u, 31u, st.argSlotsOff + 8u, 17u);
+                        } else {
+                            vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                            vex_m_emit_bl_stub(mc, b, 0u);
+                            vex_a64_mov_reg(b, 2u, 0u);
+                            vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff, 17u);
+                        }
+                        vex_a64_movz(b, 0u, 2u, 0u);
+                        vex_a64_movz(b, 16u, 4u, 0u);
+                        vex_a64_svc(b, 0x80u);
+                        vex_m_emit_adrp_str(mc, b, 1u, (*mc).nlStrIdx);
+                        vex_a64_movz(b, 0u, 2u, 0u);
+                        vex_a64_movz(b, 2u, 1u, 0u);
+                        vex_a64_movz(b, 16u, 4u, 0u);
+                        vex_a64_svc(b, 0x80u);
+                    }
+                    vex_a64_movz(b, 0u, 1u, 0u);
+                    vex_a64_movz(b, 16u, 1u, 0u);
+                    vex_a64_svc(b, 0x80u);
                 } else if (vex_cstr_eq(objN, "Console") &&
                            (vex_cstr_eq(mN, "print") || vex_cstr_eq(mN, "println") || vex_cstr_eq(mN, "write"))) {
                     for (u32 ai = 0u; ai < nArgs; ai++) {
                         u32 ar = callArgRegs[ai];
+                        u32 vLanes = (ar < rc) ? vex_m_vec_lanes(unit, m, (u16) ar) : 0u;
+                        if (vLanes >= 2u) {
+                            bool vFix64 = false;
+                            u8 vElemK = vex_m_vec_elem_kind(unit, m, (u16) ar, &vFix64);
+                            u32 lpIdx = vex_m_intern_str(mc, "(");
+                            u32 sepIdx = vex_m_intern_str(mc, ", ");
+                            u32 rpIdx = vex_m_intern_str(mc, ")");
+                            vex_m_emit_adrp_str(mc, b, 0u, lpIdx);
+                            vex_a64_movz(b, 1u, 1u, 0u);
+                            vex_m_emit_bl_stub(mc, b, 5u);
+                            for (u32 vl = 0u; vl < vLanes; vl++) {
+                                if (vl > 0u) {
+                                    vex_m_emit_adrp_str(mc, b, 0u, sepIdx);
+                                    vex_a64_movz(b, 1u, 2u, 0u);
+                                    vex_m_emit_bl_stub(mc, b, 5u);
+                                }
+                                vex_a64_ldr_x_off(b, 16u, 31u, st.argSlotsOff + ai * 16u + 8u, 17u);
+                                vex_a64_ldr_x(b, 0u, 16u, vl * 8u);
+                                if (vElemK == 3u) {
+                                    vex_m_emit_bl_stub(mc, b, 11u);
+                                } else if (vFix64) {
+                                    vex_a64_scvtf_d_x_fbits(b, 0u, 0u, 32u);
+                                    vex_a64_fmov_x_d(b, 0u, 0u);
+                                    vex_m_emit_bl_stub(mc, b, 11u);
+                                } else if (vElemK == 1u) {
+                                    vex_m_emit_bl_stub(mc, b, 6u);
+                                } else {
+                                    vex_m_emit_bl_stub(mc, b, 7u);
+                                }
+                            }
+                            vex_m_emit_adrp_str(mc, b, 0u, rpIdx);
+                            vex_a64_movz(b, 1u, 1u, 0u);
+                            vex_m_emit_bl_stub(mc, b, 5u);
+                            continue;
+                        }
                         vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff + ai * 16u, 17u);
                         u8 ak = (ar < rc) ? st.kinds[ar] : 0u;
                         const char * at = (ar < rc && (*m).regTypes) ? vex_m_name(unit, (*m).regTypes[ar].typeIdx) : "";
-                        if (ak == 2u) {
+                        if (ak == 2u || (ak == 4u && (vex_cstr_eq(at, "utf8") || vex_cstr_eq(at, "char")))) {
                             vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + ai * 16u + 8u, 17u);
                             vex_m_emit_bl_stub(mc, b, 5u);
                         } else if (ak == 3u) {
@@ -3665,8 +5173,104 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                     if (!vex_cstr_eq(mN, "write")) {
                         vex_m_emit_bl_stub(mc, b, 9u);
                     }
+                } else if (vex_cstr_eq(objN, "Console") && vex_cstr_eq(mN, "printf") && nArgs >= 1u) {
+                    vex_a64_stp_pre(b, 19u, 20u, 31u, -48);
+                    vex_a64_stp_off(b, 21u, 22u, 31u, 16);
+                    vex_a64_stp_off(b, 23u, 24u, 31u, 32);
+                    vex_a64_ldr_x_off(b, 19u, 31u, st.argSlotsOff + 48u, 17u);
+                    vex_a64_ldr_x_off(b, 20u, 31u, st.argSlotsOff + 48u + 8u, 17u);
+                    vex_a64_movz(b, 21u, 0u, 0u);
+                    vex_a64_movz(b, 22u, 0u, 0u);
+                    vex_a64_movz(b, 23u, 1u, 0u);
+                    u32 pfLoop = vex_a64_pos(b);
+                    vex_a64_cmp_reg(b, 21u, 20u);
+                    u32 pfDone = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_HS, 0);
+                    vex_a64_ldrb_reg(b, 9u, 19u, 21u);
+                    vex_a64_cmp_imm(b, 9u, 37u);
+                    u32 pfNotPct = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_NE, 0);
+                    vex_a64_sub_reg(b, 1u, 21u, 22u);
+                    u32 pfNoFlush = vex_a64_pos(b);
+                    vex_a64_cbz(b, 1u, 0);
+                    vex_a64_add_reg(b, 0u, 19u, 22u);
+                    vex_m_emit_bl_stub(mc, b, 5u);
+                    vex_a64_patch_cbz(b, pfNoFlush, vex_a64_pos(b));
+                    vex_a64_add_imm(b, 21u, 21u, 1u);
+                    vex_a64_cmp_reg(b, 21u, 20u);
+                    u32 pfEndPct = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_HS, 0);
+                    vex_a64_ldrb_reg(b, 24u, 19u, 21u);
+                    vex_a64_cmp_imm(b, 24u, 108u);
+                    u32 pfNotL = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_NE, 0);
+                    vex_a64_add_imm(b, 21u, 21u, 1u);
+                    vex_a64_cmp_reg(b, 21u, 20u);
+                    u32 pfEndL = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_HS, 0);
+                    vex_a64_ldrb_reg(b, 24u, 19u, 21u);
+                    vex_a64_patch_bcond(b, pfNotL, vex_a64_pos(b));
+                    vex_a64_cmp_imm(b, 24u, 37u);
+                    u32 pfNotLitPct = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_NE, 0);
+                    vex_a64_add_reg(b, 0u, 19u, 21u);
+                    vex_a64_movz(b, 1u, 1u, 0u);
+                    vex_m_emit_bl_stub(mc, b, 5u);
+                    u32 pfLitDone = vex_a64_pos(b);
+                    vex_a64_b(b, 0);
+                    vex_a64_patch_bcond(b, pfNotLitPct, vex_a64_pos(b));
+                    u32 pfArgDones[32];
+                    u32 pfArgDoneCnt = 0u;
+                    for (u32 ai = 1u; ai < nArgs && pfArgDoneCnt < 32u; ai++) {
+                        vex_a64_cmp_imm(b, 23u, ai);
+                        u32 pfSkipAi = vex_a64_pos(b);
+                        vex_a64_b_cond(b, VEX_A64_NE, 0);
+                        u32 ar = callArgRegs[ai];
+                        u8 ak = (ar < rc) ? st.kinds[ar] : 0u;
+                        const char * at = (ar < rc && (*m).regTypes) ? vex_m_name(unit, (*m).regTypes[ar].typeIdx) : "";
+                        vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff + 48u + ai * 16u, 17u);
+                        if (ak == 2u) {
+                            vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + 48u + ai * 16u + 8u, 17u);
+                            vex_m_emit_bl_stub(mc, b, 5u);
+                        } else if (ak == 3u) {
+                            vex_m_emit_bl_stub(mc, b, 11u);
+                        } else if (vex_cstr_eq(at, "bool")) {
+                            vex_m_emit_bl_stub(mc, b, 8u);
+                        } else if (ak == 1u) {
+                            vex_m_emit_bl_stub(mc, b, 6u);
+                        } else {
+                            vex_m_emit_bl_stub(mc, b, 7u);
+                        }
+                        pfArgDones[pfArgDoneCnt++] = vex_a64_pos(b);
+                        vex_a64_b(b, 0);
+                        vex_a64_patch_bcond(b, pfSkipAi, vex_a64_pos(b));
+                    }
+                    for (u32 di = 0u; di < pfArgDoneCnt; di++) {
+                        vex_a64_patch_b(b, pfArgDones[di], vex_a64_pos(b));
+                    }
+                    vex_a64_add_imm(b, 23u, 23u, 1u);
+                    vex_a64_patch_b(b, pfLitDone, vex_a64_pos(b));
+                    vex_a64_add_imm(b, 21u, 21u, 1u);
+                    vex_a64_mov_reg(b, 22u, 21u);
+                    vex_a64_b(b, (i32) pfLoop - (i32) vex_a64_pos(b));
+                    vex_a64_patch_bcond(b, pfNotPct, vex_a64_pos(b));
+                    vex_a64_add_imm(b, 21u, 21u, 1u);
+                    vex_a64_b(b, (i32) pfLoop - (i32) vex_a64_pos(b));
+                    vex_a64_patch_bcond(b, pfDone, vex_a64_pos(b));
+                    vex_a64_patch_bcond(b, pfEndPct, vex_a64_pos(b));
+                    vex_a64_patch_bcond(b, pfEndL, vex_a64_pos(b));
+                    vex_a64_sub_reg(b, 1u, 21u, 22u);
+                    u32 pfNoTail = vex_a64_pos(b);
+                    vex_a64_cbz(b, 1u, 0);
+                    vex_a64_add_reg(b, 0u, 19u, 22u);
+                    vex_m_emit_bl_stub(mc, b, 5u);
+                    vex_a64_patch_cbz(b, pfNoTail, vex_a64_pos(b));
+                    vex_a64_ldp_off(b, 21u, 22u, 31u, 16);
+                    vex_a64_ldp_off(b, 23u, 24u, 31u, 32);
+                    vex_a64_ldp_post(b, 19u, 20u, 31u, 48);
                 } else if (vex_cstr_eq(objN, "Console") &&
-                           (vex_cstr_eq(mN, "eprint") || vex_cstr_eq(mN, "eprintln"))) {
+                           (vex_cstr_eq(mN, "eprint") || vex_cstr_eq(mN, "eprintln") ||
+                            vex_cstr_eq(mN, "throw"))) {
                     for (u32 ai = 0u; ai < nArgs; ai++) {
                         u32 ar = callArgRegs[ai];
                         u8 ak = (ar < rc) ? st.kinds[ar] : 0u;
@@ -3702,6 +5306,903 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                 } else if (vex_cstr_eq(objN, "String") && (vex_cstr_eq(mN, "len") || vex_cstr_eq(mN, "length")) && nArgs >= 1u) {
                     if (dst < rc) {
                         vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff + 8u, 17u);
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "String") && vex_cstr_eq(mN, "size") && nArgs >= 1u) {
+                    if (dst < rc) {
+                        vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                        vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff + 8u, 17u);
+                        u32 szNullBr = vex_a64_pos(b);
+                        vex_a64_cbz(b, 9u, 0);
+                        vex_a64_movz(b, 10u, 15u, 0u);
+                        vex_a64_and_reg(b, 10u, 9u, 10u);
+                        u32 szUnalBr = vex_a64_pos(b);
+                        vex_a64_cbnz(b, 10u, 0);
+                        vex_a64_sub_imm(b, 10u, 9u, 16u);
+                        vex_a64_ldr_x(b, 11u, 10u, 0u);
+                        vex_a64_mov_imm64(b, 12u, VEX_STR_BUF_MAGIC);
+                        vex_a64_cmp_reg(b, 11u, 12u);
+                        u32 szNotOwn = vex_a64_pos(b);
+                        vex_a64_b_cond(b, VEX_A64_NE, 0);
+                        vex_a64_ldr_x(b, 0u, 10u, 8u);
+                        vex_a64_patch_cbz(b, szNullBr, vex_a64_pos(b));
+                        vex_a64_patch_cbz(b, szUnalBr, vex_a64_pos(b));
+                        vex_a64_patch_bcond(b, szNotOwn, vex_a64_pos(b));
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "String") && (vex_cstr_eq(mN, "fixed32") || vex_cstr_eq(mN, "fixed64")) && nArgs >= 1u) {
+                    u16 fixCap = vex_cstr_eq(mN, "fixed32") ? (u16) 32u : (u16) 64u;
+                    vex_a64_movz(b, 0u, fixCap, 0u);
+                    vex_m_emit_bl_stub(mc, b, 2u);
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + 8u, 17u);
+                    vex_a64_movz(b, 12u, fixCap, 0u);
+                    vex_a64_cmp_reg(b, 1u, 12u);
+                    u32 noClamp = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_LS, 0);
+                    vex_a64_mov_reg(b, 1u, 12u);
+                    vex_a64_patch_bcond(b, noClamp, vex_a64_pos(b));
+                    u32 srcNull = vex_a64_pos(b);
+                    vex_a64_cbz(b, 9u, 0);
+                    vex_a64_movz(b, 10u, 0u, 0u);
+                    u32 cpLoop = vex_a64_pos(b);
+                    vex_a64_cmp_reg(b, 10u, 1u);
+                    u32 cpDone = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_HS, 0);
+                    vex_a64_ldrb_reg(b, 11u, 9u, 10u);
+                    vex_a64_strb_reg(b, 11u, 0u, 10u);
+                    vex_a64_add_imm(b, 10u, 10u, 1u);
+                    vex_a64_b(b, (i32) cpLoop - (i32) vex_a64_pos(b));
+                    vex_a64_patch_cbz(b, srcNull, vex_a64_pos(b));
+                    vex_a64_patch_bcond(b, cpDone, vex_a64_pos(b));
+                    vex_a64_movz(b, 1u, 0u, 0u);
+                    u32 lenLoop = vex_a64_pos(b);
+                    vex_a64_cmp_reg(b, 1u, 12u);
+                    u32 lenMax = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_HS, 0);
+                    vex_a64_ldrb_reg(b, 11u, 0u, 1u);
+                    u32 lenNul = vex_a64_pos(b);
+                    vex_a64_cbz(b, 11u, 0);
+                    vex_a64_add_imm(b, 1u, 1u, 1u);
+                    vex_a64_b(b, (i32) lenLoop - (i32) vex_a64_pos(b));
+                    vex_a64_patch_bcond(b, lenMax, vex_a64_pos(b));
+                    vex_a64_patch_cbz(b, lenNul, vex_a64_pos(b));
+                    if (dst < rc) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "Paged") && vex_cstr_eq(mN, "_alloc") && nArgs >= 1u) {
+                    u32 mkstempSym = vex_m_intern_ext_sym(mc, "mkstemp");
+                    u32 unlinkSym = vex_m_intern_ext_sym(mc, "unlink");
+                    u32 ftruncSym = vex_m_intern_ext_sym(mc, "ftruncate");
+                    u32 mmapSym = vex_m_intern_ext_sym(mc, "mmap");
+                    vex_a64_ldr_x_off(b, 10u, 31u, st.argSlotsOff, 17u);
+                    vex_m_emit_adrp_data(mc, b, 11u, 112u);
+                    vex_a64_ldr_x(b, 12u, 11u, 0u);
+                    u32 paCold = vex_a64_pos(b);
+                    vex_a64_cbz(b, 12u, 0);
+                    vex_a64_sub_imm(b, 12u, 12u, 1u);
+                    vex_a64_str_x(b, 12u, 11u, 0u);
+                    vex_a64_lsl_imm(b, 13u, 12u, 3u);
+                    vex_a64_add_imm(b, 14u, 11u, 8u);
+                    vex_a64_add_reg(b, 14u, 14u, 13u);
+                    vex_a64_ldr_x(b, 0u, 14u, 0u);
+                    vex_a64_str_x(b, 31u, 14u, 0u);
+                    vex_a64_mov_imm64(b, 15u, 0x5658504147454431ULL);
+                    vex_a64_str_x(b, 15u, 0u, 0u);
+                    vex_a64_str_x(b, 31u, 0u, 32u);
+                    vex_a64_str_x(b, 31u, 0u, 40u);
+                    vex_a64_str_x(b, 10u, 0u, 48u);
+                    u32 paDone = vex_a64_pos(b);
+                    vex_a64_b(b, 0);
+                    vex_a64_patch_cbz(b, paCold, vex_a64_pos(b));
+                    vex_a64_sub_sp(b, 64u, 16u);
+                    vex_a64_str_x(b, 10u, 31u, 48u);
+                    vex_a64_movz(b, 0u, 64u, 0u);
+                    vex_m_emit_bl_stub(mc, b, 2u);
+                    vex_a64_str_x(b, 0u, 31u, 32u);
+                    vex_a64_mov_imm64(b, 9u, 0x7865762f706d742fULL);
+                    vex_a64_str_x(b, 9u, 31u, 0u);
+                    vex_a64_mov_imm64(b, 9u, 0x585f64656761705fULL);
+                    vex_a64_str_x(b, 9u, 31u, 8u);
+                    vex_a64_mov_imm64(b, 9u, 0x0000005858585858ULL);
+                    vex_a64_str_x(b, 9u, 31u, 16u);
+                    vex_a64_mov_sp(b, 0u, 31u);
+                    vex_m_emit_bl_extern(mc, b, mkstempSym);
+                    vex_a64_str_x(b, 0u, 31u, 40u);
+                    vex_a64_mov_sp(b, 0u, 31u);
+                    vex_m_emit_bl_extern(mc, b, unlinkSym);
+                    vex_a64_ldr_x(b, 0u, 31u, 40u);
+                    vex_a64_movz(b, 1u, 16384u, 0u);
+                    vex_m_emit_bl_extern(mc, b, ftruncSym);
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    vex_a64_mov_imm64(b, 1u, 268435456ULL);
+                    vex_a64_movz(b, 2u, 0u, 0u);
+                    vex_a64_movz(b, 3u, 0x1002u, 0u);
+                    vex_a64_mov_imm64(b, 4u, ~0ULL);
+                    vex_a64_movz(b, 5u, 0u, 0u);
+                    vex_m_emit_bl_extern(mc, b, mmapSym);
+                    vex_a64_str_x(b, 0u, 31u, 56u);
+                    vex_a64_movz(b, 1u, 16384u, 0u);
+                    vex_a64_movz(b, 2u, 3u, 0u);
+                    vex_a64_movz(b, 3u, 0x11u, 0u);
+                    vex_a64_ldr_x(b, 4u, 31u, 40u);
+                    vex_a64_movz(b, 5u, 0u, 0u);
+                    vex_m_emit_bl_extern(mc, b, mmapSym);
+                    vex_a64_ldr_x(b, 9u, 31u, 32u);
+                    vex_a64_mov_imm64(b, 10u, 0x5658504147454431ULL);
+                    vex_a64_str_x(b, 10u, 9u, 0u);
+                    vex_a64_ldr_x(b, 10u, 31u, 40u);
+                    vex_a64_str_x(b, 10u, 9u, 8u);
+                    vex_a64_str_x(b, 0u, 9u, 16u);
+                    vex_a64_movz(b, 10u, 16384u, 0u);
+                    vex_a64_str_x(b, 10u, 9u, 24u);
+                    vex_a64_str_x(b, 31u, 9u, 32u);
+                    vex_a64_str_x(b, 31u, 9u, 40u);
+                    vex_a64_ldr_x(b, 10u, 31u, 48u);
+                    vex_a64_str_x(b, 10u, 9u, 48u);
+                    vex_a64_mov_imm64(b, 10u, 268435456ULL);
+                    vex_a64_str_x(b, 10u, 9u, 56u);
+                    vex_a64_mov_reg(b, 0u, 9u);
+                    vex_a64_add_sp(b, 64u, 16u);
+                    vex_a64_patch_b(b, paDone, vex_a64_pos(b));
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Paged") && vex_cstr_eq(mN, "_writeSlice") && nArgs >= 2u) {
+                    u32 memcpySym = vex_m_intern_ext_sym(mc, "memcpy");
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    u32 wsNull = vex_a64_pos(b);
+                    vex_a64_cbz(b, 9u, 0);
+                    vex_a64_ldr_x_off(b, 10u, 31u, st.argSlotsOff + 16u, 17u);
+                    vex_a64_ldr_x_off(b, 11u, 31u, st.argSlotsOff + 24u, 17u);
+                    vex_a64_ldr_x(b, 12u, 9u, 48u);
+                    vex_a64_mul(b, 13u, 11u, 12u);
+                    vex_a64_sub_sp(b, 48u, 16u);
+                    vex_a64_str_x(b, 9u, 31u, 0u);
+                    vex_a64_str_x(b, 10u, 31u, 8u);
+                    vex_a64_str_x(b, 11u, 31u, 16u);
+                    vex_a64_str_x(b, 13u, 31u, 24u);
+                    vex_m_emit_paged_ensure(mc, b);
+                    vex_a64_ldr_x(b, 9u, 31u, 0u);
+                    vex_a64_ldr_x(b, 0u, 9u, 16u);
+                    vex_a64_ldr_x(b, 1u, 31u, 8u);
+                    vex_a64_ldr_x(b, 2u, 31u, 24u);
+                    u32 wsZero = vex_a64_pos(b);
+                    vex_a64_cbz(b, 2u, 0);
+                    vex_m_emit_bl_extern(mc, b, memcpySym);
+                    vex_a64_patch_cbz(b, wsZero, vex_a64_pos(b));
+                    vex_a64_ldr_x(b, 9u, 31u, 0u);
+                    vex_a64_ldr_x(b, 11u, 31u, 16u);
+                    vex_a64_ldr_x(b, 13u, 31u, 24u);
+                    vex_a64_str_x(b, 13u, 9u, 32u);
+                    vex_a64_str_x(b, 11u, 9u, 40u);
+                    vex_a64_add_sp(b, 48u, 16u);
+                    vex_a64_patch_cbz(b, wsNull, vex_a64_pos(b));
+                } else if (vex_cstr_eq(objN, "Paged") && vex_cstr_eq(mN, "append") && nArgs >= 2u) {
+                    u32 memcpySym = vex_m_intern_ext_sym(mc, "memcpy");
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    u32 apNull = vex_a64_pos(b);
+                    vex_a64_cbz(b, 9u, 0);
+                    vex_a64_ldr_x(b, 0u, 9u, 40u);
+                    vex_a64_ldr_x_off(b, 10u, 31u, st.argSlotsOff + 16u, 17u);
+                    vex_a64_ldr_x_off(b, 11u, 31u, st.argSlotsOff + 24u, 17u);
+                    u32 apZero = vex_a64_pos(b);
+                    vex_a64_cbz(b, 11u, 0);
+                    vex_a64_ldr_x(b, 12u, 9u, 48u);
+                    vex_a64_mul(b, 14u, 11u, 12u);
+                    vex_a64_ldr_x(b, 15u, 9u, 32u);
+                    vex_a64_add_reg(b, 13u, 15u, 14u);
+                    vex_a64_sub_sp(b, 64u, 16u);
+                    vex_a64_str_x(b, 9u, 31u, 0u);
+                    vex_a64_str_x(b, 10u, 31u, 8u);
+                    vex_a64_str_x(b, 11u, 31u, 16u);
+                    vex_a64_str_x(b, 14u, 31u, 24u);
+                    vex_a64_str_x(b, 15u, 31u, 48u);
+                    vex_a64_str_x(b, 0u, 31u, 56u);
+                    vex_m_emit_paged_ensure(mc, b);
+                    vex_a64_ldr_x(b, 9u, 31u, 0u);
+                    vex_a64_ldr_x(b, 0u, 9u, 16u);
+                    vex_a64_ldr_x(b, 15u, 31u, 48u);
+                    vex_a64_add_reg(b, 0u, 0u, 15u);
+                    vex_a64_ldr_x(b, 1u, 31u, 8u);
+                    vex_a64_ldr_x(b, 2u, 31u, 24u);
+                    vex_m_emit_bl_extern(mc, b, memcpySym);
+                    vex_a64_ldr_x(b, 9u, 31u, 0u);
+                    vex_a64_ldr_x(b, 15u, 31u, 48u);
+                    vex_a64_ldr_x(b, 14u, 31u, 24u);
+                    vex_a64_add_reg(b, 15u, 15u, 14u);
+                    vex_a64_str_x(b, 15u, 9u, 32u);
+                    vex_a64_ldr_x(b, 0u, 31u, 56u);
+                    vex_a64_ldr_x(b, 11u, 31u, 16u);
+                    vex_a64_add_reg(b, 11u, 0u, 11u);
+                    vex_a64_str_x(b, 11u, 9u, 40u);
+                    vex_a64_add_sp(b, 64u, 16u);
+                    vex_a64_patch_cbz(b, apNull, vex_a64_pos(b));
+                    vex_a64_patch_cbz(b, apZero, vex_a64_pos(b));
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Paged") && vex_cstr_eq(mN, "_readSlice") && nArgs >= 1u) {
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    vex_a64_movz(b, 1u, 0u, 0u);
+                    u32 rsNull = vex_a64_pos(b);
+                    vex_a64_cbz(b, 9u, 0);
+                    vex_a64_ldr_x(b, 0u, 9u, 16u);
+                    vex_a64_ldr_x(b, 1u, 9u, 40u);
+                    vex_a64_patch_cbz(b, rsNull, vex_a64_pos(b));
+                    if (dst < rc) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "Paged") && vex_cstr_eq(mN, "evict") && nArgs >= 1u) {
+                    u32 msyncSym = vex_m_intern_ext_sym(mc, "msync");
+                    u32 madvSym = vex_m_intern_ext_sym(mc, "madvise");
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    u32 evNull = vex_a64_pos(b);
+                    vex_a64_cbz(b, 9u, 0);
+                    vex_a64_sub_sp(b, 16u, 16u);
+                    vex_a64_str_x(b, 9u, 31u, 0u);
+                    vex_a64_ldr_x(b, 0u, 9u, 16u);
+                    vex_a64_ldr_x(b, 1u, 9u, 24u);
+                    vex_a64_movz(b, 2u, 18u, 0u);
+                    vex_m_emit_bl_extern(mc, b, msyncSym);
+                    vex_a64_ldr_x(b, 9u, 31u, 0u);
+                    vex_a64_ldr_x(b, 0u, 9u, 16u);
+                    vex_a64_ldr_x(b, 1u, 9u, 24u);
+                    vex_a64_movz(b, 2u, 4u, 0u);
+                    vex_m_emit_bl_extern(mc, b, madvSym);
+                    vex_a64_add_sp(b, 16u, 16u);
+                    vex_a64_patch_cbz(b, evNull, vex_a64_pos(b));
+                } else if (vex_cstr_eq(objN, "Paged") && vex_cstr_eq(mN, "sync") && nArgs >= 1u) {
+                    u32 msyncSym = vex_m_intern_ext_sym(mc, "msync");
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    u32 syNull = vex_a64_pos(b);
+                    vex_a64_cbz(b, 9u, 0);
+                    vex_a64_ldr_x(b, 0u, 9u, 16u);
+                    vex_a64_ldr_x(b, 1u, 9u, 24u);
+                    vex_a64_movz(b, 2u, 16u, 0u);
+                    vex_m_emit_bl_extern(mc, b, msyncSym);
+                    vex_a64_patch_cbz(b, syNull, vex_a64_pos(b));
+                } else if (vex_cstr_eq(objN, "Paged") && vex_cstr_eq(mN, "isAlive") && nArgs >= 1u) {
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    u32 alNull = vex_a64_pos(b);
+                    vex_a64_cbz(b, 9u, 0);
+                    vex_a64_ldr_x(b, 10u, 9u, 0u);
+                    u32 alNoMagic = vex_a64_pos(b);
+                    vex_a64_cbz(b, 10u, 0);
+                    vex_a64_ldr_x(b, 10u, 9u, 16u);
+                    u32 alNoMap = vex_a64_pos(b);
+                    vex_a64_cbz(b, 10u, 0);
+                    vex_a64_movz(b, 0u, 1u, 0u);
+                    vex_a64_patch_cbz(b, alNull, vex_a64_pos(b));
+                    vex_a64_patch_cbz(b, alNoMagic, vex_a64_pos(b));
+                    vex_a64_patch_cbz(b, alNoMap, vex_a64_pos(b));
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Paged") && vex_cstr_eq(mN, "byteSize") && nArgs >= 1u) {
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    u32 bsNull = vex_a64_pos(b);
+                    vex_a64_cbz(b, 9u, 0);
+                    vex_a64_ldr_x(b, 0u, 9u, 32u);
+                    vex_a64_patch_cbz(b, bsNull, vex_a64_pos(b));
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Paged") && vex_cstr_eq(mN, "clearCache")) {
+                    u32 munmapSym = vex_m_intern_ext_sym(mc, "munmap");
+                    u32 closeSym = vex_m_intern_ext_sym(mc, "close");
+                    vex_a64_sub_sp(b, 16u, 16u);
+                    u32 ccLoop = vex_a64_pos(b);
+                    vex_m_emit_adrp_data(mc, b, 10u, 112u);
+                    vex_a64_ldr_x(b, 11u, 10u, 0u);
+                    u32 ccDone = vex_a64_pos(b);
+                    vex_a64_cbz(b, 11u, 0);
+                    vex_a64_sub_imm(b, 11u, 11u, 1u);
+                    vex_a64_str_x(b, 11u, 10u, 0u);
+                    vex_a64_lsl_imm(b, 12u, 11u, 3u);
+                    vex_a64_add_imm(b, 13u, 10u, 8u);
+                    vex_a64_add_reg(b, 13u, 13u, 12u);
+                    vex_a64_ldr_x(b, 9u, 13u, 0u);
+                    vex_a64_str_x(b, 31u, 13u, 0u);
+                    vex_a64_cbz(b, 9u, (i32) ccLoop - (i32) vex_a64_pos(b));
+                    vex_a64_str_x(b, 9u, 31u, 0u);
+                    vex_a64_ldr_x(b, 0u, 9u, 16u);
+                    vex_a64_ldr_x(b, 1u, 9u, 56u);
+                    u32 ccNoMap = vex_a64_pos(b);
+                    vex_a64_cbz(b, 0u, 0);
+                    vex_m_emit_bl_extern(mc, b, munmapSym);
+                    vex_a64_patch_cbz(b, ccNoMap, vex_a64_pos(b));
+                    vex_a64_ldr_x(b, 9u, 31u, 0u);
+                    vex_a64_ldr_x(b, 0u, 9u, 8u);
+                    vex_a64_cmp_imm(b, 0u, 0u);
+                    u32 ccNoFd = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_LT, 0);
+                    vex_m_emit_bl_extern(mc, b, closeSym);
+                    vex_a64_patch_bcond(b, ccNoFd, vex_a64_pos(b));
+                    vex_a64_ldr_x(b, 0u, 31u, 0u);
+                    vex_a64_str_x(b, 31u, 0u, 0u);
+                    vex_a64_str_x(b, 31u, 0u, 16u);
+                    vex_m_emit_bl_stub(mc, b, 3u);
+                    vex_a64_b(b, (i32) ccLoop - (i32) vex_a64_pos(b));
+                    vex_a64_patch_cbz(b, ccDone, vex_a64_pos(b));
+                    vex_a64_add_sp(b, 16u, 16u);
+                } else if (vex_cstr_eq(objN, "String") && vex_cstr_eq(mN, "buffer") && nArgs >= 1u) {
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    vex_a64_movz(b, 1u, 0u, 0u);
+                    vex_a64_ldr_x_off(b, 2u, 31u, st.argSlotsOff, 17u);
+                    vex_m_emit_bl_stub(mc, b, 17u);
+                    if (dst < rc) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "String") && vex_cstr_eq(mN, "reserve") && nArgs >= 2u) {
+                    vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + 8u, 17u);
+                    vex_a64_ldr_x_off(b, 2u, 31u, st.argSlotsOff + 16u, 17u);
+                    vex_m_emit_bl_stub(mc, b, 17u);
+                    if (dst < rc) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "String") && (vex_cstr_eq(mN, "append") || vex_cstr_eq(mN, "appendChars")) && nArgs >= 2u) {
+                    vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + 8u, 17u);
+                    vex_a64_ldr_x_off(b, 2u, 31u, st.argSlotsOff + 16u, 17u);
+                    vex_a64_ldr_x_off(b, 3u, 31u, st.argSlotsOff + 24u, 17u);
+                    vex_m_emit_bl_stub(mc, b, 16u);
+                    if (dst < rc) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "String") && vex_cstr_eq(mN, "appendChar") && nArgs >= 2u) {
+                    vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + 8u, 17u);
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff + 16u, 17u);
+                    vex_a64_sub_sp(b, 16u, 16u);
+                    vex_a64_strb(b, 9u, 31u, 0u);
+                    vex_a64_mov_sp(b, 2u, 31u);
+                    vex_a64_movz(b, 3u, 1u, 0u);
+                    vex_m_emit_bl_stub(mc, b, 16u);
+                    vex_a64_add_sp(b, 16u, 16u);
+                    if (dst < rc) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "String") && (vex_cstr_eq(mN, "appendI64") || vex_cstr_eq(mN, "appendU64")) && nArgs >= 2u) {
+                    u32 fmtStub = vex_cstr_eq(mN, "appendI64") ? 15u : 14u;
+                    vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff + 16u, 17u);
+                    vex_m_emit_bl_stub(mc, b, fmtStub);
+                    vex_a64_mov_reg(b, 2u, 0u);
+                    vex_a64_mov_reg(b, 3u, 1u);
+                    vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + 8u, 17u);
+                    vex_a64_sub_sp(b, 32u, 16u);
+                    vex_a64_str_x(b, 2u, 31u, 0u);
+                    vex_m_emit_bl_stub(mc, b, 16u);
+                    vex_a64_stp_off(b, 0u, 1u, 31u, 16);
+                    vex_a64_ldr_x(b, 0u, 31u, 0u);
+                    vex_m_emit_bl_stub(mc, b, 3u);
+                    vex_a64_ldp_off(b, 0u, 1u, 31u, 16);
+                    vex_a64_add_sp(b, 32u, 16u);
+                    if (dst < rc) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "String") && vex_cstr_eq(mN, "clear") && nArgs >= 1u) {
+                    vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_movz(b, 1u, 0u, 0u);
+                    u32 clNullBr = vex_a64_pos(b);
+                    vex_a64_cbz(b, 0u, 0);
+                    vex_a64_movz(b, 9u, 15u, 0u);
+                    vex_a64_and_reg(b, 9u, 0u, 9u);
+                    u32 clUnalBr = vex_a64_pos(b);
+                    vex_a64_cbnz(b, 9u, 0);
+                    vex_a64_sub_imm(b, 9u, 0u, 16u);
+                    vex_a64_ldr_x(b, 10u, 9u, 0u);
+                    vex_a64_mov_imm64(b, 11u, VEX_STR_BUF_MAGIC);
+                    vex_a64_cmp_reg(b, 10u, 11u);
+                    u32 clNotOwn = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_NE, 0);
+                    vex_a64_strb(b, 31u, 0u, 0u);
+                    u32 clDoneBr = vex_a64_pos(b);
+                    vex_a64_b(b, 0);
+                    vex_a64_patch_cbz(b, clNullBr, vex_a64_pos(b));
+                    vex_a64_patch_cbz(b, clUnalBr, vex_a64_pos(b));
+                    vex_a64_patch_bcond(b, clNotOwn, vex_a64_pos(b));
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    vex_a64_patch_b(b, clDoneBr, vex_a64_pos(b));
+                    if (dst < rc) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "String") && vex_cstr_eq(mN, "splitLine") && nArgs >= 1u) {
+                    vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + 8u, 17u);
+                    vex_m_emit_bl_stub(mc, b, 13u);
+                    if (dst < rc) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "UTF8") && (vex_cstr_eq(mN, "toString") || vex_cstr_eq(mN, "fromString")) && nArgs >= 1u) {
+                    if (dst < rc) {
+                        vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff + 8u, 17u);
+                        vex_a64_add_imm(b, 0u, 0u, 1u);
+                        vex_m_emit_bl_stub(mc, b, 2u);
+                        vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                        vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + 8u, 17u);
+                        vex_a64_movz(b, 10u, 0u, 0u);
+                        u32 cpLoop = vex_a64_pos(b);
+                        vex_a64_cmp_reg(b, 10u, 1u);
+                        u32 cpDone = vex_a64_pos(b);
+                        vex_a64_b_cond(b, VEX_A64_HS, 0);
+                        vex_a64_ldrb_reg(b, 11u, 9u, 10u);
+                        vex_a64_strb_reg(b, 11u, 0u, 10u);
+                        vex_a64_add_imm(b, 10u, 10u, 1u);
+                        vex_a64_b(b, (i32) cpLoop - (i32) vex_a64_pos(b));
+                        vex_a64_patch_bcond(b, cpDone, vex_a64_pos(b));
+                        vex_a64_strb_reg(b, 31u, 0u, 1u);
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "Console") && vex_cstr_eq(mN, "arguments")) {
+                    if (nArgs == 1u && callArgRegs[0] < rc && st.kinds[callArgRegs[0]] == 4u) {
+                        if (dst < rc) {
+                            vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                            vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + 8u, 17u);
+                            vex_m_store_pair_x0_x1(b, &st, dst);
+                        }
+                    } else if (nArgs > 0u) {
+                        vex_a64_mov_imm64(b, 0u, (u64) nArgs * 16u);
+                        vex_m_emit_bl_stub(mc, b, 2u);
+                        vex_a64_mov_reg(b, 9u, 0u);
+                        for (u32 ai = 0u; ai < nArgs; ai++) {
+                            vex_a64_ldr_x_off(b, 10u, 31u, st.argSlotsOff + ai * 16u, 17u);
+                            vex_a64_ldr_x_off(b, 11u, 31u, st.argSlotsOff + ai * 16u + 8u, 17u);
+                            vex_a64_stp_off(b, 10u, 11u, 9u, (i32) (ai * 16u));
+                        }
+                        if (dst < rc) {
+                            vex_m_store_sv(b, &st, st.vregToSvLo[dst], 9u);
+                            vex_a64_mov_imm64(b, 10u, (u64) nArgs);
+                            if (st.vregToSvHi[dst] != 0xFFFFFFFFu) {
+                                vex_m_store_sv(b, &st, st.vregToSvHi[dst], 10u);
+                            }
+                        }
+                    } else if (dst < rc) {
+                        vex_a64_movz(b, 0u, 0u, 0u);
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                        if (st.vregToSvHi[dst] != 0xFFFFFFFFu) {
+                            vex_m_store_sv(b, &st, st.vregToSvHi[dst], 0u);
+                        }
+                    }
+                } else if (vex_cstr_eq(objN, "Console") && vex_cstr_eq(mN, "flush")) {
+                } else if (vex_cstr_eq(objN, "Console") && vex_cstr_eq(mN, "isTty")) {
+                    vex_a64_sub_sp(b, 80u, 16u);
+                    vex_a64_movz(b, 0u, 1u, 0u);
+                    vex_a64_mov_imm64(b, 1u, 0x40487413ULL);
+                    vex_a64_mov_sp(b, 2u, 31u);
+                    vex_a64_movz(b, 16u, 54u, 0u);
+                    vex_a64_svc(b, 0x80u);
+                    vex_a64_cset(b, 0u, VEX_A64_LO);
+                    vex_a64_add_sp(b, 80u, 16u);
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "String") && vex_cstr_eq(mN, "parse")) {
+                    if (nArgs == 0u) {
+                        u32 sidx = vex_m_intern_str(mc, "");
+                        vex_m_emit_adrp_str(mc, b, 0u, sidx);
+                        vex_a64_movz(b, 1u, 0u, 0u);
+                    } else {
+                        u32 a0 = callArgRegs[0];
+                        u8 k0 = (a0 < rc) ? st.kinds[a0] : 1u;
+                        const char * t0 = (a0 < rc && (*m).regTypes) ? vex_m_name(unit, (*m).regTypes[a0].typeIdx) : "";
+                        if (k0 == 2u) {
+                            vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                            vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + 8u, 17u);
+                        } else if (vex_cstr_eq(t0, "bool")) {
+                            vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                            u32 fBr = vex_a64_pos(b);
+                            vex_a64_cbz(b, 9u, 0);
+                            vex_m_emit_adrp_str(mc, b, 0u, (*mc).trueStrIdx);
+                            vex_a64_movz(b, 1u, 4u, 0u);
+                            u32 doneBr = vex_a64_pos(b);
+                            vex_a64_b(b, 0);
+                            vex_a64_patch_cbz(b, fBr, vex_a64_pos(b));
+                            vex_m_emit_adrp_str(mc, b, 0u, (*mc).falseStrIdx);
+                            vex_a64_movz(b, 1u, 5u, 0u);
+                            vex_a64_patch_b(b, doneBr, vex_a64_pos(b));
+                        } else if (k0 == 3u) {
+                            vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                            vex_a64_fmov_d_x(b, 0u, 0u);
+                            vex_a64_fcvtzs_x_d(b, 0u, 0u);
+                            vex_m_emit_bl_stub(mc, b, 15u);
+                        } else if (k0 == 0u) {
+                            vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                            vex_m_emit_bl_stub(mc, b, 15u);
+                        } else {
+                            vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                            vex_m_emit_bl_stub(mc, b, 14u);
+                        }
+                    }
+                    if (dst < rc) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "Object") && vex_cstr_eq(mN, "isNull")) {
+                    if (nArgs == 0u) {
+                        vex_a64_movz(b, 0u, 1u, 0u);
+                    } else {
+                        u32 a0 = callArgRegs[0];
+                        u8 k0 = (a0 < rc) ? st.kinds[a0] : 0u;
+                        vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                        vex_a64_cmp_imm(b, 9u, 0u);
+                        vex_a64_cset(b, 0u, VEX_A64_EQ);
+                        if (k0 == 5u) {
+                            vex_a64_ldr_x_off(b, 10u, 31u, st.argSlotsOff + 8u, 17u);
+                            vex_a64_cmp_imm(b, 10u, 0u);
+                            vex_a64_cset(b, 11u, VEX_A64_EQ);
+                            vex_a64_orr_reg(b, 0u, 0u, 11u);
+                        }
+                    }
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "F64") && (vex_cstr_eq(mN, "toBits") || vex_cstr_eq(mN, "fromBits"))) {
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    if (nArgs >= 1u) {
+                        vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                    }
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "F32") && vex_cstr_eq(mN, "toBits")) {
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    if (nArgs >= 1u) {
+                        vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                        vex_a64_fmov_d_x(b, 0u, 0u);
+                        vex_a64_fcvt_s_d(b, 0u, 0u);
+                        vex_a64_fmov_w_s(b, 0u, 0u);
+                    }
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "F32") && vex_cstr_eq(mN, "fromBits")) {
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    if (nArgs >= 1u) {
+                        vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                        vex_a64_fmov_s_w(b, 0u, 0u);
+                        vex_a64_fcvt_d_s(b, 0u, 0u);
+                        vex_a64_fmov_x_d(b, 0u, 0u);
+                    }
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Array") && vex_cstr_eq(mN, "copy")) {
+                    if (nArgs >= 1u) {
+                        u32 a0 = callArgRegs[0];
+                        bytes esz = vex_m_elem_size_for_reg(unit, m, a0, 0u);
+                        vex_a64_ldr_x_off(b, 10u, 31u, st.argSlotsOff + 8u, 17u);
+                        vex_a64_mov_imm64(b, 11u, (u64) esz);
+                        vex_a64_mul(b, 0u, 10u, 11u);
+                        vex_m_emit_bl_stub(mc, b, 2u);
+                        vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                        vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + 8u, 17u);
+                        vex_a64_mov_imm64(b, 11u, (u64) esz);
+                        vex_a64_mul(b, 11u, 1u, 11u);
+                        vex_a64_movz(b, 12u, 0u, 0u);
+                        u32 cpLoop = vex_a64_pos(b);
+                        vex_a64_cmp_reg(b, 12u, 11u);
+                        u32 cpDone = vex_a64_pos(b);
+                        vex_a64_b_cond(b, VEX_A64_HS, 0);
+                        vex_a64_ldrb_reg(b, 13u, 9u, 12u);
+                        vex_a64_strb_reg(b, 13u, 0u, 12u);
+                        vex_a64_add_imm(b, 12u, 12u, 1u);
+                        vex_a64_b(b, (i32) cpLoop - (i32) vex_a64_pos(b));
+                        vex_a64_patch_bcond(b, cpDone, vex_a64_pos(b));
+                    } else {
+                        vex_a64_movz(b, 0u, 0u, 0u);
+                        vex_a64_movz(b, 1u, 0u, 0u);
+                    }
+                    if (dst < rc) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "Object") && vex_cstr_eq(mN, "requireNotNull")) {
+                    if (nArgs >= 1u) {
+                        u32 a0 = callArgRegs[0];
+                        u8 k0 = (a0 < rc) ? st.kinds[a0] : 0u;
+                        if (k0 == 5u) {
+                            vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff + 8u, 17u);
+                        } else {
+                            vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                        }
+                        u32 okBr = vex_a64_pos(b);
+                        vex_a64_cbnz(b, 9u, 0);
+                        vex_m_emit_bl_stub(mc, b, 10u);
+                        vex_a64_patch_cbz(b, okBr, vex_a64_pos(b));
+                    }
+                } else if (vex_cstr_eq(objN, "Object") && vex_cstr_eq(mN, "isAlive")) {
+                    if (nArgs == 0u) {
+                        vex_a64_movz(b, 0u, 0u, 0u);
+                    } else {
+                        u32 a0 = callArgRegs[0];
+                        u8 k0 = (a0 < rc) ? st.kinds[a0] : 0u;
+                        vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                        vex_a64_cmp_imm(b, 9u, 0u);
+                        vex_a64_cset(b, 0u, VEX_A64_NE);
+                        if (k0 == 5u) {
+                            vex_a64_ldr_x_off(b, 10u, 31u, st.argSlotsOff + 8u, 17u);
+                            vex_a64_cmp_imm(b, 10u, 0u);
+                            vex_a64_cset(b, 11u, VEX_A64_NE);
+                            vex_a64_and_reg(b, 0u, 0u, 11u);
+                        }
+                    }
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Object") && vex_cstr_eq(mN, "id")) {
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    if (nArgs >= 1u) {
+                        vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                    }
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Object") && vex_cstr_eq(mN, "size")) {
+                    vex_a64_movz(b, 0u, 8u, 0u);
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Object") && vex_cstr_eq(mN, "equals")) {
+                    if (nArgs < 2u) {
+                        vex_a64_movz(b, 0u, 0u, 0u);
+                    } else {
+                        u32 a0 = callArgRegs[0];
+                        u8 k0 = (a0 < rc) ? st.kinds[a0] : 0u;
+                        if (k0 == 2u) {
+                            vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                            vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + 8u, 17u);
+                            vex_a64_ldr_x_off(b, 2u, 31u, st.argSlotsOff + 16u, 17u);
+                            vex_a64_ldr_x_off(b, 3u, 31u, st.argSlotsOff + 24u, 17u);
+                            vex_m_emit_bl_stub(mc, b, 1u);
+                        } else if (vex_m_is_pair_kind(k0)) {
+                            vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                            vex_a64_ldr_x_off(b, 10u, 31u, st.argSlotsOff + 16u, 17u);
+                            vex_a64_cmp_reg(b, 9u, 10u);
+                            vex_a64_cset(b, 0u, VEX_A64_EQ);
+                            vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff + 8u, 17u);
+                            vex_a64_ldr_x_off(b, 10u, 31u, st.argSlotsOff + 24u, 17u);
+                            vex_a64_cmp_reg(b, 9u, 10u);
+                            vex_a64_cset(b, 11u, VEX_A64_EQ);
+                            vex_a64_and_reg(b, 0u, 0u, 11u);
+                        } else {
+                            vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                            vex_a64_ldr_x_off(b, 10u, 31u, st.argSlotsOff + 16u, 17u);
+                            vex_a64_cmp_reg(b, 9u, 10u);
+                            vex_a64_cset(b, 0u, VEX_A64_EQ);
+                        }
+                    }
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Object") && vex_cstr_eq(mN, "hash")) {
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    if (nArgs >= 1u) {
+                        u32 a0 = callArgRegs[0];
+                        u8 k0 = (a0 < rc) ? st.kinds[a0] : 0u;
+                        if (k0 == 2u) {
+                            vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                            vex_a64_ldr_x_off(b, 10u, 31u, st.argSlotsOff + 8u, 17u);
+                            vex_a64_mov_imm64(b, 0u, 14695981039346656037ULL);
+                            vex_a64_mov_imm64(b, 13u, 1099511628211ULL);
+                            u32 nullStrBr = vex_a64_pos(b);
+                            vex_a64_cbz(b, 9u, 0);
+                            vex_a64_movz(b, 11u, 0u, 0u);
+                            u32 hLoop = vex_a64_pos(b);
+                            vex_a64_cmp_reg(b, 11u, 10u);
+                            u32 hDone = vex_a64_pos(b);
+                            vex_a64_b_cond(b, VEX_A64_HS, 0);
+                            vex_a64_ldrb_reg(b, 12u, 9u, 11u);
+                            vex_a64_eor_reg(b, 0u, 0u, 12u);
+                            vex_a64_mul(b, 0u, 0u, 13u);
+                            vex_a64_add_imm(b, 11u, 11u, 1u);
+                            vex_a64_b(b, (i32) hLoop - (i32) vex_a64_pos(b));
+                            u32 hEnd = vex_a64_pos(b);
+                            vex_a64_patch_cbz(b, nullStrBr, hEnd);
+                            vex_a64_patch_bcond(b, hDone, hEnd);
+                        } else {
+                            vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff, 17u);
+                            if (vex_m_is_pair_kind(k0)) {
+                                vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff + 8u, 17u);
+                                vex_a64_mov_imm64(b, 10u, 0x9e3779b97f4a7c15ULL);
+                                vex_a64_mul(b, 9u, 9u, 10u);
+                                vex_a64_eor_reg(b, 0u, 0u, 9u);
+                            }
+                            vex_a64_lsr_imm(b, 9u, 0u, 33u);
+                            vex_a64_eor_reg(b, 0u, 0u, 9u);
+                            vex_a64_mov_imm64(b, 10u, 0xff51afd7ed558ccdULL);
+                            vex_a64_mul(b, 0u, 0u, 10u);
+                            vex_a64_lsr_imm(b, 9u, 0u, 33u);
+                            vex_a64_eor_reg(b, 0u, 0u, 9u);
+                        }
+                    }
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Class") && vex_cstr_eq(mN, "of")) {
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    vex_a64_movz(b, 1u, 0u, 0u);
+                    if (nArgs >= 1u) {
+                        vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                        vex_a64_cmp_imm(b, 9u, 0u);
+                        vex_a64_cset(b, 0u, VEX_A64_NE);
+                    }
+                    if (dst < rc) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "Math") &&
+                           (vex_cstr_eq(mN, "sin") || vex_cstr_eq(mN, "cos") || vex_cstr_eq(mN, "tan") ||
+                            vex_cstr_eq(mN, "tanh") || vex_cstr_eq(mN, "asin") || vex_cstr_eq(mN, "acos") ||
+                            vex_cstr_eq(mN, "atan") || vex_cstr_eq(mN, "sqrt") || vex_cstr_eq(mN, "exp") ||
+                            vex_cstr_eq(mN, "log") || vex_cstr_eq(mN, "log2") || vex_cstr_eq(mN, "log10") ||
+                            vex_cstr_eq(mN, "abs") || vex_cstr_eq(mN, "floor") || vex_cstr_eq(mN, "ceil") ||
+                            vex_cstr_eq(mN, "round") || vex_cstr_eq(mN, "trunc") || vex_cstr_eq(mN, "cbrt") ||
+                            vex_cstr_eq(mN, "pow") || vex_cstr_eq(mN, "atan2") || vex_cstr_eq(mN, "fmod") ||
+                            vex_cstr_eq(mN, "hypot") || vex_cstr_eq(mN, "min") || vex_cstr_eq(mN, "max"))) {
+                    const char * libmName = mN;
+                    if (vex_cstr_eq(mN, "abs")) {
+                        libmName = "fabs";
+                    } else if (vex_cstr_eq(mN, "min")) {
+                        libmName = "fmin";
+                    } else if (vex_cstr_eq(mN, "max")) {
+                        libmName = "fmax";
+                    }
+                    bool isBinary = vex_cstr_eq(mN, "pow") || vex_cstr_eq(mN, "atan2") ||
+                                    vex_cstr_eq(mN, "fmod") || vex_cstr_eq(mN, "hypot") ||
+                                    vex_cstr_eq(mN, "min") || vex_cstr_eq(mN, "max");
+                    u32 symIdx = vex_m_intern_ext_sym(mc, libmName);
+                    if (nArgs >= 1u) {
+                        vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                        vex_a64_fmov_d_x(b, 0u, 9u);
+                    } else {
+                        vex_a64_movz(b, 9u, 0u, 0u);
+                        vex_a64_fmov_d_x(b, 0u, 9u);
+                    }
+                    if (isBinary) {
+                        if (nArgs >= 2u) {
+                            vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff + 16u, 17u);
+                            vex_a64_fmov_d_x(b, 1u, 9u);
+                        } else {
+                            vex_a64_movz(b, 9u, 0u, 0u);
+                            vex_a64_fmov_d_x(b, 1u, 9u);
+                        }
+                    }
+                    vex_m_emit_bl_extern(mc, b, symIdx);
+                    vex_a64_fmov_x_d(b, 0u, 0u);
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Math") && vex_cstr_eq(mN, "clamp") && nArgs >= 3u) {
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_fmov_d_x(b, 0u, 9u);
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff + 16u, 17u);
+                    vex_a64_fmov_d_x(b, 1u, 9u);
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff + 32u, 17u);
+                    vex_a64_fmov_d_x(b, 2u, 9u);
+                    vex_a64_fcmp_d(b, 0u, 1u);
+                    u32 geLo = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_GE, 0);
+                    vex_a64_fmov_d_d(b, 0u, 1u);
+                    vex_a64_patch_bcond(b, geLo, vex_a64_pos(b));
+                    vex_a64_fcmp_d(b, 0u, 2u);
+                    u32 leHi = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_LE, 0);
+                    vex_a64_fmov_d_d(b, 0u, 2u);
+                    vex_a64_patch_bcond(b, leHi, vex_a64_pos(b));
+                    vex_a64_fmov_x_d(b, 0u, 0u);
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Math") && vex_cstr_eq(mN, "lerp") && nArgs >= 3u) {
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_fmov_d_x(b, 0u, 9u);
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff + 16u, 17u);
+                    vex_a64_fmov_d_x(b, 1u, 9u);
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff + 32u, 17u);
+                    vex_a64_fmov_d_x(b, 2u, 9u);
+                    vex_a64_fsub_d(b, 1u, 1u, 0u);
+                    vex_a64_fmul_d(b, 1u, 1u, 2u);
+                    vex_a64_fadd_d(b, 0u, 0u, 1u);
+                    vex_a64_fmov_x_d(b, 0u, 0u);
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Math") && vex_cstr_eq(mN, "roundi") && nArgs >= 1u) {
+                    u32 symIdx = vex_m_intern_ext_sym(mc, "llround");
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_fmov_d_x(b, 0u, 9u);
+                    vex_m_emit_bl_extern(mc, b, symIdx);
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Math") && vex_cstr_eq(mN, "sign") && nArgs >= 1u) {
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_fmov_d_x(b, 0u, 9u);
+                    vex_a64_movz(b, 10u, 0u, 0u);
+                    vex_a64_fmov_d_x(b, 1u, 10u);
+                    vex_a64_fcmp_d(b, 0u, 1u);
+                    u32 notPos = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_LE, 0);
+                    vex_a64_mov_imm64(b, 0u, 0x3FF0000000000000ULL);
+                    u32 donePos = vex_a64_pos(b);
+                    vex_a64_b(b, 0);
+                    vex_a64_patch_bcond(b, notPos, vex_a64_pos(b));
+                    u32 notNeg = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_GE, 0);
+                    vex_a64_mov_imm64(b, 0u, 0xBFF0000000000000ULL);
+                    u32 doneNeg = vex_a64_pos(b);
+                    vex_a64_b(b, 0);
+                    vex_a64_patch_bcond(b, notNeg, vex_a64_pos(b));
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    u32 signEnd = vex_a64_pos(b);
+                    vex_a64_patch_b(b, donePos, signEnd);
+                    vex_a64_patch_b(b, doneNeg, signEnd);
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "UTF8") &&
+                           (vex_cstr_eq(mN, "isAlpha") || vex_cstr_eq(mN, "isDigit") ||
+                            vex_cstr_eq(mN, "isHex") || vex_cstr_eq(mN, "isSpace") ||
+                            vex_cstr_eq(mN, "isIdentStart") || vex_cstr_eq(mN, "isIdentPart"))) {
+                    vex_a64_movz(b, 9u, 0u, 0u);
+                    if (nArgs >= 1u) {
+                        vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                        vex_a64_movz(b, 10u, 0xFFu, 0u);
+                        vex_a64_and_reg(b, 9u, 9u, 10u);
+                    }
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    if (vex_cstr_eq(mN, "isAlpha") || vex_cstr_eq(mN, "isIdentStart") ||
+                        vex_cstr_eq(mN, "isIdentPart")) {
+                        vex_a64_sub_imm(b, 10u, 9u, (u32) 'a');
+                        vex_a64_cmp_imm(b, 10u, 25u);
+                        vex_a64_cset(b, 11u, VEX_A64_LS);
+                        vex_a64_orr_reg(b, 0u, 0u, 11u);
+                        vex_a64_sub_imm(b, 10u, 9u, (u32) 'A');
+                        vex_a64_cmp_imm(b, 10u, 25u);
+                        vex_a64_cset(b, 11u, VEX_A64_LS);
+                        vex_a64_orr_reg(b, 0u, 0u, 11u);
+                    }
+                    if (vex_cstr_eq(mN, "isDigit") || vex_cstr_eq(mN, "isHex") ||
+                        vex_cstr_eq(mN, "isIdentPart")) {
+                        vex_a64_sub_imm(b, 10u, 9u, (u32) '0');
+                        vex_a64_cmp_imm(b, 10u, 9u);
+                        vex_a64_cset(b, 11u, VEX_A64_LS);
+                        vex_a64_orr_reg(b, 0u, 0u, 11u);
+                    }
+                    if (vex_cstr_eq(mN, "isHex")) {
+                        vex_a64_sub_imm(b, 10u, 9u, (u32) 'a');
+                        vex_a64_cmp_imm(b, 10u, 5u);
+                        vex_a64_cset(b, 11u, VEX_A64_LS);
+                        vex_a64_orr_reg(b, 0u, 0u, 11u);
+                        vex_a64_sub_imm(b, 10u, 9u, (u32) 'A');
+                        vex_a64_cmp_imm(b, 10u, 5u);
+                        vex_a64_cset(b, 11u, VEX_A64_LS);
+                        vex_a64_orr_reg(b, 0u, 0u, 11u);
+                    }
+                    if (vex_cstr_eq(mN, "isIdentStart") || vex_cstr_eq(mN, "isIdentPart")) {
+                        vex_a64_cmp_imm(b, 9u, (u32) '_');
+                        vex_a64_cset(b, 11u, VEX_A64_EQ);
+                        vex_a64_orr_reg(b, 0u, 0u, 11u);
+                    }
+                    if (vex_cstr_eq(mN, "isSpace")) {
+                        vex_a64_cmp_imm(b, 9u, (u32) ' ');
+                        vex_a64_cset(b, 11u, VEX_A64_EQ);
+                        vex_a64_orr_reg(b, 0u, 0u, 11u);
+                        vex_a64_cmp_imm(b, 9u, (u32) '\t');
+                        vex_a64_cset(b, 11u, VEX_A64_EQ);
+                        vex_a64_orr_reg(b, 0u, 0u, 11u);
+                        vex_a64_cmp_imm(b, 9u, (u32) '\n');
+                        vex_a64_cset(b, 11u, VEX_A64_EQ);
+                        vex_a64_orr_reg(b, 0u, 0u, 11u);
+                        vex_a64_cmp_imm(b, 9u, (u32) '\r');
+                        vex_a64_cset(b, 11u, VEX_A64_EQ);
+                        vex_a64_orr_reg(b, 0u, 0u, 11u);
+                    }
+                    if (dst < rc) {
                         vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
                     }
                 } else if (vex_cstr_eq(objN, "RawAbi") && vex_cstr_eq(mN, "bufferAddress") && nArgs >= 1u) {
@@ -3744,6 +6245,94 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                     if (dst < rc) {
                         vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
                     }
+                } else if (vex_cstr_eq(objN, "Discrete") && vex_cstr_eq(mN, "cpuLanes")) {
+                    vex_m_emit_adrp_data(mc, b, 9u, 24u);
+                    vex_a64_ldr_x(b, 0u, 9u, 0u);
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
+                } else if (vex_cstr_eq(objN, "Discrete") && vex_cstr_eq(mN, "setCPULanes") && nArgs >= 1u) {
+                    vex_a64_ldr_x_off(b, 10u, 29u, st.argSlotsOff, 17u);
+                    u32 nzBr = vex_a64_pos(b);
+                    vex_a64_cbnz(b, 10u, 0);
+                    vex_a64_movz(b, 10u, 1u, 0u);
+                    vex_a64_patch_cbz(b, nzBr, vex_a64_pos(b));
+                    vex_m_emit_adrp_data(mc, b, 9u, 24u);
+                    vex_a64_str_x(b, 10u, 9u, 0u);
+                } else if (vex_cstr_eq(objN, "Discrete") && vex_cstr_eq(mN, "run") && nArgs >= 2u) {
+                    bool hasRetSlice = (dst < rc && st.kinds[dst] == 4u && st.vregToSvHi[dst] != 0xFFFFFFFFu);
+                    bytes esz = hasRetSlice ? vex_m_elem_size_for_reg(unit, m, dst, 0u) : 8u;
+                    vex_a64_stp_pre(b, 19u, 20u, 31u, -48);
+                    vex_a64_stp_off(b, 21u, 22u, 31u, 16);
+                    vex_a64_stp_off(b, 23u, 24u, 31u, 32);
+                    vex_a64_ldr_x_off(b, 19u, 29u, st.argSlotsOff, 17u);
+                    vex_a64_ldr_x_off(b, 20u, 29u, st.argSlotsOff + 16u, 17u);
+                    vex_a64_movz(b, 21u, 0u, 0u);
+                    if (hasRetSlice) {
+                        vex_a64_mov_imm64(b, 1u, (u64) esz);
+                        vex_a64_mul(b, 0u, 20u, 1u);
+                        vex_m_emit_bl_stub(mc, b, 2u);
+                        vex_a64_mov_reg(b, 21u, 0u);
+                    }
+                    vex_a64_movz(b, 22u, 0u, 0u);
+                    u32 dLoopTop = vex_a64_pos(b);
+                    vex_a64_cmp_reg(b, 22u, 20u);
+                    u32 dLoopDone = vex_a64_pos(b);
+                    vex_a64_b_cond(b, VEX_A64_HS, 0);
+                    vex_a64_mov_reg(b, 0u, 22u);
+                    u32 dArgGpr = 1u;
+                    for (u32 ai = 2u; ai < nArgs; ai++) {
+                        u32 ar = callArgRegs[ai];
+                        bool isPair = (ar < rc && vex_m_is_pair_kind(st.kinds[ar]));
+                        if (isPair) {
+                            if (dArgGpr + 1u < 8u) {
+                                vex_a64_ldr_x_off(b, dArgGpr, 29u, st.argSlotsOff + ai * 16u, 17u);
+                                vex_a64_ldr_x_off(b, dArgGpr + 1u, 29u, st.argSlotsOff + ai * 16u + 8u, 17u);
+                                dArgGpr = dArgGpr + 2u;
+                            }
+                        } else if (dArgGpr < 8u) {
+                            vex_a64_ldr_x_off(b, dArgGpr, 29u, st.argSlotsOff + ai * 16u, 17u);
+                            dArgGpr = dArgGpr + 1u;
+                        }
+                    }
+                    u32 dNullFn = vex_a64_pos(b);
+                    vex_a64_cbz(b, 19u, 0);
+                    vex_a64_blr(b, 19u);
+                    vex_a64_patch_cbz(b, dNullFn, vex_a64_pos(b));
+                    if (hasRetSlice) {
+                        if (esz == 16u) {
+                            vex_a64_lsl_imm(b, 16u, 22u, 4u);
+                            vex_a64_add_reg(b, 16u, 21u, 16u);
+                            vex_a64_stp_off(b, 0u, 1u, 16u, 0);
+                        } else if (esz == 1u) {
+                            vex_a64_strb_reg(b, 0u, 21u, 22u);
+                        } else if (esz == 2u) {
+                            vex_a64_strh_reg_lsl1(b, 0u, 21u, 22u);
+                        } else if (esz == 4u) {
+                            const char * et = (*m).regTypes ? vex_m_name(unit, (*m).regTypes[dst].elemTypeIdx) : "";
+                            if (vex_cstr_eq(et, "f32")) {
+                                vex_a64_fmov_d_x(b, 0u, 0u);
+                                vex_a64_fcvt_s_d(b, 0u, 0u);
+                                vex_a64_fmov_w_s(b, 16u, 0u);
+                                vex_a64_str_w_reg_lsl2(b, 16u, 21u, 22u);
+                            } else {
+                                vex_a64_str_w_reg_lsl2(b, 0u, 21u, 22u);
+                            }
+                        } else {
+                            vex_a64_str_x_reg_lsl3(b, 0u, 21u, 22u);
+                        }
+                    }
+                    vex_a64_add_imm(b, 22u, 22u, 1u);
+                    vex_a64_b(b, (i32) dLoopTop - (i32) vex_a64_pos(b));
+                    vex_a64_patch_bcond(b, dLoopDone, vex_a64_pos(b));
+                    vex_a64_mov_reg(b, 0u, 21u);
+                    vex_a64_mov_reg(b, 1u, 20u);
+                    vex_a64_ldp_off(b, 21u, 22u, 31u, 16);
+                    vex_a64_ldp_off(b, 23u, 24u, 31u, 32);
+                    vex_a64_ldp_post(b, 19u, 20u, 31u, 48);
+                    if (hasRetSlice) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
                 } else {
                     fprintf(stderr, "error: [vex-macho]: builtin '%s.%s' requires full runtime; run with vexrun\n", objN, mN);
                     (*mc).failed = true;
@@ -3757,17 +6346,35 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                 u32 rawArgs = c > 0u ? (u32) c : (u32) d;
                 u32 nArgs = rawArgs <= callArgCount ? rawArgs : callArgCount;
                 const char * extN = vex_m_name(unit, a);
+                bool isVexAbi = (extN[0] == 'v' && extN[1] == 'e' && extN[2] == 'x' && extN[3] == '_');
+                u32 fixedVariadic = 0xFFFFFFFFu;
+                if (!isVexAbi) {
+                    if (vex_cstr_eq(extN, "open") || vex_cstr_eq(extN, "fcntl") || vex_cstr_eq(extN, "ioctl")) {
+                        fixedVariadic = 2u;
+                    } else if (vex_cstr_eq(extN, "openat")) {
+                        fixedVariadic = 3u;
+                    }
+                }
                 u32 symIdx = vex_m_intern_ext_sym(mc, extN);
                 u32 cntGpr = 0u;
                 u32 cntFpr = 0u;
                 u32 extStackBytes = 0u;
                 for (u32 ai = 0u; ai < nArgs; ai++) {
                     u32 ar = callArgRegs[ai];
-                    if (ar < rc && st.kinds[ar] == 3u) {
+                    if (ai >= fixedVariadic) {
+                        extStackBytes = extStackBytes + 8u;
+                    } else if (ar < rc && st.kinds[ar] == 3u) {
                         if (cntFpr < 8u) {
                             cntFpr = cntFpr + 1u;
                         } else {
                             extStackBytes = extStackBytes + 8u;
+                        }
+                    } else if (isVexAbi && ar < rc && (st.kinds[ar] == 2u || st.kinds[ar] == 4u)) {
+                        if (cntGpr + 1u < 8u) {
+                            cntGpr = cntGpr + 2u;
+                        } else {
+                            cntGpr = 8u;
+                            extStackBytes = extStackBytes + 16u;
                         }
                     } else {
                         if (cntGpr < 8u) {
@@ -3786,7 +6393,15 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                 u32 extStackOff = 0u;
                 for (u32 ai = 0u; ai < nArgs; ai++) {
                     u32 ar = callArgRegs[ai];
-                    if (ar < rc && st.kinds[ar] == 3u) {
+                    if (ai >= fixedVariadic) {
+                        if (ar < rc && st.kinds[ar] == 5u) {
+                            vex_a64_ldr_x_off(b, 16u, 29u, st.argSlotsOff + ai * 16u + 8u, 17u);
+                        } else {
+                            vex_a64_ldr_x_off(b, 16u, 29u, st.argSlotsOff + ai * 16u, 17u);
+                        }
+                        vex_a64_str_x_off(b, 16u, 31u, extStackOff, 17u);
+                        extStackOff = extStackOff + 8u;
+                    } else if (ar < rc && st.kinds[ar] == 3u) {
                         if (fprIdx < 8u) {
                             vex_a64_ldr_x_off(b, 9u, 29u, st.argSlotsOff + ai * 16u, 17u);
                             vex_a64_fmov_d_x(b, fprIdx, 9u);
@@ -3799,6 +6414,19 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                             vex_a64_ldr_x_off(b, 16u, 29u, st.argSlotsOff + ai * 16u, 17u);
                             vex_a64_str_x_off(b, 16u, 31u, extStackOff, 17u);
                             extStackOff = extStackOff + 8u;
+                        }
+                    } else if (isVexAbi && ar < rc && (st.kinds[ar] == 2u || st.kinds[ar] == 4u)) {
+                        if (gprIdx + 1u < 8u) {
+                            vex_a64_ldr_x_off(b, gprIdx, 29u, st.argSlotsOff + ai * 16u, 17u);
+                            vex_a64_ldr_x_off(b, gprIdx + 1u, 29u, st.argSlotsOff + ai * 16u + 8u, 17u);
+                            gprIdx = gprIdx + 2u;
+                        } else {
+                            gprIdx = 8u;
+                            vex_a64_ldr_x_off(b, 16u, 29u, st.argSlotsOff + ai * 16u, 17u);
+                            vex_a64_str_x_off(b, 16u, 31u, extStackOff, 17u);
+                            vex_a64_ldr_x_off(b, 16u, 29u, st.argSlotsOff + ai * 16u + 8u, 17u);
+                            vex_a64_str_x_off(b, 16u, 31u, extStackOff + 8u, 17u);
+                            extStackOff = extStackOff + 16u;
                         }
                     } else if (ar < rc && st.kinds[ar] == 5u) {
                         if (gprIdx < 8u) {
@@ -3825,32 +6453,36 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                     vex_a64_add_sp(b, extStackBytes, 16u);
                 }
                 if (dst < rc) {
-                    if (st.kinds[dst] == 3u) {
-                        if ((*m).regTypes &&
-                            vex_cstr_eq(vex_m_name(unit, (*m).regTypes[dst].typeIdx), "f32")) {
-                            vex_a64_fcvt_d_s(b, 0u, 0u);
+                    if (isVexAbi && (st.kinds[dst] == 2u || st.kinds[dst] == 4u)) {
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    } else {
+                        if (st.kinds[dst] == 3u) {
+                            if ((*m).regTypes &&
+                                vex_cstr_eq(vex_m_name(unit, (*m).regTypes[dst].typeIdx), "f32")) {
+                                vex_a64_fcvt_d_s(b, 0u, 0u);
+                            }
+                            vex_a64_fmov_x_d(b, 0u, 0u);
+                        } else if ((*m).regTypes) {
+                            const char * rt = vex_m_name(unit, (*m).regTypes[dst].typeIdx);
+                            if (vex_cstr_eq(rt, "i32")) {
+                                vex_a64_sxtw(b, 0u, 0u);
+                            } else if (vex_cstr_eq(rt, "i16")) {
+                                vex_a64_sxth(b, 0u, 0u);
+                            } else if (vex_cstr_eq(rt, "i8")) {
+                                vex_a64_sxtb(b, 0u, 0u);
+                            } else if (vex_cstr_eq(rt, "u32")) {
+                                vex_a64_uxtw(b, 0u, 0u);
+                            } else if (vex_cstr_eq(rt, "u16")) {
+                                vex_a64_uxth(b, 0u, 0u);
+                            } else if (vex_cstr_eq(rt, "u8") || vex_cstr_eq(rt, "utf8")) {
+                                vex_a64_uxtb(b, 0u, 0u);
+                            }
                         }
-                        vex_a64_fmov_x_d(b, 0u, 0u);
-                    } else if ((*m).regTypes) {
-                        const char * rt = vex_m_name(unit, (*m).regTypes[dst].typeIdx);
-                        if (vex_cstr_eq(rt, "i32")) {
-                            vex_a64_sxtw(b, 0u, 0u);
-                        } else if (vex_cstr_eq(rt, "i16")) {
-                            vex_a64_sxth(b, 0u, 0u);
-                        } else if (vex_cstr_eq(rt, "i8")) {
-                            vex_a64_sxtb(b, 0u, 0u);
-                        } else if (vex_cstr_eq(rt, "u32")) {
-                            vex_a64_uxtw(b, 0u, 0u);
-                        } else if (vex_cstr_eq(rt, "u16")) {
-                            vex_a64_uxth(b, 0u, 0u);
-                        } else if (vex_cstr_eq(rt, "u8") || vex_cstr_eq(rt, "utf8")) {
-                            vex_a64_uxtb(b, 0u, 0u);
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                        if (st.kinds[dst] == 2u && st.vregToSvHi[dst] != 0xFFFFFFFFu) {
+                            vex_m_emit_bl_stub(mc, b, 0u);
+                            vex_m_store_sv(b, &st, st.vregToSvHi[dst], 0u);
                         }
-                    }
-                    vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
-                    if (st.kinds[dst] == 2u && st.vregToSvHi[dst] != 0xFFFFFFFFu) {
-                        vex_m_emit_bl_stub(mc, b, 0u);
-                        vex_m_store_sv(b, &st, st.vregToSvHi[dst], 0u);
                     }
                 }
                 callArgCount = 0u;
@@ -3867,7 +6499,7 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
 
             case VEX_OP_BR_IF_FALSE_VAL:
                 if (dst < (*m).labelCount && a < rc) {
-                    u32 ra = vex_m_load_vreg(b, &st, a, 9u);
+                    u32 ra = vex_m_load_truthy(b, &st, a, 9u);
                     u32 idx = vex_a64_pos(b);
                     vex_a64_cbz(b, ra, 0);
                     vex_m_add_patch(&st, idx, dst, 2u, 0u, (u8) ra);
@@ -4007,6 +6639,12 @@ static u32 vex_m_stub_off(const VexMachoStubs *s, u32 id)
         case 9u: return (*s).writeNlOff;
         case 11u: return (*s).writeF64Off;
         case 12u: return (*s).fix64DivOff;
+        case 13u: return (*s).splitLineOff;
+        case 14u: return (*s).u64ToStrOff;
+        case 15u: return (*s).i64ToStrOff;
+        case 16u: return (*s).strAppendOff;
+        case 17u: return (*s).strReserveOff;
+        case 18u: return (*s).strDeconOff;
         default: return (*s).trapOff;
     }
 }
@@ -4107,7 +6745,7 @@ bool vex_macho_emit_vexc_file_ex(const char *vexcPath, const char *outPath,
         }
     }
 
-    u32 mainIdx = vex_m_find_method(&mc, mainUnit, nullptr, "main");
+    u32 mainIdx = vex_m_find_method(&mc, mainUnit, nullptr, "main", 0xFFFFFFFFu);
     if (mainIdx == 0xFFFFFFFFu) {
         fprintf(stderr, "error: [vex-macho]: no 'main' method found in '%s'\n", vexcPath);
         free(mc.unitModVarBase);
@@ -4130,15 +6768,53 @@ bool vex_macho_emit_vexc_file_ex(const char *vexcPath, const char *outPath,
     vex_a64_buf_init(&buf);
 
     mc.stubs.entryOff = vex_a64_pos(&buf);
-    vex_a64_stp_pre(&buf, 29u, 30u, 31u, -16);
+    vex_a64_stp_pre(&buf, 29u, 30u, 31u, -48);
     vex_a64_mov_sp(&buf, 29u, 31u);
+    vex_a64_stp_off(&buf, 19u, 20u, 31u, 16);
+    vex_a64_stp_off(&buf, 21u, 22u, 31u, 32);
+    vex_a64_mov_reg(&buf, 19u, 0u);
+    vex_a64_mov_reg(&buf, 20u, 1u);
     vex_m_emit_adrp_data(&mc, &buf, 9u, 0u);
     vex_m_emit_adrp_bss(&mc, &buf, 10u, 0u);
     vex_a64_mov_imm64(&buf, 11u, VEX_MACHO_ARENA_BSS_SIZE);
     vex_a64_add_reg(&buf, 11u, 10u, 11u);
     vex_a64_stp_off(&buf, 10u, 11u, 9u, 0);
+    vex_a64_movz(&buf, 12u, 4u, 0u);
+    vex_a64_str_x(&buf, 12u, 9u, 24u);
+    if ((*mc.methods[mainIdx]).paramCount >= 1u) {
+        vex_a64_cmp_imm(&buf, 19u, 0u);
+        u32 noArgsBr = vex_a64_pos(&buf);
+        vex_a64_b_cond(&buf, VEX_A64_LE, 0);
+        vex_a64_lsl_imm64(&buf, 0u, 19u, 4u);
+        vex_m_emit_bl_stub(&mc, &buf, 2u);
+        vex_a64_mov_reg(&buf, 21u, 0u);
+        vex_a64_movz(&buf, 22u, 0u, 0u);
+        u32 argLoop = vex_a64_pos(&buf);
+        vex_a64_cmp_reg(&buf, 22u, 19u);
+        u32 argDone = vex_a64_pos(&buf);
+        vex_a64_b_cond(&buf, VEX_A64_HS, 0);
+        vex_a64_ldr_x_reg_lsl3(&buf, 0u, 20u, 22u);
+        vex_m_emit_bl_stub(&mc, &buf, 0u);
+        vex_a64_ldr_x_reg_lsl3(&buf, 9u, 20u, 22u);
+        vex_a64_lsl_imm64(&buf, 10u, 22u, 4u);
+        vex_a64_add_reg(&buf, 10u, 21u, 10u);
+        vex_a64_stp_off(&buf, 9u, 0u, 10u, 0);
+        vex_a64_add_imm(&buf, 22u, 22u, 1u);
+        vex_a64_b(&buf, (i32) argLoop - (i32) vex_a64_pos(&buf));
+        vex_a64_patch_bcond(&buf, argDone, vex_a64_pos(&buf));
+        vex_a64_mov_reg(&buf, 0u, 21u);
+        vex_a64_mov_reg(&buf, 1u, 19u);
+        u32 argsReady = vex_a64_pos(&buf);
+        vex_a64_b(&buf, 0);
+        vex_a64_patch_bcond(&buf, noArgsBr, vex_a64_pos(&buf));
+        vex_a64_movz(&buf, 0u, 0u, 0u);
+        vex_a64_movz(&buf, 1u, 0u, 0u);
+        vex_a64_patch_b(&buf, argsReady, vex_a64_pos(&buf));
+    }
     vex_m_emit_bl_method(&mc, &buf, mainIdx);
-    vex_a64_ldp_post(&buf, 29u, 30u, 31u, 16);
+    vex_a64_ldp_off(&buf, 19u, 20u, 31u, 16);
+    vex_a64_ldp_off(&buf, 21u, 22u, 31u, 32);
+    vex_a64_ldp_post(&buf, 29u, 30u, 31u, 48);
     vex_a64_ret(&buf);
 
     vex_m_emit_stubs(&mc, &buf);
@@ -4208,7 +6884,7 @@ bool vex_macho_emit_vexc_file_ex(const char *vexcPath, const char *outPath,
 
     u64 dataVmAddr = VEX_MACHO_TEXT_VMADDR + textFileSize;
     u32 dataFileOff = textFileSize;
-    u32 dataFileSize = (u32) vex_m_align_up(24u + (u64) totalMv * 16u, VEX_MACHO_PAGE_SIZE);
+    u32 dataFileSize = (u32) vex_m_align_up(VEX_MACHO_DATA_HEADER_BYTES + (u64) totalMv * 16u, VEX_MACHO_PAGE_SIZE);
     u64 bssVmAddr = dataVmAddr + dataFileSize;
     u64 dataVmSize = (u64) dataFileSize + VEX_MACHO_ARENA_BSS_SIZE;
 
@@ -4220,8 +6896,10 @@ bool vex_macho_emit_vexc_file_ex(const char *vexcPath, const char *outPath,
             targetVm = VEX_MACHO_TEXT_VMADDR + cstrStartOff + (*af).targetOff;
         } else if ((*af).targetKind == 1u) {
             targetVm = dataVmAddr + (*af).targetOff;
-        } else {
+        } else if ((*af).targetKind == 2u) {
             targetVm = bssVmAddr + (*af).targetOff;
+        } else {
+            targetVm = VEX_MACHO_TEXT_VMADDR + codeStartOff + (u64) mc.methodOffs[(*af).targetOff] * 4u;
         }
         vex_a64_patch_adrp_add(&buf, (*af).instrIdx, (*af).rd, instrVm, targetVm);
     }
@@ -4363,7 +7041,7 @@ bool vex_macho_emit_vexc_file_ex(const char *vexcPath, const char *outPath,
     for (u32 ui = 0u; ui < mc.unitCount; ui++) {
         const VexVmUnit *u = mc.units[ui];
         for (u32 mi = 0u; mi < (*u).modVarCount; mi++) {
-            u32 mvOff = 24u + (mc.unitModVarBase[ui] + mi) * 16u;
+            u32 mvOff = VEX_MACHO_DATA_HEADER_BYTES + (mc.unitModVarBase[ui] + mi) * 16u;
             vex_wr_u64_le(img + dataFileOff + mvOff, (*u).modVars[mi].initImm);
         }
     }
@@ -4548,7 +7226,7 @@ bool vex_macho_emit_obj_file_ex(const char *vexcPath, const char *outPath,
         }
     }
 
-    u32 mainIdx = vex_m_find_method(&mc, mainUnit, nullptr, "main");
+    u32 mainIdx = vex_m_find_method(&mc, mainUnit, nullptr, "main", 0xFFFFFFFFu);
     if (mainIdx == 0xFFFFFFFFu) {
         fprintf(stderr, "error: [vex-obj]: no 'main' method found in '%s'\n", vexcPath);
         free(mc.unitModVarBase);
@@ -4571,15 +7249,53 @@ bool vex_macho_emit_obj_file_ex(const char *vexcPath, const char *outPath,
     vex_a64_buf_init(&buf);
 
     mc.stubs.entryOff = vex_a64_pos(&buf);
-    vex_a64_stp_pre(&buf, 29u, 30u, 31u, -16);
+    vex_a64_stp_pre(&buf, 29u, 30u, 31u, -48);
     vex_a64_mov_sp(&buf, 29u, 31u);
+    vex_a64_stp_off(&buf, 19u, 20u, 31u, 16);
+    vex_a64_stp_off(&buf, 21u, 22u, 31u, 32);
+    vex_a64_mov_reg(&buf, 19u, 0u);
+    vex_a64_mov_reg(&buf, 20u, 1u);
     vex_m_emit_adrp_data(&mc, &buf, 9u, 0u);
     vex_m_emit_adrp_bss(&mc, &buf, 10u, 0u);
     vex_a64_mov_imm64(&buf, 11u, VEX_MACHO_ARENA_BSS_SIZE);
     vex_a64_add_reg(&buf, 11u, 10u, 11u);
     vex_a64_stp_off(&buf, 10u, 11u, 9u, 0);
+    vex_a64_movz(&buf, 12u, 4u, 0u);
+    vex_a64_str_x(&buf, 12u, 9u, 24u);
+    if ((*mc.methods[mainIdx]).paramCount >= 1u) {
+        vex_a64_cmp_imm(&buf, 19u, 0u);
+        u32 noArgsBr = vex_a64_pos(&buf);
+        vex_a64_b_cond(&buf, VEX_A64_LE, 0);
+        vex_a64_lsl_imm64(&buf, 0u, 19u, 4u);
+        vex_m_emit_bl_stub(&mc, &buf, 2u);
+        vex_a64_mov_reg(&buf, 21u, 0u);
+        vex_a64_movz(&buf, 22u, 0u, 0u);
+        u32 argLoop = vex_a64_pos(&buf);
+        vex_a64_cmp_reg(&buf, 22u, 19u);
+        u32 argDone = vex_a64_pos(&buf);
+        vex_a64_b_cond(&buf, VEX_A64_HS, 0);
+        vex_a64_ldr_x_reg_lsl3(&buf, 0u, 20u, 22u);
+        vex_m_emit_bl_stub(&mc, &buf, 0u);
+        vex_a64_ldr_x_reg_lsl3(&buf, 9u, 20u, 22u);
+        vex_a64_lsl_imm64(&buf, 10u, 22u, 4u);
+        vex_a64_add_reg(&buf, 10u, 21u, 10u);
+        vex_a64_stp_off(&buf, 9u, 0u, 10u, 0);
+        vex_a64_add_imm(&buf, 22u, 22u, 1u);
+        vex_a64_b(&buf, (i32) argLoop - (i32) vex_a64_pos(&buf));
+        vex_a64_patch_bcond(&buf, argDone, vex_a64_pos(&buf));
+        vex_a64_mov_reg(&buf, 0u, 21u);
+        vex_a64_mov_reg(&buf, 1u, 19u);
+        u32 argsReady = vex_a64_pos(&buf);
+        vex_a64_b(&buf, 0);
+        vex_a64_patch_bcond(&buf, noArgsBr, vex_a64_pos(&buf));
+        vex_a64_movz(&buf, 0u, 0u, 0u);
+        vex_a64_movz(&buf, 1u, 0u, 0u);
+        vex_a64_patch_b(&buf, argsReady, vex_a64_pos(&buf));
+    }
     vex_m_emit_bl_method(&mc, &buf, mainIdx);
-    vex_a64_ldp_post(&buf, 29u, 30u, 31u, 16);
+    vex_a64_ldp_off(&buf, 19u, 20u, 31u, 16);
+    vex_a64_ldp_off(&buf, 21u, 22u, 31u, 32);
+    vex_a64_ldp_post(&buf, 29u, 30u, 31u, 48);
     vex_a64_ret(&buf);
 
     vex_m_emit_stubs(&mc, &buf);
@@ -4617,7 +7333,7 @@ bool vex_macho_emit_obj_file_ex(const char *vexcPath, const char *outPath,
     for (u32 pi = 0u; ok && pi < mc.blCount; pi++) {
         u32 idx = mc.bls[pi].instrIdx;
         if (mc.bls[pi].targetKind == 2u) {
-            u32 extSymNum = 4u + mc.bls[pi].targetIdx;
+            u32 extSymNum = 5u + mc.bls[pi].targetIdx;
             relocs[relocCount].address = idx * 4u;
             relocs[relocCount].word = vex_m_pack_reloc(extSymNum, 1u, 2u, 1u, 2u);
             relocCount = relocCount + 1u;
@@ -4632,19 +7348,22 @@ bool vex_macho_emit_obj_file_ex(const char *vexcPath, const char *outPath,
     for (u32 ai = 0u; ok && ai < mc.adrpCount; ai++) {
         VexMachoAdrpFix *af = &mc.adrps[ai];
         u32 symNum = (*af).targetKind;
+        u32 targetOff = ((*af).targetKind == 3u)
+                            ? (mc.methodOffs[(*af).targetOff] * 4u)
+                            : (*af).targetOff;
         u32 adrpOff = (*af).instrIdx * 4u;
         u32 addOff = ((*af).instrIdx + 1u) * 4u;
-        if ((*af).targetOff != 0u) {
+        if (targetOff != 0u) {
             relocs[relocCount].address = adrpOff;
-            relocs[relocCount].word = vex_m_pack_reloc((*af).targetOff, 0u, 2u, 0u, 10u);
+            relocs[relocCount].word = vex_m_pack_reloc(targetOff, 0u, 2u, 0u, 10u);
             relocCount = relocCount + 1u;
         }
         relocs[relocCount].address = adrpOff;
         relocs[relocCount].word = vex_m_pack_reloc(symNum, 1u, 2u, 1u, 3u);
         relocCount = relocCount + 1u;
-        if ((*af).targetOff != 0u) {
+        if (targetOff != 0u) {
             relocs[relocCount].address = addOff;
-            relocs[relocCount].word = vex_m_pack_reloc((*af).targetOff, 0u, 2u, 0u, 10u);
+            relocs[relocCount].word = vex_m_pack_reloc(targetOff, 0u, 2u, 0u, 10u);
             relocCount = relocCount + 1u;
         }
         relocs[relocCount].address = addOff;
@@ -4664,9 +7383,9 @@ bool vex_macho_emit_obj_file_ex(const char *vexcPath, const char *outPath,
     u32 rodataSize = mc.strBytes > 0u ? mc.strBytes : 1u;
     u32 rodataFileOff = codeFileOff + rodataAddr;
     u32 dataAddr = (u32) vex_m_align_up((u64) rodataAddr + (u64) rodataSize, 8u);
-    u32 dataBytes = (u32) vex_m_align_up(24u + (u64) totalMv * 16u, 16u);
-    if (dataBytes < 64u) {
-        dataBytes = 64u;
+    u32 dataBytes = (u32) vex_m_align_up(VEX_MACHO_DATA_HEADER_BYTES + (u64) totalMv * 16u, 16u);
+    if (dataBytes < VEX_MACHO_DATA_HEADER_BYTES) {
+        dataBytes = VEX_MACHO_DATA_HEADER_BYTES;
     }
     u32 dataFileOff = codeFileOff + dataAddr;
     u32 bssAddr = (u32) vex_m_align_up((u64) dataAddr + (u64) dataBytes, 16u);
@@ -4676,7 +7395,7 @@ bool vex_macho_emit_obj_file_ex(const char *vexcPath, const char *outPath,
     u32 relocFileOff = (u32) vex_m_align_up((u64) dataFileOff + (u64) dataBytes, 8u);
     u32 relocBytes = relocCount * 8u;
     u32 symtabFileOff = (u32) vex_m_align_up((u64) relocFileOff + (u64) relocBytes, 8u);
-    u32 nSyms = 4u + mc.extSymCount;
+    u32 nSyms = 5u + mc.extSymCount;
     u32 symtabBytes = nSyms * 16u;
     u32 strtabFileOff = symtabFileOff + symtabBytes;
 
@@ -4687,6 +7406,8 @@ bool vex_macho_emit_obj_file_ex(const char *vexcPath, const char *outPath,
     strtabSize = strtabSize + (u32) strlen("l_vex_data") + 1u;
     u32 offBssSym = strtabSize;
     strtabSize = strtabSize + (u32) strlen("l_vex_bss") + 1u;
+    u32 offTextSym = strtabSize;
+    strtabSize = strtabSize + (u32) strlen("l_vex_text") + 1u;
     u32 offMainSym = strtabSize;
     strtabSize = strtabSize + (u32) strlen("_main") + 1u;
 
@@ -4744,7 +7465,7 @@ bool vex_macho_emit_obj_file_ex(const char *vexcPath, const char *outPath,
         for (u32 ui = 0u; ui < mc.unitCount; ui++) {
             const VexVmUnit *u = mc.units[ui];
             for (u32 mi = 0u; mi < (*u).modVarCount; mi++) {
-                u32 mvOff = 24u + (mc.unitModVarBase[ui] + mi) * 16u;
+                u32 mvOff = VEX_MACHO_DATA_HEADER_BYTES + (mc.unitModVarBase[ui] + mi) * 16u;
                 vex_wr_u64_le(img + dataFileOff + mvOff, (*u).modVars[mi].initImm);
             }
         }
@@ -4759,9 +7480,10 @@ bool vex_macho_emit_obj_file_ex(const char *vexcPath, const char *outPath,
         vex_m_write_nlist64(sp + 0u * 16u, offRoSym, 0x0Eu, 2u, 0u, (u64) rodataAddr);
         vex_m_write_nlist64(sp + 1u * 16u, offDataSym, 0x0Eu, 3u, 0u, (u64) dataAddr);
         vex_m_write_nlist64(sp + 2u * 16u, offBssSym, 0x0Eu, 4u, 0u, (u64) bssAddr);
-        vex_m_write_nlist64(sp + 3u * 16u, offMainSym, 0x0Fu, 1u, 0u, (u64) mc.stubs.entryOff * 4u);
+        vex_m_write_nlist64(sp + 3u * 16u, offTextSym, 0x0Eu, 1u, 0u, 0u);
+        vex_m_write_nlist64(sp + 4u * 16u, offMainSym, 0x0Fu, 1u, 0u, (u64) mc.stubs.entryOff * 4u);
         for (u32 ei = 0u; ei < mc.extSymCount; ei++) {
-            vex_m_write_nlist64(sp + (4u + ei) * 16u, extStrOffs[ei], 0x01u, 0u, 0u, 0u);
+            vex_m_write_nlist64(sp + (5u + ei) * 16u, extStrOffs[ei], 0x01u, 0u, 0u, 0u);
         }
 
         u8 *stBuf = img + strtabFileOff;
@@ -4769,6 +7491,7 @@ bool vex_macho_emit_obj_file_ex(const char *vexcPath, const char *outPath,
         memcpy(stBuf + offRoSym, "l_vex_rodata", strlen("l_vex_rodata") + 1u);
         memcpy(stBuf + offDataSym, "l_vex_data", strlen("l_vex_data") + 1u);
         memcpy(stBuf + offBssSym, "l_vex_bss", strlen("l_vex_bss") + 1u);
+        memcpy(stBuf + offTextSym, "l_vex_text", strlen("l_vex_text") + 1u);
         memcpy(stBuf + offMainSym, "_main", strlen("_main") + 1u);
         for (u32 ei = 0u; ei < mc.extSymCount; ei++) {
             u32 len = (u32) strlen(mc.extSyms[ei]);

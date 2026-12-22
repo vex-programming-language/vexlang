@@ -6,7 +6,7 @@
 #include "shim/vulkan.h"
 
 #if defined(__APPLE__)
-#include "shim/metal.h"
+#include "vex_objc.h"
 #endif
 
 enum {
@@ -17,32 +17,265 @@ enum {
 };
 
 #if defined(__APPLE__)
+
+typedef struct VexRunMetalDevice {
+    u64 device;
+    u64 queue;
+} VexRunMetalDevice;
+
+static bool vexrun_metal_is_available(void)
+{
+    u64 pool = vex_objc_pool_push();
+    u64 dev = vex_objc_default_metal_device();
+    bool ok = (dev != 0u);
+    if (dev != 0u) {
+        vex_objc_release(dev);
+    }
+    vex_objc_pool_pop(pool);
+    return ok;
+}
+
+static u64 vexrun_metal_device_create(void)
+{
+    u64 pool = vex_objc_pool_push();
+    u64 dev = vex_objc_default_metal_device();
+    if (dev == 0u) {
+        vex_objc_pool_pop(pool);
+        return 0u;
+    }
+    u64 queue = vex_objc_send0(dev, vex_objc_sel(VEX_STR_LIT("newCommandQueue")));
+    if (queue == 0u) {
+        vex_objc_release(dev);
+        vex_objc_pool_pop(pool);
+        return 0u;
+    }
+    VexRunMetalDevice *d = (VexRunMetalDevice *) calloc(1u, sizeof(VexRunMetalDevice));
+    if (!d) {
+        vex_objc_release(queue);
+        vex_objc_release(dev);
+        vex_objc_pool_pop(pool);
+        return 0u;
+    }
+    (*d).device = dev;
+    (*d).queue = queue;
+    vex_objc_pool_pop(pool);
+    return (u64) (uintptr_t) d;
+}
+
+static fn vexrun_metal_device_destroy(u64 devHandle)
+{
+    if (devHandle == 0u) {
+        return;
+    }
+    VexRunMetalDevice *d = (VexRunMetalDevice *) (uintptr_t) devHandle;
+    vex_objc_release((*d).queue);
+    vex_objc_release((*d).device);
+    free(d);
+}
+
 static const char *vexrun_metal_device_name(u64 devHandle)
 {
-    string s = metal_device_name(devHandle);
-    return s.ptr ? s.ptr : "none";
+    if (devHandle == 0u) {
+        return "none";
+    }
+    VexRunMetalDevice *d = (VexRunMetalDevice *) (uintptr_t) devHandle;
+    u64 pool = vex_objc_pool_push();
+    u64 nsName = vex_objc_send0((*d).device, vex_objc_sel(VEX_STR_LIT("name")));
+    string s = vex_objc_send_cstr(nsName, vex_objc_sel(VEX_STR_LIT("UTF8String")));
+    vex_objc_pool_pop(pool);
+    return s.ptr ? s.ptr : "Apple GPU";
+}
+
+static bool vexrun_metal_device_has_unified_memory(u64 devHandle)
+{
+    if (devHandle == 0u) {
+        return false;
+    }
+    VexRunMetalDevice *d = (VexRunMetalDevice *) (uintptr_t) devHandle;
+    return vex_objc_send_bool0((*d).device, vex_objc_sel(VEX_STR_LIT("hasUnifiedMemory")));
+}
+
+static bool vexrun_metal_wait_idle(u64 devHandle)
+{
+    if (devHandle == 0u) {
+        return false;
+    }
+    VexRunMetalDevice *d = (VexRunMetalDevice *) (uintptr_t) devHandle;
+    u64 pool = vex_objc_pool_push();
+    u64 cmd = vex_objc_send0((*d).queue, vex_objc_sel(VEX_STR_LIT("commandBuffer")));
+    bool ok = false;
+    if (cmd != 0u) {
+        vex_objc_send0(cmd, vex_objc_sel(VEX_STR_LIT("commit")));
+        vex_objc_send0(cmd, vex_objc_sel(VEX_STR_LIT("waitUntilCompleted")));
+        ok = vex_objc_send0(cmd, vex_objc_sel(VEX_STR_LIT("status"))) == (u64) 4u;
+    }
+    vex_objc_pool_pop(pool);
+    return ok;
+}
+
+static u64 vexrun_metal_buffer_alloc(u64 devHandle, bytes byteSize)
+{
+    if (devHandle == 0u || byteSize == 0u) {
+        return 0u;
+    }
+    VexRunMetalDevice *d = (VexRunMetalDevice *) (uintptr_t) devHandle;
+    u64 pool = vex_objc_pool_push();
+    u64 buf = vex_objc_send2((*d).device, vex_objc_sel(VEX_STR_LIT("newBufferWithLength:options:")),
+                             (u64) byteSize, (u64) 0u);
+    vex_objc_pool_pop(pool);
+    return buf;
+}
+
+static fn vexrun_metal_buffer_free(u64 bufHandle)
+{
+    vex_objc_release(bufHandle);
+}
+
+static bytes vexrun_metal_buffer_size(u64 bufHandle)
+{
+    if (bufHandle == 0u) {
+        return 0u;
+    }
+    return (bytes) vex_objc_send0(bufHandle, vex_objc_sel(VEX_STR_LIT("length")));
+}
+
+static bool vexrun_metal_buffer_write(u64 bufHandle, bytes dstOffset,
+                                      VexSlice_u8 src, bytes srcOffset, bytes byteLen)
+{
+    if (bufHandle == 0u || !src.ptr || byteLen == 0u) {
+        return false;
+    }
+    if (srcOffset > src.len || byteLen > src.len - srcOffset) {
+        return false;
+    }
+    bytes cap = vexrun_metal_buffer_size(bufHandle);
+    if (dstOffset > cap || byteLen > cap - dstOffset) {
+        return false;
+    }
+    u64 contents = vex_objc_send0(bufHandle, vex_objc_sel(VEX_STR_LIT("contents")));
+    if (contents == 0u) {
+        return false;
+    }
+    memcpy((u8 *) (uintptr_t) contents + dstOffset, src.ptr + srcOffset, byteLen);
+    return true;
+}
+
+static bool vexrun_metal_buffer_read(u64 bufHandle, bytes srcOffset,
+                                     VexSlice_u8 dst, bytes dstOffset, bytes byteLen)
+{
+    if (bufHandle == 0u || !dst.ptr || byteLen == 0u) {
+        return false;
+    }
+    if (dstOffset > dst.len || byteLen > dst.len - dstOffset) {
+        return false;
+    }
+    bytes cap = vexrun_metal_buffer_size(bufHandle);
+    if (srcOffset > cap || byteLen > cap - srcOffset) {
+        return false;
+    }
+    u64 contents = vex_objc_send0(bufHandle, vex_objc_sel(VEX_STR_LIT("contents")));
+    if (contents == 0u) {
+        return false;
+    }
+    memcpy(dst.ptr + dstOffset, (const u8 *) (uintptr_t) contents + srcOffset, byteLen);
+    return true;
 }
 
 static u64 vexrun_metal_pipeline_create_msl(u64 devHandle, const char *mslSource, const char *entryName)
 {
-    return metal_compute_pipeline_create(devHandle, vex_str_from_cstr(mslSource), vex_str_from_cstr(entryName));
+    if (devHandle == 0u || !mslSource || !entryName) {
+        return 0u;
+    }
+    VexRunMetalDevice *d = (VexRunMetalDevice *) (uintptr_t) devHandle;
+    u64 pool = vex_objc_pool_push();
+    u64 nsSrc = vex_objc_ns_string(vex_str_from_cstr(mslSource));
+    u64 lib = vex_objc_send_new_library((*d).device,
+                                        vex_objc_sel(VEX_STR_LIT("newLibraryWithSource:options:error:")),
+                                        nsSrc, (u64) 0u);
+    if (lib == 0u) {
+        vex_objc_pool_pop(pool);
+        return 0u;
+    }
+    u64 nsEntry = vex_objc_ns_string(vex_str_from_cstr(entryName));
+    u64 fnObj = vex_objc_send1(lib, vex_objc_sel(VEX_STR_LIT("newFunctionWithName:")), nsEntry);
+    vex_objc_release(lib);
+    if (fnObj == 0u) {
+        vex_objc_pool_pop(pool);
+        return 0u;
+    }
+    u64 pipe = vex_objc_send_new_compute_pipeline(
+        (*d).device,
+        vex_objc_sel(VEX_STR_LIT("newComputePipelineStateWithFunction:error:")),
+        fnObj);
+    vex_objc_release(fnObj);
+    vex_objc_pool_pop(pool);
+    return pipe;
+}
+
+static fn vexrun_metal_pipeline_destroy(u64 pipeHandle)
+{
+    vex_objc_release(pipeHandle);
+}
+
+static bool vexrun_metal_dispatch_1d(u64 devHandle, u64 pipeHandle,
+                                     u64 buf0, u64 buf1, u64 buf2, u32 threadCount)
+{
+    if (devHandle == 0u || pipeHandle == 0u || threadCount == 0u) {
+        return false;
+    }
+    VexRunMetalDevice *d = (VexRunMetalDevice *) (uintptr_t) devHandle;
+    u64 pool = vex_objc_pool_push();
+    u64 cmd = vex_objc_send0((*d).queue, vex_objc_sel(VEX_STR_LIT("commandBuffer")));
+    if (cmd == 0u) {
+        vex_objc_pool_pop(pool);
+        return false;
+    }
+    u64 enc = vex_objc_send0(cmd, vex_objc_sel(VEX_STR_LIT("computeCommandEncoder")));
+    if (enc == 0u) {
+        vex_objc_pool_pop(pool);
+        return false;
+    }
+    vex_objc_send1(enc, vex_objc_sel(VEX_STR_LIT("setComputePipelineState:")), pipeHandle);
+    u64 selSetBuf = vex_objc_sel(VEX_STR_LIT("setBuffer:offset:atIndex:"));
+    if (buf0 != 0u) {
+        vex_objc_send3(enc, selSetBuf, buf0, (u64) 0u, (u64) 0u);
+    }
+    if (buf1 != 0u) {
+        vex_objc_send3(enc, selSetBuf, buf1, (u64) 0u, (u64) 1u);
+    }
+    if (buf2 != 0u) {
+        vex_objc_send3(enc, selSetBuf, buf2, (u64) 0u, (u64) 2u);
+    }
+    u64 maxTg = vex_objc_send0(pipeHandle, vex_objc_sel(VEX_STR_LIT("maxTotalThreadsPerThreadgroup")));
+    if (maxTg == 0u) {
+        maxTg = 1u;
+    }
+    u64 tg = (u64) threadCount < maxTg ? (u64) threadCount : maxTg;
+    vex_objc_send_dispatch_threads(enc, vex_objc_sel(VEX_STR_LIT("dispatchThreads:threadsPerThreadgroup:")),
+                                   (u64) threadCount, (u64) 1u, (u64) 1u, tg, (u64) 1u, (u64) 1u);
+    vex_objc_send0(enc, vex_objc_sel(VEX_STR_LIT("endEncoding")));
+    vex_objc_send0(cmd, vex_objc_sel(VEX_STR_LIT("commit")));
+    vex_objc_send0(cmd, vex_objc_sel(VEX_STR_LIT("waitUntilCompleted")));
+    u64 status = vex_objc_send0(cmd, vex_objc_sel(VEX_STR_LIT("status")));
+    vex_objc_pool_pop(pool);
+    return status == (u64) 4u;
 }
 
 static const VexCapGpuOps s_vexrunMetalOps = {
-    .isAvailable       = metal_is_available,
-    .deviceCreate      = metal_device_create,
-    .deviceDestroy     = metal_device_destroy,
+    .isAvailable       = vexrun_metal_is_available,
+    .deviceCreate      = vexrun_metal_device_create,
+    .deviceDestroy     = vexrun_metal_device_destroy,
     .deviceName        = vexrun_metal_device_name,
-    .waitIdle          = metal_device_wait_idle,
-    .bufferAlloc       = metal_buffer_alloc,
-    .bufferFree        = metal_buffer_free,
-    .bufferSize        = metal_buffer_size,
-    .bufferWrite       = metal_buffer_write,
-    .bufferRead        = metal_buffer_read,
+    .waitIdle          = vexrun_metal_wait_idle,
+    .bufferAlloc       = vexrun_metal_buffer_alloc,
+    .bufferFree        = vexrun_metal_buffer_free,
+    .bufferSize        = vexrun_metal_buffer_size,
+    .bufferWrite       = vexrun_metal_buffer_write,
+    .bufferRead        = vexrun_metal_buffer_read,
     .pipelineCreateMsl = vexrun_metal_pipeline_create_msl,
     .pipelineCreateSpv = nullptr,
-    .pipelineDestroy   = metal_compute_pipeline_destroy,
-    .dispatch1D        = metal_compute_dispatch_1d,
+    .pipelineDestroy   = vexrun_metal_pipeline_destroy,
+    .dispatch1D        = vexrun_metal_dispatch_1d,
     .userData          = nullptr
 };
 #endif
@@ -87,17 +320,17 @@ static VexCapGpuProbe vexrun_gpu_probe(void)
     probe.name = "none";
     probe.api = "none";
 #if defined(__APPLE__)
-    if (metal_is_available()) {
-        u64 dev = metal_device_create();
+    if (vexrun_metal_is_available()) {
+        u64 dev = vexrun_metal_device_create();
         if (dev != 0u) {
-            string gpuName = metal_device_name(dev);
+            const char *gpuName = vexrun_metal_device_name(dev);
             probe.hasGpu = true;
             probe.hasCompute = true;
-            probe.unifiedMemory = metal_device_has_unified_memory(dev);
+            probe.unifiedMemory = vexrun_metal_device_has_unified_memory(dev);
             probe.maxTextureSize = 16384u;
-            probe.name = gpuName.ptr != nullptr ? gpuName.ptr : "Apple GPU";
+            probe.name = gpuName != nullptr ? gpuName : "Apple GPU";
             probe.api = "Metal";
-            metal_device_destroy(dev);
+            vexrun_metal_device_destroy(dev);
         }
     }
 #else

@@ -844,6 +844,11 @@ fn vex_a64_fmov_w_s(VexArm64Buf *b, u32 rd, u32 sn)
     vex_a64_emit(b, 0x1E260000u | ((sn & 31u) << 5u) | (rd & 31u));
 }
 
+fn vex_a64_fmov_s_w(VexArm64Buf *b, u32 sd, u32 rn)
+{
+    vex_a64_emit(b, 0x1E270000u | ((rn & 31u) << 5u) | (sd & 31u));
+}
+
 fn vex_a64_smulh(VexArm64Buf *b, u32 rd, u32 rn, u32 rm)
 {
     vex_a64_emit(b, 0x9B407C00u | ((rm & 31u) << 16u) | ((rn & 31u) << 5u) | (rd & 31u));

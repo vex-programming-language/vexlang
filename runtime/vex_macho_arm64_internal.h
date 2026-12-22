@@ -6,10 +6,11 @@
 #include "vex_crypto.h"
 #include "vex_jit_arm64.h"
 
-#define VEX_MACHO_PAGE_SIZE      0x4000ULL
-#define VEX_MACHO_TEXT_VMADDR    0x100000000ULL
-#define VEX_MACHO_ARENA_BSS_SIZE (4u * 1024u * 1024u)
-#define VEX_MACHO_MAX_ARGS       32u
+#define VEX_MACHO_PAGE_SIZE         0x4000ULL
+#define VEX_MACHO_TEXT_VMADDR       0x100000000ULL
+#define VEX_MACHO_ARENA_BSS_SIZE    (16u * 1024u)
+#define VEX_MACHO_MAX_ARGS          32u
+#define VEX_MACHO_DATA_HEADER_BYTES 192u
 
 /**
  * Interned NUL-terminated string entry for the __TEXT,__cstring section.
@@ -67,6 +68,10 @@ typedef struct VexMachoBlFix {
  * u32 writeNlOff   - stdout newline stub
  * u32 trapOff      - stderr trap message + exit(1) stub
  * u32 writeF64Off  - stdout decimal floating-point stub
+ * u32 fix64DivOff  - signed Q32.32 fixed-point division stub
+ * u32 splitLineOff - string line-splitter stub returning string[] slice
+ * u32 u64ToStrOff  - arena-allocated unsigned decimal string formatter stub
+ * u32 i64ToStrOff  - arena-allocated signed decimal string formatter stub
  * u32 entryOff     - LC_MAIN or _main entry stub initializing arena and calling main
  */
 typedef struct VexMachoStubs {
@@ -83,6 +88,12 @@ typedef struct VexMachoStubs {
     u32 trapOff;
     u32 writeF64Off;
     u32 fix64DivOff;
+    u32 splitLineOff;
+    u32 u64ToStrOff;
+    u32 i64ToStrOff;
+    u32 strAppendOff;
+    u32 strReserveOff;
+    u32 strDeconOff;
     u32 entryOff;
 } VexMachoStubs;
 
