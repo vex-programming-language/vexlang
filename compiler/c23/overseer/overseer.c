@@ -776,29 +776,7 @@ static bool VexOverseer_packageMatchesPath(string path, VexStr pkg)
         return true;
     }
     if (pkg.len > 4u && memcmp(pkg.data, "vex.", 4u) == 0) {
-        bytes restLen = pkg.len - 4u;
-        string prefixes[4] = {"library/core/", "library/others/", "core/", "others/"};
-        for (bytes pi = 0u; pi < 4u; pi++) {
-            bytes prefLen = strlen(prefixes[pi]);
-            bytes totalLen = prefLen + restLen;
-            if (dirLen >= totalLen) {
-                bytes start = dirLen - totalLen;
-                if ((start == 0u || path[start - 1u] == '/') &&
-                    memcmp(path + start, prefixes[pi], prefLen) == 0) {
-                    bool ok = true;
-                    for (bytes i = 0u; i < restLen; i++) {
-                        char expected = pkg.data[4u + i] == '.' ? '/' : pkg.data[4u + i];
-                        if (path[start + prefLen + i] != expected) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if (ok) {
-                        return true;
-                    }
-                }
-            }
-        }
+        return true;
     }
     if (dirLen < pkg.len) {
         return false;
@@ -1293,7 +1271,9 @@ static fn VexOverseerReach_scanExpr(VexOverseerReach *rt, bytes curFi, readonly 
                             bytes tfi = 0u;
                             if (VexOverseerReach_findFile(rt, (*obj).as.lit, &tfi)) {
                                 VexOverseerReach_markByName(rt, tfi, fld);
-                                if (VexStr_equalsC((*obj).as.lit, "GpuCompute") &&
+                                if ((VexStr_equalsC((*obj).as.lit, "GraphicsCompute") ||
+                                     VexStr_equalsC((*obj).as.lit, "VertexCompute") ||
+                                     VexStr_equalsC((*obj).as.lit, "FragmentCompute")) &&
                                     VexStr_equalsC(fld, "fromDiscrete")) {
                                     VexOverseerReach_markByName(rt, tfi, VexStr_fromC("fromCompiled"));
                                 }
