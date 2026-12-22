@@ -10,9 +10,11 @@
 #include "overseer/overseer.h"
 #include "parse/parse.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -119,7 +121,8 @@ static bool VexFront_isBuiltinSkip(VexStr name)
            VexStr_equalsC(name, "Annotation") ||
            VexStr_equalsC(name, "Object") ||
            VexStr_equalsC(name, "Enum") ||
-           VexStr_equalsC(name, "ObjC");
+           VexStr_equalsC(name, "ObjC") ||
+           VexStr_equalsC(name, "Discrete");
 }
 
 static char *VexFront_readFileArena(VexCompilerArena *arena, string path, bytes *outLen)
@@ -291,6 +294,86 @@ static bool VexFront_basenameMatches(string path, VexStr name)
     return memcmp(base, name.data, stemLen) == 0;
 }
 
+static bool VexFront_fileMatchesPackage(string filePath, VexStr wantPkg)
+{
+    FILE *f = fopen(filePath, "rb");
+    if (!f) {
+        return false;
+    }
+    char buf[4096];
+    bytes n = fread(buf, 1u, sizeof(buf) - 1u, f);
+    fclose(f);
+    buf[n] = '\0';
+    bytes i = 0u;
+    while (i < n) {
+        bytes lineStart = i;
+        while (i < n && buf[i] != '\n') {
+            i = i + 1u;
+        }
+        bytes lineEnd = i;
+        if (i < n && buf[i] == '\n') {
+            i = i + 1u;
+        }
+        while (lineStart < lineEnd && (buf[lineStart] == ' ' || buf[lineStart] == '\t')) {
+            lineStart = lineStart + 1u;
+        }
+        if (lineEnd - lineStart >= 9u && memcmp(buf + lineStart, "#package ", 9u) == 0) {
+            bytes pStart = lineStart + 9u;
+            while (pStart < lineEnd && (buf[pStart] == ' ' || buf[pStart] == '\t')) {
+                pStart = pStart + 1u;
+            }
+            bytes pEnd = pStart;
+            while (pEnd < lineEnd && buf[pEnd] != ' ' && buf[pEnd] != '\t' && buf[pEnd] != '\r' && buf[pEnd] != ';') {
+                pEnd = pEnd + 1u;
+            }
+            return (pEnd - pStart) == wantPkg.len && memcmp(buf + pStart, wantPkg.data, wantPkg.len) == 0;
+        }
+    }
+    return false;
+}
+
+static bool VexFront_scanDirForPackage(VexCompilerArena *arena, string rootDir,
+                                       VexStr wantPkg, VexStr fileStem, u32 depth, string *outPath)
+{
+    if (depth > 8u) {
+        return false;
+    }
+    DIR *d = opendir(rootDir);
+    if (!d) {
+        return false;
+    }
+    struct dirent *ent = readdir(d);
+    while (ent) {
+        string name = (*ent).d_name;
+        if (name[0] != '.' && strcmp(name, "build") != 0 && strcmp(name, "obj") != 0) {
+            char child[1024];
+            snprintf(child, sizeof(child), "%s/%s", rootDir, name);
+            struct stat st;
+            if (stat(child, &st) == 0) {
+                if (S_ISDIR(st.st_mode)) {
+                    if (VexFront_scanDirForPackage(arena, child, wantPkg, fileStem, depth + 1u, outPath)) {
+                        closedir(d);
+                        return true;
+                    }
+                } else if (S_ISREG(st.st_mode)) {
+                    bytes nlen = strlen(name);
+                    if (nlen == fileStem.len + 4u &&
+                        memcmp(name, fileStem.data, fileStem.len) == 0 &&
+                        memcmp(name + fileStem.len, ".vex", 4u) == 0 &&
+                        VexFront_fileMatchesPackage(child, wantPkg)) {
+                        *outPath = VexFront_dupStr(arena, child);
+                        closedir(d);
+                        return true;
+                    }
+                }
+            }
+        }
+        ent = readdir(d);
+    }
+    closedir(d);
+    return false;
+}
+
 static bool VexFront_resolveImportPath(VexCompilerArena *arena, string fromFile,
                                        readonly struct VexFrontStrVec *stdlibDirs,
                                        VexImport imp, string *outPath)
@@ -385,6 +468,15 @@ static bool VexFront_resolveImportPath(VexCompilerArena *arena, string fromFile,
             snprintf(cand, sizeof(cand), "%s/%s", stdlibDir, relPath + 5);
             if (VexFront_fileExists(cand)) {
                 *outPath = VexFront_dupStr(arena, cand);
+                return true;
+            }
+        }
+        if (imp.path.len > fileStem.len + 1u) {
+            VexStr wantPkg;
+            wantPkg.data = imp.path.data;
+            wantPkg.len = imp.path.len - fileStem.len - 1u;
+            snprintf(cand, sizeof(cand), "%s/library", stdlibDir);
+            if (VexFront_scanDirForPackage(arena, cand, wantPkg, fileStem, 0u, outPath)) {
                 return true;
             }
         }
@@ -608,7 +700,7 @@ bool vex_front_compile_source(const char *src, size_t srcLen, const char *virtua
         static readonly string preludeNames[] = {
             "Primitive", "AnnotationTarget", "AnnotationRetention", "Annotation",
             "Array", "Atomic", "Coexist", "Final", "Future", "Lazy", "Mail", "Maybe",
-            "Parallel", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual",
+            "Paged", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual",
             "Vec2", "Vec3", "Vec4", "Mat2", "Mat3", "Mat4", "Rect"
         };
         bytes preludeCount = sizeof(preludeNames) / sizeof(preludeNames[0]);
@@ -1436,7 +1528,7 @@ bool vex_front_analyze_source(const char *src, size_t srcLen, const char *virtua
         static readonly string preludeNames[] = {
             "Primitive", "AnnotationTarget", "AnnotationRetention", "Annotation",
             "Array", "Atomic", "Coexist", "Final", "Future", "Lazy", "Mail", "Maybe",
-            "Parallel", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual",
+            "Paged", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual",
             "Vec2", "Vec3", "Vec4", "Mat2", "Mat3", "Mat4", "Rect"
         };
         bytes preludeCount = sizeof(preludeNames) / sizeof(preludeNames[0]);
