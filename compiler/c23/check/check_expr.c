@@ -286,7 +286,7 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
             if ((*e).as.member.object && (*(*e).as.member.object).kind == VEX_EXPR_IDENT) {
                 VexLocalVar *v = VexScope_find(sc, (*(*e).as.member.object).as.lit);
                 if (v) {
-                    if ((*v).isNullKnown && !VexStr_equalsC((*e).as.member.field, "len")) {
+                    if ((*v).isNullKnown && !VexStr_equalsC((*e).as.member.field, "len") && !VexStr_equalsC((*e).as.member.field, "size")) {
                         vex_err_null_dereference_provably_null_handle((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*v).name.data, (bytes)((i32) (*v).name.len)));
                         (*sc).hadError = true;
                     }
@@ -325,7 +325,7 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                                 }
                             } else if (!vf && (*vcls).hasStruct && !(*vcls).isPrimitive &&
                                        !VexCheck_findMethod(vcls, (*e).as.member.field) &&
-                                       !VexStr_equalsC((*e).as.member.field, "len")) {
+                                       !VexStr_equalsC((*e).as.member.field, "len") && !VexStr_equalsC((*e).as.member.field, "size")) {
                                 VexStr hint = VexCheck_closestField(vcls, (*e).as.member.field);
                                 if (hint.len > 0u) {
                                     vex_err_field_unknown_field_class_did_you((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*v).name.data, (bytes)((i32) (*v).name.len)), VexStr_fromParts((*e).as.member.field.data, (bytes)((i32) (*e).as.member.field.len)), VexStr_fromParts((*vcls).className.data, (bytes)((i32) (*vcls).className.len)), VexStr_fromParts(hint.data, (bytes)((i32) hint.len)));
@@ -912,7 +912,16 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                      VexStr_equalsC(calName, "Bool") ||
                      VexStr_equalsC(calName, "Number") ||
                      VexStr_equalsC(calName, "Struct"));
-                if (isBuiltinStateless) {
+                if (instCls && (*instCls).isPrimitive &&
+                    (*instCls).primitiveAlias.len > 0u &&
+                    VexStr_equals((*instCls).primitiveAlias, calName) &&
+                    !VexStr_equals((*instCls).className, calName)) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                      "[PRIM-CTOR] cannot call lowercase primitive alias '%.*s(...)' as a constructor; use '%.*s(...)' instead",
+                                      (int) calName.len, calName.data,
+                                      (int) (*instCls).className.len, (*instCls).className.data);
+                    (*sc).hadError = true;
+                } else if (isBuiltinStateless) {
                     vex_err_ctor_class_does_not_allow_any((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts(calName.data, (bytes)((i32) calName.len)));
                     (*sc).hadError = true;
                 } else if (instCls && (*instCls).isAbstract) {
@@ -926,7 +935,16 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                 } else if (instCls && ((*instCls).hasStruct || (*instCls).isPrimitive)) {
                     bool hasAnyCtor = false;
                     readonly VexMethod *ctor = VexCheck_findConstructOverload(instCls, (*e).as.call.argCount, &hasAnyCtor);
-                    if (!ctor && (hasAnyCtor || (*e).as.call.argCount > 0u)) {
+                    if (!ctor && (*instCls).isPrimitive) {
+                        if (!hasAnyCtor) {
+                            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                              "[PRIM-CTOR] primitive class '%.*s' declares no construct(...); initialize directly by value instead",
+                                              (int) (*instCls).className.len, (*instCls).className.data);
+                        } else {
+                            vex_err_ctor_arity_no_matching_construct_argument((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*instCls).className.data, (bytes)((i32) (*instCls).className.len)), (bytes)((*e).as.call.argCount));
+                        }
+                        (*sc).hadError = true;
+                    } else if (!ctor && (hasAnyCtor || (*e).as.call.argCount > 0u)) {
                         vex_err_ctor_arity_no_matching_construct_argument((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*instCls).className.data, (bytes)((i32) (*instCls).className.len)), (bytes)((*e).as.call.argCount));
                         (*sc).hadError = true;
                     } else if (ctor) {

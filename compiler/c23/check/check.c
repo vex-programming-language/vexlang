@@ -215,7 +215,8 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                                                  (VexStr_equalsC((*s).as.varDecl.typeName, "virtual") ||
                                                   VexStr_equalsC((*s).as.varDecl.typeName, "mail") ||
                                                   VexStr_equalsC((*s).as.varDecl.typeName, "secure") ||
-                                                  VexStr_equalsC((*s).as.varDecl.typeName, "transient"));
+                                                  VexStr_equalsC((*s).as.varDecl.typeName, "transient") ||
+                                                  VexStr_equalsC((*s).as.varDecl.typeName, "paged"));
                         bool unwrappingPrim = srcVar && !(*srcVar).isSlice &&
                                               VexCheck_isPrimWrapperType(sc, (*srcVar).typeName) &&
                                               !VexStr_equals((*srcVar).typeName, (*s).as.varDecl.typeName);
@@ -370,10 +371,6 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                         }
                         if ((*s).as.assign.op != VEX_TOK_ASSIGN) {
                             (*v).wasRead = true;
-                        }
-                        if ((*sc).loopDepth > 0u && (*s).as.assign.op == VEX_TOK_PLUS_ASSIGN &&
-                            !(*v).isSlice && VexStr_equalsC((*v).typeName, "string")) {
-                            vex_warn_w_mem_008_string_concatenation_inside_loop_allocates((*sc).filename, (u32)((*s).line), (u32)((*s).col));
                         }
                         if ((*s).as.assign.op == VEX_TOK_ASSIGN && (*s).as.assign.value &&
                             (*(*s).as.assign.value).kind == VEX_EXPR_IDENT &&
@@ -648,7 +645,8 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                     VexLocalVar *v = VexScope_find(sc, (*tgt).as.lit);
                     if (v) {
                         if (!(*v).isSlice && !VexCheck_isClassTypeName(sc, (*v).typeName) &&
-                            !VexCheck_isPrimWrapperType(sc, (*v).typeName)) {
+                            !VexCheck_isPrimWrapperType(sc, (*v).typeName) &&
+                            !VexStr_equalsC((*v).typeName, "string")) {
                             vex_err_life_deconstruct_obj_accepts_class_handles((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*v).typeName.data, (bytes)((i32) (*v).typeName.len)), (*v).isSlice ? "[]" : "");
                             (*sc).hadError = true;
                         } else if ((*v).isNullKnown) {
@@ -674,7 +672,8 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                         (*sc).hadError = true;
                     } else if (!(*fld).isSlice &&
                                !VexCheck_isClassTypeName(sc, (*fld).typeName) &&
-                               !VexCheck_isPrimWrapperType(sc, (*fld).typeName)) {
+                               !VexCheck_isPrimWrapperType(sc, (*fld).typeName) &&
+                               !VexStr_equalsC((*fld).typeName, "string")) {
                         vex_err_life_deconstruct_self_accepts_class_handles((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*tgt).as.member.field.data, (bytes)((i32) (*tgt).as.member.field.len)), VexStr_fromParts((*fld).typeName.data, (bytes)((i32) (*fld).typeName.len)), (*fld).isSlice ? "[]" : "");
                         (*sc).hadError = true;
                     } else {
@@ -1319,7 +1318,9 @@ static bool VexCheck_isNonAbiSafeType(VexStr ty)
            VexStr_equalsC(ty, "mail") ||
            VexStr_equalsC(ty, "secure") ||
            VexStr_equalsC(ty, "transient") ||
-           VexStr_equalsC(ty, "parallel") ||
+           VexStr_equalsC(ty, "paged") ||
+           VexStr_equalsC(ty, "str256") ||
+           VexStr_equalsC(ty, "str512") ||
            VexStr_equalsC(ty, "coexist");
 }
 
@@ -1621,7 +1622,7 @@ static fn VexPlanned_walkExpr(VexPlannedCtx *pc, readonly VexExpr *e)
                            (*(*(*e).as.call.callee).as.member.object).kind == VEX_EXPR_IDENT) {
                     VexStr on = (*(*(*e).as.call.callee).as.member.object).as.lit;
                     VexStr mn = (*(*e).as.call.callee).as.member.field;
-                    if (VexStr_equalsC(on, "Thread") || VexStr_equalsC(on, "Future") || VexStr_equalsC(on, "Parallel")) {
+                    if (VexStr_equalsC(on, "Thread") || VexStr_equalsC(on, "Future") || VexStr_equalsC(on, "Discrete")) {
                         isTaskCall = true;
                     }
                     if (VexStr_equalsC(on, "probable") &&
@@ -2088,6 +2089,12 @@ bool vex_check_program(readonly VexOverseer *ov, VexCompilerArena *arena,
                 if (VexCheck_isNonAbiSafeType((*efn).returnType)) {
                     vex_err_extern_abi_non_abi_safe_type_cannot((*f).filename, (u32)((*efn).line), VexStr_fromParts((*efn).returnType.data, (bytes)((i32) (*efn).returnType.len)), (*efn).returnIsSlice ? "[]" : "", VexStr_fromParts((*efn).name.data, (bytes)((i32) (*efn).name.len)));
                     ok = false;
+                }
+                for (bytes pi = 0u; pi < (*efn).paramCount; pi++) {
+                    if (VexCheck_isNonAbiSafeType((*efn).params[pi].typeName)) {
+                        vex_err_extern_abi_non_abi_safe_type_cannot((*f).filename, (u32)((*efn).params[pi].line), VexStr_fromParts((*efn).params[pi].typeName.data, (bytes)((i32) (*efn).params[pi].typeName.len)), (*efn).params[pi].isSlice ? "[]" : "", VexStr_fromParts((*efn).name.data, (bytes)((i32) (*efn).name.len)));
+                        ok = false;
+                    }
                 }
             }
         }
