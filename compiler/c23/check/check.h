@@ -35,6 +35,10 @@ typedef struct VexLocalVar {
     bool        *fnParamSlices;
     bytes        fnParamCount;
     VexStr       paramVariant;
+    bool         isAnonParam;
+    const VexStr *paramFieldTypes;
+    const VexStr *paramFieldNames;
+    bytes        paramFieldCount;
     u32          liveGroupId;
     u32          scopeDepth;
     u32          declLine;
@@ -45,7 +49,7 @@ typedef struct VexLocalVar {
  * Lexical scope stack used by the compile-time lifetime, qualifier, and control-flow checker.
  */
 typedef struct VexScope {
-    readonly VexOverseer     *overseer;
+    VexOverseer              *overseer;
     readonly struct VexScope *outerScope;
     VexCompilerArena         *arena;
     readonly VexFile     *files;
@@ -57,11 +61,15 @@ typedef struct VexScope {
     bool                  inCallCallee;
     bool                  inIndexExpr;
     bool                  expectUtf8ViewSlice;
+    VexStr                expectedRetType;
+    bool                  expectedRetIsSlice;
+    bool                  hasExpectedRet;
     VexLocalVar          *vars;
     bytes                 count;
     bytes                 cap;
     string                filename;
     u32                   loopDepth;
+    u32                   branchDepth;
     u32                   switchDepth;
     u32                   scopeDepth;
     u32                   nextGroupId;
@@ -76,8 +84,15 @@ extern bool g_vexCheckHadWarning;
 
 fn vex_check_set_strict(bool strict);
 
-bool vex_check_program(readonly VexOverseer *ov, VexCompilerArena *arena,
+bool vex_check_program(VexOverseer *ov, VexCompilerArena *arena,
                        readonly VexFile *files, bytes fileCount);
+
+fn VexCheck_emitDeconDiag(VexScope *sc, u32 line, u32 col, string msg);
+
+fn VexCheck_checkCallAliasing(VexScope *sc, readonly VexExpr *callExpr);
+
+bool VexCheck_methodHasStandaloneDecon(readonly VexFile *files, bytes fileCount,
+                                       readonly VexFile *ownerCls, VexStr methName, u32 depth);
 
 
 typedef struct VexInferredType {

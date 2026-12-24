@@ -439,6 +439,7 @@ bool VexCheck_isBuiltinIntrinsicMethod(VexStr clsName, VexStr methName)
                VexStr_equalsC(methName, "sendClearColor") || VexStr_equalsC(methName, "sendCString") ||
                VexStr_equalsC(methName, "sendReplaceRegion") || VexStr_equalsC(methName, "sendGetBytes") ||
                VexStr_equalsC(methName, "sendDispatchThreads") || VexStr_equalsC(methName, "sendNewLibrary") ||
+               VexStr_equalsC(methName, "sendNewLibraryData") ||
                VexStr_equalsC(methName, "sendNewComputePipeline");
     }
     if (VexStr_equalsC(clsName, "Bool")) {
@@ -565,7 +566,7 @@ bool VexCheck_isClassTypeName(VexScope *sc, VexStr typeName)
         return false;
     }
     readonly VexFile *cls = VexCheck_findClass((*sc).files, (*sc).fileCount, typeName);
-    return cls && !(*cls).isPrimitive && !(*cls).isScalar && ((*cls).hasStruct || (*cls).isAbstract);
+    return cls && !(*cls).isPrimitive && !(*cls).isScalar && (vex_overseer_has_struct((*sc).overseer, cls) || (*cls).isAbstract);
 }
 
 bool VexCheck_isClassInstanceExpr(VexScope *sc, readonly VexExpr *e)
@@ -1089,6 +1090,7 @@ bool VexCheck_isDeclaredIdent(VexScope *sc, VexStr name)
     }
     if (VexStr_equalsC(name, "context") || VexStr_equalsC(name, "construct") ||
         VexStr_equalsC(name, "String") || VexStr_equalsC(name, "Array") ||
+        VexStr_equalsC(name, "Color") ||
         VexStr_equalsC(name, "Console") || VexStr_equalsC(name, "System") ||
         VexStr_equalsC(name, "Object") || VexStr_equalsC(name, "Class") ||
         VexStr_equalsC(name, "Type") || VexStr_equalsC(name, "Field") ||
@@ -1140,6 +1142,35 @@ bool VexCheck_isDeclaredIdent(VexScope *sc, VexStr name)
     return false;
 }
 
+static i32 VexCheck_scoreReturnType(VexScope *sc, readonly VexFile *cls, readonly VexMethod *m)
+{
+    if (!sc || !m || !(*sc).hasExpectedRet || (*sc).expectedRetType.len == 0u ||
+        VexStr_equalsC((*sc).expectedRetType, "any")) {
+        return 0;
+    }
+    VexStr retName = (*m).returnType;
+    if (VexStr_equalsC(retName, "Self") && cls) {
+        retName = (*cls).className;
+    }
+    if (retName.len == 0u) {
+        return 0;
+    }
+    bool retSlice = (*m).returnIsSlice;
+    if (VexStr_equals(retName, (*sc).expectedRetType) && retSlice == (*sc).expectedRetIsSlice) {
+        return 30;
+    }
+    VexInferredType retInf;
+    memset(&retInf, 0, sizeof(retInf));
+    retInf.name = retName;
+    retInf.isSlice = retSlice;
+    retInf.isKnown = true;
+    if (VexCheck_typesCompatible(sc, (*sc).expectedRetType, (*sc).expectedRetIsSlice, retInf) ||
+        (!(*sc).expectedRetIsSlice && !retSlice && VexCheck_isSubclassOf(sc, retName, (*sc).expectedRetType))) {
+        return 8;
+    }
+    return -30;
+}
+
 readonly VexMethod *VexCheck_findMethodOverloadEx(VexScope *sc, readonly VexFile *cls, VexStr name,
                                                          VexExpr *readonly *args, bytes argCount,
                                                          bool *outAmbiguous)
@@ -1164,6 +1195,9 @@ readonly VexMethod *VexCheck_findMethodOverloadEx(VexScope *sc, readonly VexFile
     if (matchCount <= 1u) {
         return first;
     }
+    bool savedHasExp = (*sc).hasExpectedRet;
+    VexStr savedExpTy = (*sc).expectedRetType;
+    bool savedExpSl = (*sc).expectedRetIsSlice;
     readonly VexMethod *best = first;
     i32 bestScore = -100000;
     bytes bestCount = 0u;
@@ -1187,7 +1221,11 @@ readonly VexMethod *VexCheck_findMethodOverloadEx(VexScope *sc, readonly VexFile
             if ((*m).params[a].isVariadic) {
                 break;
             }
+            (*sc).hasExpectedRet = false;
             VexInferredType at = VexCheck_inferType(sc, args[a]);
+            (*sc).hasExpectedRet = savedHasExp;
+            (*sc).expectedRetType = savedExpTy;
+            (*sc).expectedRetIsSlice = savedExpSl;
             if (at.isKnown) {
                 VexStr pTy = (*m).params[a].typeName;
                 if (!(*m).params[a].isSlice && (*m).params[a].paramVariantName.len > 0u) {
@@ -1213,6 +1251,7 @@ readonly VexMethod *VexCheck_findMethodOverloadEx(VexScope *sc, readonly VexFile
                 }
             }
         }
+        score = score + VexCheck_scoreReturnType(sc, cls, m);
         if (score > bestScore) {
             bestScore = score;
             best = m;
@@ -1224,7 +1263,11 @@ readonly VexMethod *VexCheck_findMethodOverloadEx(VexScope *sc, readonly VexFile
     if (outAmbiguous && bestCount > 1u && bestScore >= 0) {
         bool isParamDispatch = false;
         if (argCount >= 1u) {
+            (*sc).hasExpectedRet = false;
             VexInferredType a0 = VexCheck_inferType(sc, args[0]);
+            (*sc).hasExpectedRet = savedHasExp;
+            (*sc).expectedRetType = savedExpTy;
+            (*sc).expectedRetIsSlice = savedExpSl;
             if (a0.isKnown && !a0.isSlice &&
                 vex_overseer_find_param_decl((*sc).overseer, cls, a0.name, nullptr) != nullptr) {
                 isParamDispatch = true;
@@ -1253,10 +1296,13 @@ readonly VexMethod *VexCheck_findInstanceMethodOverload(VexScope *sc, readonly V
     if (!cls) {
         return nullptr;
     }
+    bool savedHasExp = (*sc).hasExpectedRet;
+    VexStr savedExpTy = (*sc).expectedRetType;
+    bool savedExpSl = (*sc).expectedRetIsSlice;
     readonly VexFile *cur = cls;
     for (u32 hop = 0u; cur && hop < 16u; hop++) {
         readonly VexMethod *best = nullptr;
-        i32 bestScore = -1;
+        i32 bestScore = -100000;
         bool tied = false;
         bytes totalArgs = argCount + 1u;
         for (bytes i = 0u; i < (*cur).methodCount; i++) {
@@ -1277,7 +1323,11 @@ readonly VexMethod *VexCheck_findInstanceMethodOverload(VexScope *sc, readonly V
             bool ok = true;
             bytes fixed = ((*m).isVariadic && (*m).paramCount > 0u) ? ((*m).paramCount - 1u) : (*m).paramCount;
             for (bytes a = 0u; a < argCount && (a + 1u) < fixed; a++) {
+                (*sc).hasExpectedRet = false;
                 VexInferredType at = VexCheck_inferType(sc, args[a]);
+                (*sc).hasExpectedRet = savedHasExp;
+                (*sc).expectedRetType = savedExpTy;
+                (*sc).expectedRetIsSlice = savedExpSl;
                 if (!at.isKnown) {
                     continue;
                 }
@@ -1297,6 +1347,7 @@ readonly VexMethod *VexCheck_findInstanceMethodOverload(VexScope *sc, readonly V
             if (!ok) {
                 continue;
             }
+            score = score + VexCheck_scoreReturnType(sc, cur, m);
             if (score > bestScore) {
                 best = m;
                 bestScore = score;
@@ -1502,8 +1553,16 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                                (VexStr_equalsC(ot.name, "Array") || VexStr_equalsC(ot.name, "array"))) {
                         const VexStr *gArgs = nullptr;
                         bytes gCount = 0u;
+                        VexStr elemTy;
+                        elemTy.data = nullptr;
+                        elemTy.len = 0u;
                         if (VexCheck_resolveExprGenericArgs(sc, (*e).as.index.object, &gArgs, &gCount) && gCount == 1u) {
-                            t.name = gArgs[0];
+                            elemTy = gArgs[0];
+                        } else if (ot.genericArg.len > 0u) {
+                            elemTy = ot.genericArg;
+                        }
+                        if (elemTy.len > 0u) {
+                            t.name = elemTy;
                             t.isSlice = true;
                             t.isKnown = true;
                         }
@@ -1528,8 +1587,21 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                            (VexStr_equalsC(ot.name, "Array") || VexStr_equalsC(ot.name, "array"))) {
                     const VexStr *gArgs = nullptr;
                     bytes gCount = 0u;
+                    VexStr elemTy;
+                    elemTy.data = nullptr;
+                    elemTy.len = 0u;
                     if (VexCheck_resolveExprGenericArgs(sc, (*e).as.index.object, &gArgs, &gCount) && gCount == 1u) {
-                        t.name = gArgs[0];
+                        elemTy = gArgs[0];
+                    } else if (ot.genericArg.len > 0u) {
+                        elemTy = ot.genericArg;
+                    }
+                    if (elemTy.len > 0u) {
+                        if (elemTy.len > 6u && memcmp(elemTy.data, "array_", 6u) == 0) {
+                            t.name = VexStr_fromC("array");
+                            t.genericArg = VexStr_fromParts(elemTy.data + 6u, elemTy.len - 6u);
+                        } else {
+                            t.name = elemTy;
+                        }
                         t.isSlice = false;
                         t.isKnown = true;
                     }
@@ -1613,6 +1685,16 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                 }
                 VexLocalVar *v = VexScope_find(sc, (*obj).as.lit);
                 if (v) {
+                    if (!(*v).isSlice && (*v).paramFieldCount > 0u) {
+                        for (bytes fk = 0u; fk < (*v).paramFieldCount; fk++) {
+                            if (VexStr_equals((*v).paramFieldNames[fk], fld)) {
+                                t.name = (*v).paramFieldTypes[fk];
+                                t.isSlice = false;
+                                t.isKnown = true;
+                                return t;
+                            }
+                        }
+                    }
                     if (!(*v).isSlice && (*v).paramVariant.len > 0u) {
                         readonly VexParamDecl *vpd = vex_overseer_find_param_decl((*sc).overseer, (*sc).currentFile, (*v).typeName, nullptr);
                         readonly VexParamVariant *vpv = vpd ? vex_overseer_find_param_variant(vpd, (*v).paramVariant, nullptr) : nullptr;
@@ -1730,6 +1812,12 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                 t.isKnown = true;
                 return t;
             }
+            if (ot.isKnown && !ot.isSlice && VexStr_equalsC(ot.name, "array") && ot.genericArg.len > 0u) {
+                t.name = ot.genericArg;
+                t.isSlice = true;
+                t.isKnown = true;
+                return t;
+            }
             return ot;
         }
         case VEX_EXPR_CAST:
@@ -1833,10 +1921,21 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
             return lt;
         }
         case VEX_EXPR_CALL:
+            if ((*e).as.call.callee && (*(*e).as.call.callee).kind == VEX_EXPR_INDEX) {
+                readonly VexExpr *idxObj = (*(*e).as.call.callee).as.index.object;
+                if (idxObj && (*idxObj).kind == VEX_EXPR_IDENT) {
+                    VexLocalVar *fnSlice = VexScope_find(sc, (*idxObj).as.lit);
+                    if (fnSlice && (*fnSlice).isSlice && (*fnSlice).fnReturnType.len > 0u) {
+                        t.name = (*fnSlice).fnReturnType;
+                        t.isKnown = true;
+                        return t;
+                    }
+                }
+            }
             if ((*e).as.call.callee && (*(*e).as.call.callee).kind == VEX_EXPR_IDENT) {
                 VexStr cal = (*(*e).as.call.callee).as.lit;
                 VexLocalVar *fnVar = VexScope_find(sc, cal);
-                if (fnVar && (*fnVar).isFnVar) {
+                if (fnVar && (*fnVar).isFnVar && !(*fnVar).isSlice) {
                     if ((*fnVar).fnReturnType.len > 0u) {
                         t.name = (*fnVar).fnReturnType;
                         t.isKnown = true;
@@ -1848,8 +1947,14 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                     t.isKnown = true;
                     return t;
                 }
+                if (VexStr_equalsC(cal, "Color") &&
+                    ((*e).as.call.argCount == 1u || (*e).as.call.argCount == 3u || (*e).as.call.argCount == 4u)) {
+                    t.name = VexStr_fromC("color");
+                    t.isKnown = true;
+                    return t;
+                }
                 readonly VexFile *ctorCls = VexCheck_findClass((*sc).files, (*sc).fileCount, cal);
-                if (ctorCls && ((*ctorCls).hasStruct || (*ctorCls).isPrimitive)) {
+                if (ctorCls && (vex_overseer_has_struct((*sc).overseer, ctorCls) || (*ctorCls).isPrimitive)) {
                     t.name = (*ctorCls).className;
                     if ((*e).as.call.genericArgCount > 0u && (*e).as.call.genericArgs) {
                         t.genericArg = (*e).as.call.genericArgs[0];
@@ -2212,7 +2317,10 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                     }
                 }
                 if (obj) {
+                    bool savedObjExp = (*sc).hasExpectedRet;
+                    (*sc).hasExpectedRet = false;
                     VexInferredType ot = VexCheck_inferType(sc, obj);
+                    (*sc).hasExpectedRet = savedObjExp;
                     if (ot.isKnown && !ot.isSlice && ot.name.len > 0u) {
                         readonly VexFile *recvCls = VexCheck_findClass((*sc).files, (*sc).fileCount, ot.name);
                         if (recvCls) {
@@ -2398,6 +2506,19 @@ bool VexCheck_validateRangeLit(VexScope *sc, readonly VexExpr *e)
     return true;
 }
 
+static bool VexCheck_isFnSigType(VexStr ty)
+{
+    if (ty.len < 3u || ty.data[ty.len - 1u] != ')') {
+        return false;
+    }
+    for (bytes i = 1u; i + 1u < ty.len; i++) {
+        if (ty.data[i] == '(') {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool VexCheck_typesCompatible(readonly VexScope *sc, VexStr dstTy, bool dstSlice, VexInferredType src)
 {
     if (!src.isKnown || dstTy.len == 0u) {
@@ -2405,6 +2526,14 @@ bool VexCheck_typesCompatible(readonly VexScope *sc, VexStr dstTy, bool dstSlice
     }
     if (VexStr_equalsC(dstTy, "any") || VexStr_equalsC(src.name, "any")) {
         return true;
+    }
+    if (!dstSlice && !src.isSlice) {
+        bool dstFnSig = VexCheck_isFnSigType(dstTy);
+        bool srcFnSig = VexCheck_isFnSigType(src.name);
+        if ((dstFnSig && (VexStr_equalsC(src.name, "fn") || srcFnSig)) ||
+            (VexStr_equalsC(dstTy, "fn") && srcFnSig)) {
+            return true;
+        }
     }
     if (VexStr_equalsC(src.name, "null")) {
         if (!dstSlice && VexCheck_isNonNullableScalar(dstTy)) {
@@ -2826,6 +2955,333 @@ fn VexCheck_checkGenericArity(VexScope *sc, VexStr typeName, bytes genericArgCou
     }
 }
 
+/**
+ * Classifies one of the 14 semantic/storage #primitive wrappers into its
+ * canonical wrapper ID (0 if not a wrapper).
+ * @param name bare type name (no mangled generic suffix)
+ * @return wrapper ID in 1..14, or 0 for non-wrappers
+ */
+static u32 VexCheck_wrapperKind(VexStr name)
+{
+    if (VexStr_equalsC(name, "secure")) {
+        return 1u;
+    }
+    if (VexStr_equalsC(name, "transient")) {
+        return 2u;
+    }
+    if (VexStr_equalsC(name, "virtual")) {
+        return 3u;
+    }
+    if (VexStr_equalsC(name, "paged")) {
+        return 4u;
+    }
+    if (VexStr_equalsC(name, "sync")) {
+        return 5u;
+    }
+    if (VexStr_equalsC(name, "mail")) {
+        return 6u;
+    }
+    if (VexStr_equalsC(name, "lazy")) {
+        return 7u;
+    }
+    if (VexStr_equalsC(name, "atomic")) {
+        return 8u;
+    }
+    if (VexStr_equalsC(name, "reactive")) {
+        return 9u;
+    }
+    if (VexStr_equalsC(name, "future")) {
+        return 10u;
+    }
+    if (VexStr_equalsC(name, "maybe")) {
+        return 11u;
+    }
+    if (VexStr_equalsC(name, "probable")) {
+        return 12u;
+    }
+    if (VexStr_equalsC(name, "coexist")) {
+        return 13u;
+    }
+    if (VexStr_equalsC(name, "array") || VexStr_equalsC(name, "Array")) {
+        return 14u;
+    }
+    return 0u;
+}
+
+/**
+ * Splits a mangled generic type string (such as "maybe_array_u8" or "array_f32")
+ * into its leading wrapper name and remaining payload suffix.
+ * @param sc      active checker scope (used to avoid colliding with real class names)
+ * @param raw     type string to inspect
+ * @param outHead receives the bare wrapper name when matched
+ * @param outTail receives the remaining mangled payload after '_' (empty if bare)
+ * @return wrapper ID in 1..14 when matched, or 0 if not a wrapper
+ */
+static u32 VexCheck_splitMangledWrapper(VexScope *sc, VexStr raw, VexStr *outHead, VexStr *outTail)
+{
+    u32 direct = VexCheck_wrapperKind(raw);
+    if (direct != 0u) {
+        *outHead = raw;
+        (*outTail).data = nullptr;
+        (*outTail).len = 0u;
+        return direct;
+    }
+    if (VexCheck_findClass((*sc).files, (*sc).fileCount, raw) != nullptr) {
+        return 0u;
+    }
+    bytes sep = 0u;
+    bool foundSep = false;
+    for (bytes i = 0u; i < raw.len; i++) {
+        if (raw.data[i] == '_') {
+            sep = i;
+            foundSep = true;
+            break;
+        }
+    }
+    if (!foundSep || sep == 0u) {
+        return 0u;
+    }
+    VexStr head = VexStr_fromParts(raw.data, sep);
+    u32 kind = VexCheck_wrapperKind(head);
+    if (kind == 0u) {
+        return 0u;
+    }
+    *outHead = head;
+    if (sep + 1u < raw.len) {
+        *outTail = VexStr_fromParts(raw.data + sep + 1u, raw.len - sep - 1u);
+    } else {
+        (*outTail).data = nullptr;
+        (*outTail).len = 0u;
+    }
+    return kind;
+}
+
+/**
+ * Evaluates the 4-tier wrapper nesting matrix for outerKind<innerKind<...>>.
+ * @param outerKind outer wrapper ID (1..14)
+ * @param innerKind inner wrapper ID (1..14)
+ * @return nullptr when whitelisted, or a short plain-English rejection reason
+ */
+static string VexCheck_wrapperPairReason(u32 outerKind, u32 innerKind)
+{
+    if (innerKind == 1u || innerKind == 2u) {
+        return "secure<T> and transient<T> are sealed outermost domains and cannot be nested inside another wrapper";
+    }
+    if (outerKind == 1u) {
+        if (innerKind == 3u || innerKind == 4u) {
+            return "secure<T> cannot wrap GPU/disk storage domains";
+        }
+        return nullptr;
+    }
+    if (outerKind == 2u) {
+        if (innerKind == 11u || innerKind == 12u || innerKind == 13u || innerKind == 14u) {
+            return nullptr;
+        }
+        return "transient<T> is scope-bound scratch memory and cannot own locks, async handles, or GPU/disk resources";
+    }
+    if (outerKind == 3u) {
+        if (innerKind == 14u) {
+            return nullptr;
+        }
+        return "virtual<T> lives in GPU VRAM and can only wrap scalars, string, or array<POD>";
+    }
+    if (outerKind == 4u) {
+        if (innerKind == 14u) {
+            return nullptr;
+        }
+        return "paged<T> is disk mmap storage and requires array<POD>";
+    }
+    if (outerKind == 8u) {
+        if (innerKind == 14u) {
+            return nullptr;
+        }
+        return "atomic<T> only supports lock-free scalars or array<T>";
+    }
+    if (outerKind == 5u) {
+        if (innerKind == 7u || innerKind == 11u || innerKind == 12u || innerKind == 13u ||
+            innerKind == 3u || innerKind == 4u || innerKind == 14u) {
+            return nullptr;
+        }
+        return "sync<T> cannot wrap lock-free, reactive, or async wrappers";
+    }
+    if (outerKind == 6u) {
+        if (innerKind == 11u || innerKind == 12u || innerKind == 13u || innerKind == 14u) {
+            return nullptr;
+        }
+        return "mail<T> triple-buffers value snapshots and cannot wrap locks, async handles, or GPU/disk resources";
+    }
+    if (outerKind == 9u) {
+        if (innerKind == 11u || innerKind == 12u || innerKind == 13u || innerKind == 14u) {
+            return nullptr;
+        }
+        return "reactive<T> is already atomic with callbacks and cannot wrap other concurrent, async, or GPU/disk wrappers";
+    }
+    if (outerKind == 7u) {
+        if (innerKind == 11u || innerKind == 12u || innerKind == 13u ||
+            innerKind == 3u || innerKind == 4u || innerKind == 14u) {
+            return nullptr;
+        }
+        return "lazy<T> cannot wrap concurrent or async wrappers (use sync<lazy<T>> for thread-safe lazy init)";
+    }
+    if (outerKind == 10u) {
+        if (innerKind == 11u || innerKind == 12u || innerKind == 13u ||
+            innerKind == 3u || innerKind == 4u || innerKind == 14u) {
+            return nullptr;
+        }
+        return "future<T> cannot wrap concurrent wrappers; place concurrency outside or return a value";
+    }
+    if (outerKind == 11u) {
+        if (innerKind == 12u || innerKind == 13u || innerKind == 3u || innerKind == 4u || innerKind == 14u) {
+            return nullptr;
+        }
+        return "maybe<T> cannot wrap concurrent or future wrappers (prefer future<maybe<T>> or sync<maybe<T>>)";
+    }
+    if (outerKind == 12u) {
+        if (innerKind == 13u || innerKind == 14u) {
+            return nullptr;
+        }
+        return "probable<T> carries confidence on values only (prefer maybe<probable<T>> or future<probable<T>>)";
+    }
+    if (outerKind == 13u) {
+        if (innerKind == 11u || innerKind == 12u || innerKind == 3u || innerKind == 4u || innerKind == 14u) {
+            return nullptr;
+        }
+        return "coexist<T...> arms cannot be concurrent or future wrappers (prefer future<coexist<...>>)";
+    }
+    if (outerKind == 14u) {
+        if (innerKind == 14u || innerKind == 8u || innerKind == 11u || innerKind == 12u || innerKind == 13u) {
+            return nullptr;
+        }
+        return "array<T> cannot hold OS, GPU, disk, lock, or async wrappers directly";
+    }
+    return nullptr;
+}
+
+/**
+ * Recursively validates wrapper payload and nesting laws for outerName<innerRaw>.
+ * @param sc           active checker scope
+ * @param outerName    outer wrapper name
+ * @param outerKind    outer wrapper ID (1..14)
+ * @param innerRaw     inner generic argument string (may be mangled nested wrapper)
+ * @param inHardware   true when inside virtual<...> or paged<...> (forbids non-POD leaves)
+ * @param line         source line
+ * @param col          source column
+ */
+static fn VexCheck_validateWrapperPayload(VexScope *sc, VexStr outerName, u32 outerKind,
+                                          VexStr innerRaw, bool inHardware, u32 line, u32 col)
+{
+    if (innerRaw.len == 0u) {
+        return;
+    }
+    if (VexStr_equalsC(innerRaw, "fn") || VexStr_equalsC(innerRaw, "void")) {
+        if (outerKind == 14u) {
+            vex_err_generic_bound_array_cannot_hold_elements(
+                (*sc).filename, (u32)(line), (u32)(col),
+                VexStr_fromParts(innerRaw.data, (bytes)((i32) innerRaw.len)),
+                VexStr_fromParts(innerRaw.data, (bytes)((i32) innerRaw.len)));
+        } else if (outerKind == 3u) {
+            vex_err_generic_bound_virtual_cannot_store_gpu_vram(
+                (*sc).filename, (u32)(line), (u32)(col),
+                VexStr_fromParts(innerRaw.data, (bytes)((i32) innerRaw.len)),
+                VexStr_fromParts(innerRaw.data, (bytes)((i32) innerRaw.len)));
+        } else if (outerKind == 6u) {
+            vex_err_generic_bound_mail_cannot_store_triple_buffered(
+                (*sc).filename, (u32)(line), (u32)(col),
+                VexStr_fromParts(innerRaw.data, (bytes)((i32) innerRaw.len)),
+                VexStr_fromParts(innerRaw.data, (bytes)((i32) innerRaw.len)));
+        } else {
+            vex_err_generic_bound_wrapper_void_payload(
+                (*sc).filename, (u32)(line), (u32)(col),
+                VexStr_fromParts(outerName.data, (bytes)((i32) outerName.len)),
+                VexStr_fromParts(innerRaw.data, (bytes)((i32) innerRaw.len)));
+        }
+        (*sc).hadError = true;
+        return;
+    }
+
+    VexStr innerHead;
+    VexStr innerTail;
+    memset(&innerHead, 0, sizeof(VexStr));
+    memset(&innerTail, 0, sizeof(VexStr));
+    u32 innerKind = VexCheck_splitMangledWrapper(sc, innerRaw, &innerHead, &innerTail);
+
+    if (outerKind == 8u) {
+        bool isAtomicArray = (innerKind == 14u);
+        bool okScalar = VexCheck_isScalarAtomicType(innerRaw, false) ||
+                        ((*sc).currentFile && VexCheck_isClassGenericParam((*sc).currentFile, innerRaw));
+        if (!okScalar && !isAtomicArray) {
+            vex_err_generic_bound_atomic_requires_lock_free_scalar(
+                (*sc).filename, (u32)(line), (u32)(col),
+                VexStr_fromParts(innerRaw.data, (bytes)((i32) innerRaw.len)));
+            (*sc).hadError = true;
+            return;
+        }
+        if (isAtomicArray && innerTail.len > 0u) {
+            VexCheck_validateWrapperPayload(sc, innerHead, innerKind, innerTail, false, line, col);
+        }
+        return;
+    }
+
+    if (outerKind == 4u) {
+        bool isGenericParam = (*sc).currentFile && VexCheck_isClassGenericParam((*sc).currentFile, innerRaw);
+        bool isSlicePayload = innerRaw.len >= 2u &&
+                              innerRaw.data[innerRaw.len - 2u] == '[' &&
+                              innerRaw.data[innerRaw.len - 1u] == ']';
+        if (!isGenericParam && innerKind != 14u && !isSlicePayload) {
+            vex_err_generic_bound_paged_requires_array_payload(
+                (*sc).filename, (u32)(line), (u32)(col),
+                VexStr_fromParts(innerRaw.data, (bytes)((i32) innerRaw.len)));
+            (*sc).hadError = true;
+            return;
+        }
+    }
+
+    if (innerKind != 0u) {
+        if (outerKind == innerKind && outerKind != 14u) {
+            vex_err_generic_bound_wrapper_self_nesting(
+                (*sc).filename, (u32)(line), (u32)(col),
+                VexStr_fromParts(outerName.data, (bytes)((i32) outerName.len)),
+                VexStr_fromParts(innerRaw.data, (bytes)((i32) innerRaw.len)));
+            (*sc).hadError = true;
+            return;
+        }
+        if (inHardware && innerKind != 14u) {
+            vex_err_generic_bound_wrapper_nesting_forbidden(
+                (*sc).filename, (u32)(line), (u32)(col),
+                VexStr_fromParts(outerName.data, (bytes)((i32) outerName.len)),
+                VexStr_fromParts(innerRaw.data, (bytes)((i32) innerRaw.len)),
+                "GPU virtual<T> and disk paged<T> payloads can only hold POD elements");
+            (*sc).hadError = true;
+            return;
+        }
+        string reason = VexCheck_wrapperPairReason(outerKind, innerKind);
+        if (reason) {
+            vex_err_generic_bound_wrapper_nesting_forbidden(
+                (*sc).filename, (u32)(line), (u32)(col),
+                VexStr_fromParts(outerName.data, (bytes)((i32) outerName.len)),
+                VexStr_fromParts(innerRaw.data, (bytes)((i32) innerRaw.len)),
+                reason);
+            (*sc).hadError = true;
+            return;
+        }
+        if (innerTail.len > 0u) {
+            bool nextHw = inHardware || outerKind == 3u || outerKind == 4u;
+            VexCheck_validateWrapperPayload(sc, innerHead, innerKind, innerTail, nextHw, line, col);
+        }
+        return;
+    }
+
+    if (outerKind == 3u || inHardware) {
+        readonly VexFile *innerCls = VexCheck_findClass((*sc).files, (*sc).fileCount, innerRaw);
+        if (innerCls && !(*innerCls).isPrimitive && !(*innerCls).isScalar) {
+            vex_err_generic_bound_virtual_cannot_store_cpu_heap(
+                (*sc).filename, (u32)(line), (u32)(col),
+                VexStr_fromParts(innerRaw.data, (bytes)((i32) innerRaw.len)));
+            (*sc).hadError = true;
+        }
+    }
+}
+
 fn VexCheck_checkGenericBounds(VexScope *sc, VexStr typeName, const VexStr *genericArgs,
                                       bytes genericArgCount, u32 line, u32 col)
 {
@@ -2924,79 +3380,12 @@ fn VexCheck_checkGenericBounds(VexScope *sc, VexStr typeName, const VexStr *gene
             }
         }
     }
-    if (VexStr_equalsC(typeName, "atomic")) {
-        VexStr inner = genericArgs[0];
-        bool ok = VexCheck_isScalarAtomicType(inner, false) ||
-                  ((*sc).currentFile && VexCheck_isClassGenericParam((*sc).currentFile, inner));
-        if (!ok) {
-            vex_err_generic_bound_atomic_requires_lock_free_scalar((*sc).filename, (u32)(line), (u32)(col), VexStr_fromParts(inner.data, (bytes)((i32) inner.len)));
-            (*sc).hadError = true;
-        }
-        return;
-    }
-    if (VexStr_equalsC(typeName, "array") || VexStr_equalsC(typeName, "Array")) {
-        VexStr inner = genericArgs[0];
-        if (VexStr_equalsC(inner, "fn") || VexStr_equalsC(inner, "void")) {
-            vex_err_generic_bound_array_cannot_hold_elements((*sc).filename, (u32)(line), (u32)(col), VexStr_fromParts(inner.data, (bytes)((i32) inner.len)), VexStr_fromParts(inner.data, (bytes)((i32) inner.len)));
-            (*sc).hadError = true;
-        }
-        return;
-    }
-    if (VexStr_equalsC(typeName, "virtual")) {
-        VexStr inner = genericArgs[0];
-        if (VexStr_equalsC(inner, "fn") || VexStr_equalsC(inner, "void")) {
-            vex_err_generic_bound_virtual_cannot_store_gpu_vram((*sc).filename, (u32)(line), (u32)(col), VexStr_fromParts(inner.data, (bytes)((i32) inner.len)), VexStr_fromParts(inner.data, (bytes)((i32) inner.len)));
-            (*sc).hadError = true;
-            return;
-        }
-        readonly VexFile *innerCls = VexCheck_findClass((*sc).files, (*sc).fileCount, inner);
-        if (innerCls && !(*innerCls).isPrimitive && !(*innerCls).isScalar) {
-            vex_err_generic_bound_virtual_cannot_store_cpu_heap((*sc).filename, (u32)(line), (u32)(col), VexStr_fromParts(inner.data, (bytes)((i32) inner.len)));
-            (*sc).hadError = true;
-        }
-        return;
-    }
-    if (VexStr_equalsC(typeName, "mail")) {
-        VexStr inner = genericArgs[0];
-        if (VexStr_equalsC(inner, "fn") || VexStr_equalsC(inner, "void")) {
-            vex_err_generic_bound_mail_cannot_store_triple_buffered((*sc).filename, (u32)(line), (u32)(col), VexStr_fromParts(inner.data, (bytes)((i32) inner.len)), VexStr_fromParts(inner.data, (bytes)((i32) inner.len)));
-            (*sc).hadError = true;
-        }
-        return;
-    }
-    if (VexStr_equalsC(typeName, "secure") || VexStr_equalsC(typeName, "transient")) {
-        VexStr inner = genericArgs[0];
-        if (VexStr_equalsC(inner, "fn") || VexStr_equalsC(inner, "void")) {
-            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)(line), (u32)(col),
-                    "%s:%u:%u: error: [GENERIC-BOUND]: %.*s<%.*s> cannot store void/fn payload\n",
-                    (*sc).filename, (u32)(line), (u32)(col),
-                    (i32) typeName.len, typeName.data,
-                    (i32) inner.len, inner.data);
-            (*sc).hadError = true;
-        }
-        return;
-    }
-    if (VexStr_equalsC(typeName, "paged")) {
-        VexStr inner = genericArgs[0];
-        if (VexStr_equalsC(inner, "fn") || VexStr_equalsC(inner, "void")) {
-            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)(line), (u32)(col),
-                    "%s:%u:%u: error: [PAGED-SIZE]: paged<%.*s> cannot store void/fn payload\n",
-                    (*sc).filename, (u32)(line), (u32)(col),
-                    (i32) inner.len, inner.data);
-            (*sc).hadError = true;
-            return;
-        }
-        bool isGenericParam = (*sc).currentFile && VexCheck_isClassGenericParam((*sc).currentFile, inner);
-        bool isArrayPayload = VexStr_equalsC(inner, "array") || VexStr_equalsC(inner, "Array") ||
-                              (inner.len > 6u && memcmp(inner.data, "array_", 6u) == 0) ||
-                              (inner.len > 6u && memcmp(inner.data, "Array_", 6u) == 0) ||
-                              (inner.len >= 2u && inner.data[inner.len - 2u] == '[' && inner.data[inner.len - 1u] == ']');
-        if (!isGenericParam && !isArrayPayload) {
-            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)(line), (u32)(col),
-                    "%s:%u:%u: error: [PAGED-SIZE]: paged<%.*s> requires an array<T> or bulk payload >= 16384 bytes (OS page granularity)\n",
-                    (*sc).filename, (u32)(line), (u32)(col),
-                    (i32) inner.len, inner.data);
-            (*sc).hadError = true;
+    u32 outerWrapperKind = VexCheck_wrapperKind(typeName);
+    if (outerWrapperKind != 0u) {
+        for (bytes g = 0u; g < genericArgCount; g++) {
+            VexCheck_validateWrapperPayload(sc, typeName, outerWrapperKind, genericArgs[g],
+                                            outerWrapperKind == 3u || outerWrapperKind == 4u,
+                                            line, col);
         }
     }
 }
@@ -3470,8 +3859,14 @@ static bool VexCheck_exprAllocates(readonly VexFile *files, bytes fileCount,
                         return true;
                     }
                     readonly VexFile *tc = VexCheck_findClass(files, fileCount, (*cal).as.lit);
-                    if (tc && (*tc).hasStruct && !(*tc).isPrimitive && !(*tc).isScalar) {
-                        return true;
+                    if (tc && !(*tc).isPrimitive && !(*tc).isScalar) {
+                        readonly VexFile *hc = tc;
+                        for (u32 hd = 0u; hc && hd < 16u; hd++) {
+                            if ((*hc).hasStruct) {
+                                return true;
+                            }
+                            hc = (*hc).parentName.len > 0u ? VexCheck_findClass(files, fileCount, (*hc).parentName) : nullptr;
+                        }
                     }
                     if (cls) {
                         readonly VexMethod *sm = VexCheck_findMethod(cls, (*cal).as.lit);
@@ -3758,17 +4153,21 @@ readonly VexMethod *VexCheck_findConstructOverload(readonly VexFile *cls, bytes 
     if (!cls) {
         return nullptr;
     }
+    readonly VexMethod *variadicMatch = nullptr;
     for (bytes i = 0u; i < (*cls).methodCount; i++) {
         readonly VexMethod *m = &(*cls).methods[i];
         if ((*m).isConstruct) {
             if (hasAnyCtor) {
                 *hasAnyCtor = true;
             }
-            if ((*m).paramCount == argCount) {
+            if (!(*m).isVariadic && (*m).paramCount == argCount) {
                 return m;
+            }
+            if ((*m).isVariadic && (*m).paramCount > 0u && argCount + 1u >= (*m).paramCount && !variadicMatch) {
+                variadicMatch = m;
             }
         }
     }
-    return nullptr;
+    return variadicMatch;
 }
 
