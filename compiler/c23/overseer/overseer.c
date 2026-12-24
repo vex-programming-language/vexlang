@@ -111,7 +111,7 @@ bool vex_overseer_is_known_type(readonly VexOverseer *ov, readonly VexFile *ctxF
         VexStr_equalsC(name, "Object") || VexStr_equalsC(name, "Enum") ||
         VexStr_equalsC(name, "ObjC") || VexStr_equalsC(name, "String") ||
         VexStr_equalsC(name, "Bool") || VexStr_equalsC(name, "Number") ||
-        VexStr_equalsC(name, "Struct") ||
+        VexStr_equalsC(name, "Struct") || VexStr_equalsC(name, "param") ||
         VexStr_equalsC(name, "Iterable") || VexStr_equalsC(name, "Annotation")) {
         return true;
     }
@@ -473,6 +473,24 @@ readonly VexEnumDecl *vex_overseer_find_enum(readonly VexOverseer *ov, VexStr na
  * @param outOwner optional output receiving the declaring class
  * @return matching VexField pointer or nullptr
  */
+bool vex_overseer_has_struct(readonly VexOverseer *ov, readonly VexFile *cls)
+{
+    if (!cls) {
+        return false;
+    }
+    readonly VexFile *cur = cls;
+    for (u32 depth = 0u; cur && depth < 16u; depth++) {
+        if ((*cur).hasStruct) {
+            return true;
+        }
+        if (!ov || (*cur).parentName.len == 0u) {
+            break;
+        }
+        cur = vex_overseer_find_class(ov, (*cur).parentName);
+    }
+    return false;
+}
+
 readonly VexField *vex_overseer_find_field(readonly VexOverseer *ov,
                                            readonly VexFile *cls,
                                            VexStr name,
@@ -951,6 +969,7 @@ static fn VexOverseer_resolveAnnotDecls(VexOverseer *ov, bool *ok)
             pol.item = item;
             pol.allowedTargets = ANNOT_TARGET_ANY;
             pol.retention = (u8) VEX_ANNOT_RET_SOURCE;
+            pol.category = 0u;
             pol.repeatable = false;
             pol.inherited = false;
             pol.hasExplicitPolicy = false;
@@ -961,23 +980,28 @@ static fn VexOverseer_resolveAnnotDecls(VexOverseer *ov, bool *ok)
                                  (*init).as.call.callee != nullptr &&
                                  (*(*init).as.call.callee).kind == VEX_EXPR_IDENT &&
                                  VexStr_equalsC((*(*init).as.call.callee).as.lit, "Annotation") &&
-                                 (*init).as.call.argCount == 4u;
+                                 ((*init).as.call.argCount == 4u || (*init).as.call.argCount == 5u);
                 if (!validCall) {
                     vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32) (*item).line, 1u,
-                            "%s:%u:1: error: [ANNOT-POLICY]: Annotation '#%.*s' descriptor must be Annotation(targets, retention, repeatable, inherited)\n",
+                            "%s:%u:1: error: [ANNOT-POLICY]: Annotation '#%.*s' descriptor must be Annotation(targets, retention, repeatable, inherited[, category])\n",
                             (*f).filename, (u32) (*item).line,
                             (i32) (*item).name.len, (*item).name.data);
                     *ok = false;
                 } else {
                     u64 tval = 0u;
                     u64 rval = 0u;
+                    u64 cval = 0u;
                     readonly VexExpr *eRep = (*init).as.call.args[2];
                     readonly VexExpr *eInh = (*init).as.call.args[3];
                     bool tOk = VexOverseer_evalAnnotConstU64(ov, (*init).as.call.args[0], &tval);
                     bool rOk = VexOverseer_evalAnnotConstU64(ov, (*init).as.call.args[1], &rval) && rval <= 2u;
                     bool repOk = eRep != nullptr && (*eRep).kind == VEX_EXPR_BOOL;
                     bool inhOk = eInh != nullptr && (*eInh).kind == VEX_EXPR_BOOL;
-                    if (!tOk || !rOk || !repOk || !inhOk) {
+                    bool catOk = true;
+                    if ((*init).as.call.argCount == 5u) {
+                        catOk = VexOverseer_evalAnnotConstU64(ov, (*init).as.call.args[4], &cval) && cval <= 6u;
+                    }
+                    if (!tOk || !rOk || !repOk || !inhOk || !catOk) {
                         vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32) (*item).line, 1u,
                                 "%s:%u:1: error: [ANNOT-POLICY]: Annotation '#%.*s' descriptor arguments must be compile-time constants\n",
                                 (*f).filename, (u32) (*item).line,
@@ -986,6 +1010,7 @@ static fn VexOverseer_resolveAnnotDecls(VexOverseer *ov, bool *ok)
                     } else {
                         pol.allowedTargets = (u32) tval;
                         pol.retention = (u8) rval;
+                        pol.category = (u8) cval;
                         pol.repeatable = (*eRep).as.boolVal;
                         pol.inherited = (*eInh).as.boolVal;
                         pol.hasExplicitPolicy = true;
@@ -1251,6 +1276,10 @@ static fn VexOverseerReach_scanExpr(VexOverseerReach *rt, bytes curFi, readonly 
                     bytes tfi = 0u;
                     if (VexOverseerReach_findFile(rt, (*cal).as.lit, &tfi)) {
                         VexOverseerReach_markConstructors(rt, tfi);
+                        if (VexStr_equalsC((*cal).as.lit, "VertexCompute") ||
+                            VexStr_equalsC((*cal).as.lit, "FragmentFunction")) {
+                            VexOverseerReach_markByName(rt, tfi, VexStr_fromC("_fromCompiled"));
+                        }
                     }
                     VexOverseerReach_markByName(rt, curFi, (*cal).as.lit);
                 } else if ((*cal).kind == VEX_EXPR_MEMBER && (*cal).as.member.object) {
@@ -1389,6 +1418,9 @@ static fn VexOverseerReach_scanStmts(VexOverseerReach *rt, bytes curFi,
                 break;
             case VEX_STMT_DECONSTRUCT:
                 VexOverseerReach_scanExpr(rt, curFi, (*s).as.decon.target);
+                if ((*s).as.decon.replacement) {
+                    VexOverseerReach_scanExpr(rt, curFi, (*s).as.decon.replacement);
+                }
                 VexOverseerReach_markNameEverywhere(rt, VexStr_fromC("close"));
                 break;
             case VEX_STMT_EXPR:
@@ -1597,46 +1629,6 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
         readonly VexFile *f = &files[i];
         readonly VexFile *parent = nullptr;
 
-        string slash = strrchr((*f).filename, '/');
-        string baseName = slash ? slash + 1 : (*f).filename;
-        bool isExactManifestFile = strcmp(baseName, "manifest.vex") == 0;
-
-        if (!(*f).isFromVexc && (*f).isManifest) {
-            if (!isExactManifestFile) {
-                vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, 1u, 1u,
-                        "%s:1:1: error: [MANIFEST]: #manifest block is only allowed in 'manifest.vex'\n",
-                        (*f).filename);
-                ok = false;
-            }
-            if ((*f).manifest.name.len == 0u) {
-                vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, 1u, 1u,
-                        "%s:1:1: error: [MANIFEST]: #manifest requires a non-empty 'name'\n",
-                        (*f).filename);
-                ok = false;
-            }
-            if ((*f).manifest.tier.len > 0u &&
-                !VexStr_equalsC((*f).manifest.tier, "consistent") &&
-                !VexStr_equalsC((*f).manifest.tier, "volatile")) {
-                vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, 1u, 1u,
-                        "%s:1:1: error: [MANIFEST]: 'tier' must be \"consistent\" or \"volatile\"\n",
-                        (*f).filename);
-                ok = false;
-            }
-            if ((*f).manifest.mount.len > 0u &&
-                !VexOverseer_packageValidFormat((*f).manifest.mount)) {
-                vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, 1u, 1u,
-                        "%s:1:1: error: [MANIFEST]: invalid mount path '%.*s'\n",
-                        (*f).filename, (i32) (*f).manifest.mount.len, (*f).manifest.mount.data);
-                ok = false;
-            }
-            continue;
-        }
-        if (!(*f).isFromVexc && isExactManifestFile) {
-            vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, 1u, 1u,
-                    "%s:1:1: error: [MANIFEST]: 'manifest.vex' is reserved for #manifest { ... } declarations\n",
-                    (*f).filename);
-            ok = false;
-        }
 
         if (!(*f).isFromVexc && (*f).outerClassName.len == 0u && (*f).className.len > 0u &&
             !VexOverseer_filenameMatchesClass((*f).filename, (*f).className) &&
@@ -1904,6 +1896,10 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
                                                      (*f).fields[fi].genericArgCount,
                                                      (*f).fields[fi].line, &ok);
             }
+            if (parent && vex_overseer_find_field(ov, parent, (*f).fields[fi].name, nullptr) != nullptr) {
+                vex_err_scope_duplicate_struct_field((*f).filename, (u32)((*f).fields[fi].line), VexStr_fromParts((*f).fields[fi].name.data, (bytes)((i32) (*f).fields[fi].name.len)), VexStr_fromParts((*f).className.data, (bytes)((i32) (*f).className.len)));
+                ok = false;
+            }
             for (bytes fj = fi + 1u; fj < (*f).fieldCount; fj++) {
                 if (VexStr_equals((*f).fields[fi].name, (*f).fields[fj].name)) {
                     vex_err_scope_duplicate_struct_field((*f).filename, (u32)((*f).fields[fj].line), VexStr_fromParts((*f).fields[fj].name.data, (bytes)((i32) (*f).fields[fj].name.len)), VexStr_fromParts((*f).className.data, (bytes)((i32) (*f).className.len)));
@@ -1962,21 +1958,21 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
             if ((*meth).isInterface) {
                 if (!(*f).isAbstract) {
                     vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32)((*meth).line), 1u,
-                            "%s:%u:1: error: [INTERFACE]: #interface method '%.*s' must be declared inside an abstract class\n",
+                            "%s:%u:1: error: [REFLECT]: #reflect method '%.*s' must be declared inside an abstract class\n",
                             (*f).filename, (u32)((*meth).line),
                             (i32) (*meth).name.len, (*meth).name.data);
                     ok = false;
                 }
                 if (!(*meth).hasSelf || (*meth).paramCount == 0u || !(*meth).params[0].isSelf) {
                     vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32)((*meth).line), 1u,
-                            "%s:%u:1: error: [INTERFACE]: #interface method '%.*s' must take 'self' as parameter 0\n",
+                            "%s:%u:1: error: [REFLECT]: #reflect method '%.*s' must take 'self' as parameter 0\n",
                             (*f).filename, (u32)((*meth).line),
                             (i32) (*meth).name.len, (*meth).name.data);
                     ok = false;
                 }
                 if ((*meth).isPrivate || (*meth).isAbstract || (*meth).isIntrinsic || (*meth).isExtern) {
                     vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32)((*meth).line), 1u,
-                            "%s:%u:1: error: [INTERFACE]: #interface method '%.*s' cannot be private, abstract, #intrinsic, or #extern\n",
+                            "%s:%u:1: error: [REFLECT]: #reflect method '%.*s' cannot be private, abstract, #intrinsic, or #extern\n",
                             (*f).filename, (u32)((*meth).line),
                             (i32) (*meth).name.len, (*meth).name.data);
                     ok = false;
@@ -2047,35 +2043,33 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
                                                      (*meth).line, &ok);
             }
             if (!(*meth).isConstruct && !(*meth).isDeconstruct && !(*meth).isExtern && (*meth).name.len > 0u) {
-                bool hasEarlierSameName = false;
-                for (bytes prev = 0u; prev < m; prev++) {
-                    readonly VexMethod *earlier = &(*f).methods[prev];
-                    if (!(*earlier).isConstruct && !(*earlier).isDeconstruct && !(*earlier).isExtern &&
-                        VexStr_equals((*earlier).name, (*meth).name)) {
-                        hasEarlierSameName = true;
-                        break;
+                bytes sameNameCount = 0u;
+                for (bytes k = 0u; k < (*f).methodCount; k++) {
+                    readonly VexMethod *other = &(*f).methods[k];
+                    if (!(*other).isConstruct && !(*other).isDeconstruct && !(*other).isExtern &&
+                        VexStr_equals((*other).name, (*meth).name)) {
+                        sameNameCount = sameNameCount + 1u;
                     }
                 }
-                if (hasEarlierSameName) {
+                if (sameNameCount >= 2u) {
                     bool hasOverloadAnnot = false;
-                    for (bytes a = 0u; a < (*meth).annotCount; a++) {
-                        if (VexStr_equalsC((*meth).annots[a].name, "overload")) {
+                    for (bytes ai = 0u; ai < (*meth).annotCount; ai++) {
+                        if (VexStr_equalsC((*meth).annots[ai].name, "overload")) {
                             hasOverloadAnnot = true;
                             break;
                         }
                     }
                     if (!hasOverloadAnnot) {
-                        vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32) (*meth).line, 1u,
-                                "%s:%u:1: error: [OVERLOAD]: overloaded method '%.*s.%.*s' must be annotated with '#overload'\n",
-                                (*f).filename, (u32) (*meth).line,
-                                (i32) (*f).className.len, (*f).className.data,
-                                (i32) (*meth).name.len, (*meth).name.data);
-                        ok = false;
+                        vex_diag_emit_raw(VEX_DIAG_WARN, (*f).filename, (u32) (*meth).line, 0u,
+                                          "%s:%u: warning [W-OVERLOAD]: method '%.*s.%.*s' is overloaded; add #overload for readability\n",
+                                          (*f).filename, (u32) (*meth).line,
+                                          (i32) (*f).className.len, (*f).className.data,
+                                          (i32) (*meth).name.len, (*meth).name.data);
                     }
                 }
                 for (bytes k = m + 1u; k < (*f).methodCount; k++) {
                     readonly VexMethod *other = &(*f).methods[k];
-                    if (!(*other).isConstruct && !(*other).isDeconstruct &&
+                    if (!(*other).isConstruct && !(*other).isDeconstruct && !(*other).isExtern &&
                         VexStr_equals((*other).name, (*meth).name) &&
                         (*other).paramCount == (*meth).paramCount &&
                         (*other).isVariadic == (*meth).isVariadic) {
@@ -2088,7 +2082,9 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
                                 break;
                             }
                         }
-                        if (sameSig) {
+                        bool sameRet = VexStr_equals((*meth).returnType, (*other).returnType) &&
+                                       (*meth).returnIsSlice == (*other).returnIsSlice;
+                        if (sameSig && sameRet) {
                             vex_err_overload_duplicate_method_identical_parameter_signature((*f).filename, (u32)((*other).line), VexStr_fromParts((*f).className.data, (bytes)((i32) (*f).className.len)), VexStr_fromParts((*other).name.data, (bytes)((i32) (*other).name.len)));
                             ok = false;
                         }
@@ -2115,7 +2111,7 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
                 }
             }
             if ((*meth).isConstruct) {
-                if (!(*f).hasStruct) {
+                if (!vex_overseer_has_struct(ov, f)) {
                     vex_err_ctor_construct_requires_struct_block((*f).filename, (u32)((*meth).line), VexStr_fromParts((*f).className.data, (bytes)((i32) (*f).className.len)));
                     ok = false;
                 }
@@ -2124,8 +2120,40 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
                     if ((*other).isConstruct &&
                         (*other).paramCount == (*meth).paramCount &&
                         (*other).isVariadic == (*meth).isVariadic) {
-                        vex_err_ctor_duplicate_construct_parameter((*f).filename, (u32)((*other).line), (bytes)((*meth).paramCount));
-                        ok = false;
+                        bool sameCtorSig = true;
+                        for (bytes p = 0u; p < (*meth).paramCount; p++) {
+                            readonly VexParam *pa = &(*meth).params[p];
+                            readonly VexParam *pb = &(*other).params[p];
+                            if ((*pa).isFnParam != (*pb).isFnParam) {
+                                sameCtorSig = false;
+                                break;
+                            }
+                            if ((*pa).isFnParam) {
+                                if (!VexStr_equals((*pa).fnReturnType, (*pb).fnReturnType) ||
+                                    (*pa).fnParamCount != (*pb).fnParamCount ||
+                                    (*pa).fnParamHasPack != (*pb).fnParamHasPack) {
+                                    sameCtorSig = false;
+                                    break;
+                                }
+                                for (bytes fp = 0u; fp < (*pa).fnParamCount; fp++) {
+                                    if (!VexStr_equals((*pa).fnParamTypes[fp], (*pb).fnParamTypes[fp])) {
+                                        sameCtorSig = false;
+                                        break;
+                                    }
+                                }
+                                if (!sameCtorSig) {
+                                    break;
+                                }
+                            } else if (!VexStr_equals((*pa).typeName, (*pb).typeName) ||
+                                       (*pa).isSlice != (*pb).isSlice) {
+                                sameCtorSig = false;
+                                break;
+                            }
+                        }
+                        if (sameCtorSig) {
+                            vex_err_ctor_duplicate_construct_parameter((*f).filename, (u32)((*other).line), (bytes)((*meth).paramCount));
+                            ok = false;
+                        }
                     }
                 }
             }
@@ -2144,7 +2172,7 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
             }
             if (!(*owner).isAbstract) {
                 vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32)((*ie).line), 1u,
-                        "%s:%u:1: error: [IMPLEMENTS]: '%.*s' must be an abstract class to provide #interface methods\n",
+                        "%s:%u:1: error: [IMPLEMENTS]: '%.*s' must be an abstract class to provide #reflect methods\n",
                         (*f).filename, (u32)((*ie).line),
                         (i32) (*ie).ownerClass.len, (*ie).ownerClass.data);
                 ok = false;
@@ -2152,7 +2180,7 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
             readonly VexMethod *im = vex_overseer_find_method(owner, (*ie).methodName);
             if (!im || !(*im).isInterface) {
                 vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32)((*ie).line), 1u,
-                        "%s:%u:1: error: [IMPLEMENTS]: '%.*s::%.*s' is not a #interface method\n",
+                        "%s:%u:1: error: [IMPLEMENTS]: '%.*s::%.*s' is not a #reflect method\n",
                         (*f).filename, (u32)((*ie).line),
                         (i32) (*ie).ownerClass.len, (*ie).ownerClass.data,
                         (i32) (*ie).methodName.len, (*ie).methodName.data);

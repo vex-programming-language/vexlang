@@ -37,6 +37,7 @@ typedef struct VexAnnotPolicy {
     u8                          retention;
     bool                        repeatable;
     bool                        inherited;
+    u8                          category;
     bool                        hasExplicitPolicy;
 } VexAnnotPolicy;
 
@@ -121,12 +122,12 @@ readonly VexMethod *vex_overseer_find_method_ancestors(readonly VexOverseer *ov,
                                                        readonly VexFile **outOwner);
 
 /**
- * Finds an adopted #interface method along a class and its ancestor #implements blocks.
+ * Finds an adopted #reflect method along a class and its ancestor #implements blocks.
  * @param ov       populated overseer state
  * @param cls      starting class
  * @param name     adopted method name
- * @param outOwner optional output receiving the abstract class declaring the #interface method
- * @return matching #interface VexMethod pointer or nullptr
+ * @param outOwner optional output receiving the abstract class declaring the #reflect method
+ * @return matching #reflect VexMethod pointer or nullptr
  */
 readonly VexMethod *vex_overseer_find_impl_method(readonly VexOverseer *ov,
                                                   readonly VexFile *cls,
@@ -221,6 +222,14 @@ bool vex_overseer_get_annot_policy(readonly VexOverseer *ov,
  * @return true when the type is known
  */
 bool vex_overseer_is_known_type(readonly VexOverseer *ov, readonly VexFile *ctxFile, VexStr name);
+
+/**
+ * Checks whether a class declares a struct block or inherits one from an ancestor class.
+ * @param ov  populated overseer state (may be nullptr, falls back to local hasStruct)
+ * @param cls class file to inspect
+ * @return true when cls or any ancestor declares a struct block
+ */
+bool vex_overseer_has_struct(readonly VexOverseer *ov, readonly VexFile *cls);
 
 /**
  * Looks up a param tagged union declaration by name in ctxFile or any loaded file.
