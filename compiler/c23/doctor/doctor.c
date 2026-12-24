@@ -452,8 +452,12 @@ static bool VexDoctor_analyzeMethod(readonly VexOverseer *ov, readonly VexFile *
         if ((*meth).params[p].name.len > 0u) {
             VexStr pty = (*meth).params[p].typeName;
             bool psl = (*meth).params[p].isSlice;
-            if ((*meth).params[p].isVariadic && pty.len == 0u) {
-                pty = VexStr_fromC("string");
+            if ((*meth).params[p].isVariadic) {
+                if ((*meth).params[p].isFnParam) {
+                    pty = VexStr_fromC("u64");
+                } else if (pty.len == 0u) {
+                    pty = VexStr_fromC("string");
+                }
                 psl = true;
             }
             bytes pidx = VexDoctor_addSlot(&mc, (*meth).params[p].name, pty, psl,
@@ -760,6 +764,9 @@ static bool VexDoctor_isGpuLegalType(readonly VexOverseer *ov, readonly VexFile 
     if (vex_overseer_find_enum(ov, name) != nullptr) {
         return true;
     }
+    if (VexStr_equalsC(name, "GraphicsImage")) {
+        return true;
+    }
     readonly VexFile *cls = vex_overseer_find_class(ov, name);
     if (cls && ((*cls).isPrimitive || (*cls).isScalar)) {
         return true;
@@ -840,6 +847,10 @@ static bool VexDoctor_isGpuIntrinsic(readonly VexFile *ownerCls, readonly VexMet
         return true;
     }
     if (VexStr_equalsC((*ownerCls).className, "Array") && VexStr_equalsC((*m).name, "length")) {
+        return true;
+    }
+    if (VexStr_equalsC((*ownerCls).className, "GraphicsImage") &&
+        (VexStr_equalsC((*m).name, "getColor") || VexStr_equalsC((*m).name, "sample"))) {
         return true;
     }
     return false;
@@ -1487,6 +1498,9 @@ static fn VexDoctor_checkDiscreteStmt(VexDocDiscreteCtx *ctx, readonly VexStmt *
             break;
         case VEX_STMT_DECONSTRUCT:
             VexDoctor_checkDiscreteExpr(ctx, (*s).as.decon.target);
+            if ((*s).as.decon.replacement) {
+                VexDoctor_checkDiscreteExpr(ctx, (*s).as.decon.replacement);
+            }
             break;
         case VEX_STMT_IF:
             VexDoctor_checkDiscreteExpr(ctx, (*s).as.ifStmt.cond);
@@ -1598,6 +1612,20 @@ static bool VexDoctor_checkDiscreteMethod(readonly VexOverseer *ov,
                     VexStr_fromParts((*m).name.data, (bytes) ((i32) (*m).name.len)),
                     VexStr_fromParts((*m).params[dp].name.data, (bytes) ((i32) (*m).params[dp].name.len)));
                 ok = false;
+            } else if ((*m).params[dp].isAnonParam || (*m).params[dp].paramFieldCount > 0u) {
+                for (bytes pfi = 0u; pfi < (*m).params[dp].paramFieldCount; pfi++) {
+                    VexStr fty = (*m).params[dp].paramFieldTypes[pfi];
+                    if (!VexDoctor_isGpuLegalType(ov, f, fty)) {
+                        vex_err_discrete_discrete_method_parameter_has_non(
+                            (*f).filename, (u32) ((*m).params[dp].line),
+                            VexStr_fromParts((*m).name.data, (bytes) ((i32) (*m).name.len)),
+                            VexStr_fromParts((*m).params[dp].paramFieldNames[pfi].data,
+                                             (bytes) ((i32) (*m).params[dp].paramFieldNames[pfi].len)),
+                            VexStr_fromParts(fty.data, (bytes) ((i32) fty.len)),
+                            "");
+                        ok = false;
+                    }
+                }
             } else {
                 VexStr pty = (*m).params[dp].typeName.len > 0u
                              ? (*m).params[dp].typeName

@@ -70,7 +70,7 @@ static bool VexDoctor_isClassHandleType(readonly VexOverseer *ov, VexStr typeNam
     if (!cls || (*cls).isPrimitive || (*cls).isScalar) {
         return false;
     }
-    return (*cls).hasStruct || (*cls).isAbstract;
+    return vex_overseer_has_struct(ov, cls) || (*cls).isAbstract;
 }
 
 static u32 VexDoctor_newBlock(VexDocCfgBuilder *b)
@@ -620,6 +620,9 @@ fn VexDoctor_collectSlotsStmts(VexDocMethodCtx *mc, VexStmt *readonly *stmts, by
                 break;
             case VEX_STMT_DECONSTRUCT:
                 VexDoctor_collectSlotsExpr(mc, (*s).as.decon.target);
+                if ((*s).as.decon.replacement) {
+                    VexDoctor_collectSlotsExpr(mc, (*s).as.decon.replacement);
+                }
                 break;
             case VEX_STMT_BLOCK:
                 VexDoctor_collectSlotsStmts(mc, (*s).as.block.stmts, (*s).as.block.count);
@@ -1175,7 +1178,9 @@ bytes VexDoctor_resolveLenTarget(readonly VexDocMethodCtx *mc, readonly VexExpr 
             return (bytes) -1;
         }
     }
-    if ((*e).kind == VEX_EXPR_MEMBER && VexStr_equalsC((*e).as.member.field, "len")) {
+    if ((*e).kind == VEX_EXPR_MEMBER &&
+        (VexStr_equalsC((*e).as.member.field, "len") ||
+         VexStr_equalsC((*e).as.member.field, "length"))) {
         return VexDoctor_resolveSliceSlot(mc, (*e).as.member.object);
     }
     return (bytes) -1;

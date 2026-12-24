@@ -1782,7 +1782,7 @@ static VexInterval VexDoctor_inferSliceLen(readonly VexDocMethodCtx *mc,
     if ((*e).kind == VEX_EXPR_CALL && (*e).as.call.callee) {
         readonly VexExpr *cal = (*e).as.call.callee;
         if ((*cal).kind == VEX_EXPR_IDENT && VexStr_equalsC((*cal).as.lit, "Array") &&
-            (*e).as.call.argCount == 1u) {
+            (*e).as.call.argCount >= 1u) {
             return VexDoctor_evalInterval(mc, st, (*e).as.call.args[0]);
         }
         if ((*cal).kind == VEX_EXPR_MEMBER && (*cal).as.member.object) {
@@ -1989,9 +1989,24 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
             if ((*s).as.varDecl.init && (*(*s).as.varDecl.init).kind == VEX_EXPR_IDENT) {
                 bytes src = VexDoctor_findSlot(mc, (*(*s).as.varDecl.init).as.lit, false);
                 if (src != (bytes) -1) {
+                    bool lhsIsMaybe = !(*mc).slots[idx].isSlice &&
+                                      (VexStr_equalsC((*mc).slots[idx].typeName, "maybe") ||
+                                       VexStr_equalsC((*mc).slots[idx].typeName, "Maybe"));
+                    if (emitDiag && !lhsIsMaybe &&
+                        (*mc).slots[idx].isHandle && !(*mc).slots[idx].isSlice &&
+                        (*mc).slots[src].isHandle && !(*mc).slots[src].isSlice &&
+                        (*st).nullSt[src] == VEX_NULL_DEFINITELY_NULL) {
+                        vex_err_null_copy_provably_null_handle(
+                            (*(*mc).file).filename, (u32)((*s).line), (u32)((*s).col),
+                            VexStr_fromParts((*mc).slots[src].name.data, (bytes)((i32) (*mc).slots[src].name.len)),
+                            VexStr_fromParts((*mc).slots[idx].name.data, (bytes)((i32) (*mc).slots[idx].name.len)));
+                        (*mc).hadError = true;
+                    }
                     bool lhsIsOwnedWrapper = !(*mc).slots[idx].isSlice &&
                                              (VexStr_equalsC((*mc).slots[idx].typeName, "virtual") ||
                                               VexStr_equalsC((*mc).slots[idx].typeName, "Virtual") ||
+                                              VexStr_equalsC((*mc).slots[idx].typeName, "paged") ||
+                                              VexStr_equalsC((*mc).slots[idx].typeName, "Paged") ||
                                               VexStr_equalsC((*mc).slots[idx].typeName, "mail") ||
                                               VexStr_equalsC((*mc).slots[idx].typeName, "Mail") ||
                                               VexStr_equalsC((*mc).slots[idx].typeName, "secure") ||
@@ -2198,10 +2213,9 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                                          (*st).nullSt[idx] != VEX_NULL_DEFINITELY_NULL;
                         if ((liveOwned || liveClose) && !VexDoctor_hasOtherLiveMustAlias(mc, st, idx)) {
                             if (emitDiag) {
-                                vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*s).line, (*s).col,
-                                        "%s:%u:%u: error: [LEAK-OVERWRITE]: cannot overwrite sole live owner '%.*s' before deconstruct or transfer\n",
-                                        (*(*mc).file).filename, (*s).line, (*s).col,
-                                        (i32) (*mc).slots[idx].name.len, (*mc).slots[idx].name.data);
+                                vex_err_leak_overwrite_cannot_overwrite_sole_live_owner(
+                                    (*(*mc).file).filename, (u32)((*s).line), (u32)((*s).col),
+                                    VexStr_fromParts((*mc).slots[idx].name.data, (bytes)((i32) (*mc).slots[idx].name.len)));
                                 (*mc).hadError = true;
                             }
                         }
@@ -2231,9 +2245,24 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                     if ((*s).as.assign.value && (*(*s).as.assign.value).kind == VEX_EXPR_IDENT) {
                         bytes src = VexDoctor_findSlot(mc, (*(*s).as.assign.value).as.lit, false);
                         if (src != (bytes) -1 && src != idx) {
+                            bool lhsIsMaybe = !(*mc).slots[idx].isSlice &&
+                                              (VexStr_equalsC((*mc).slots[idx].typeName, "maybe") ||
+                                               VexStr_equalsC((*mc).slots[idx].typeName, "Maybe"));
+                            if (emitDiag && !lhsIsMaybe &&
+                                (*mc).slots[idx].isHandle && !(*mc).slots[idx].isSlice &&
+                                (*mc).slots[src].isHandle && !(*mc).slots[src].isSlice &&
+                                (*st).nullSt[src] == VEX_NULL_DEFINITELY_NULL) {
+                                vex_err_null_copy_provably_null_handle(
+                                    (*(*mc).file).filename, (u32)((*s).line), (u32)((*s).col),
+                                    VexStr_fromParts((*mc).slots[src].name.data, (bytes)((i32) (*mc).slots[src].name.len)),
+                                    VexStr_fromParts((*mc).slots[idx].name.data, (bytes)((i32) (*mc).slots[idx].name.len)));
+                                (*mc).hadError = true;
+                            }
                             bool lhsIsOwnedWrapper = !(*mc).slots[idx].isSlice &&
                                                      (VexStr_equalsC((*mc).slots[idx].typeName, "virtual") ||
                                                       VexStr_equalsC((*mc).slots[idx].typeName, "Virtual") ||
+                                                      VexStr_equalsC((*mc).slots[idx].typeName, "paged") ||
+                                                      VexStr_equalsC((*mc).slots[idx].typeName, "Paged") ||
                                                       VexStr_equalsC((*mc).slots[idx].typeName, "mail") ||
                                                       VexStr_equalsC((*mc).slots[idx].typeName, "Mail") ||
                                                       VexStr_equalsC((*mc).slots[idx].typeName, "secure") ||
@@ -2333,20 +2362,30 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
 
         case VEX_STMT_DECONSTRUCT: {
             readonly VexExpr *tgt = (*s).as.decon.target;
+            readonly VexExpr *repl = (*s).as.decon.replacement;
+            bool isNullSafe = (*s).as.decon.isNullSafe;
+            if (repl) {
+                VexDoctor_checkExprUse(mc, st, repl, emitDiag);
+                VexDoctor_markExprReads(mc, st, repl, false);
+            }
             if (tgt && (*tgt).kind == VEX_EXPR_IDENT) {
                 bytes idx = VexDoctor_findSlot(mc, (*tgt).as.lit, false);
                 if (idx != (bytes) -1) {
-                    if ((*st).nullSt[idx] == VEX_NULL_DEFINITELY_NULL) {
+                    if ((*st).nullSt[idx] == VEX_NULL_DEFINITELY_NULL && !isNullSafe) {
                         if (emitDiag) {
                             vex_err_null_cannot_deconstruct_provably_null_handle((*(*mc).file).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*tgt).as.lit.data, (bytes)((i32) (*tgt).as.lit.len)));
                             (*mc).hadError = true;
                         }
-                    } else if ((*st).live[idx] == VEX_LIVENESS_DECONSTRUCTED ||
-                               (*st).live[idx] == VEX_LIVENESS_MAYBE_DEAD) {
+                    } else if (((*st).live[idx] == VEX_LIVENESS_DECONSTRUCTED ||
+                                (*st).live[idx] == VEX_LIVENESS_MAYBE_DEAD) && !isNullSafe) {
                         if (emitDiag) {
                             vex_err_double_free_was_already_deconstructed_line((*(*mc).file).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*tgt).as.lit.data, (bytes)((i32) (*tgt).as.lit.len)), (u32)((*st).deconLine[idx]));
                             (*mc).hadError = true;
                         }
+                    } else if (repl) {
+                        (*st).live[idx] = VEX_LIVENESS_ALIVE;
+                        (*st).deconLine[idx] = 0u;
+                        (*st).nullSt[idx] = VexDoctor_evalExprNull(mc, st, repl);
                     } else {
                         bytes words = (*st).aliasWords;
                         u64 freedStack[4];
@@ -2401,13 +2440,24 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                        (*tgt).as.member.object && (*(*tgt).as.member.object).kind == VEX_EXPR_SELF) {
                 bytes idx = VexDoctor_findSlot(mc, (*tgt).as.member.field, true);
                 if (idx != (bytes) -1) {
-                    if ((*st).live[idx] == VEX_LIVENESS_DECONSTRUCTED ||
-                        (*st).live[idx] == VEX_LIVENESS_MAYBE_DEAD) {
+                    if (((*st).live[idx] == VEX_LIVENESS_DECONSTRUCTED ||
+                         (*st).live[idx] == VEX_LIVENESS_MAYBE_DEAD) && !isNullSafe) {
                         if (emitDiag) {
                             vex_err_double_free_self_was_already_deconstructed_line((*(*mc).file).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*tgt).as.member.field.data, (bytes)((i32) (*tgt).as.member.field.len)), (u32)((*st).deconLine[idx]));
                             (*mc).hadError = true;
                         }
-                    } else {
+                    } else if (repl) {
+                        (*st).live[idx] = VEX_LIVENESS_ALIVE;
+                        (*st).deconLine[idx] = 0u;
+                        (*st).nullSt[idx] = VexDoctor_evalExprNull(mc, st, repl);
+                        if ((*repl).kind == VEX_EXPR_IDENT) {
+                            bytes ridx = VexDoctor_findSlot(mc, (*repl).as.lit, false);
+                            if (ridx != (bytes) -1) {
+                                (*st).escaped[ridx] = 1u;
+                                (*st).ownsHandle[ridx] = 0u;
+                            }
+                        }
+                    } else if (!isNullSafe) {
                         (*st).live[idx] = VEX_LIVENESS_DECONSTRUCTED;
                         (*st).deconLine[idx] = (*s).line;
                     }
