@@ -3,6 +3,7 @@
 #include "diag/diag.h"
 #include "check/check.h"
 #include "doctor/doctor.h"
+#include "emit/emit_air_metallib.h"
 #include "emit/emit_gpu.h"
 #include "front/vex_front.h"
 #include "lex/lex.h"
@@ -936,44 +937,9 @@ i32 VexCli_run(int argc, char **argv)
                 VexFile file;
                 if (vex_lex_all(&arena, src, srcLen, argv[2], &toks) &&
                     vex_parse_file(&arena, &toks, argv[2], src, &file)) {
-                    if (file.isManifest) {
-                        ok = true;
-                        printf("manifest %.*s\n", (i32) file.manifest.name.len,
-                               file.manifest.name.data ? file.manifest.name.data : "");
-                        if (file.manifest.package.len > 0u) {
-                            printf("  package: %.*s\n", (i32) file.manifest.package.len, file.manifest.package.data);
-                        }
-                        if (file.manifest.mount.len > 0u) {
-                            printf("  mount: %.*s\n", (i32) file.manifest.mount.len, file.manifest.mount.data);
-                        }
-                        if (file.manifest.tier.len > 0u) {
-                            printf("  tier: %.*s\n", (i32) file.manifest.tier.len, file.manifest.tier.data);
-                        }
-                        if (file.manifest.version.len > 0u) {
-                            printf("  version: %.*s\n", (i32) file.manifest.version.len, file.manifest.version.data);
-                        }
-                        if (file.manifest.minVexc.len > 0u) {
-                            printf("  min_vexc: %.*s\n", (i32) file.manifest.minVexc.len, file.manifest.minVexc.data);
-                        }
-                        if (file.manifest.hasPrivileged) {
-                            printf("  privileged: %s\n", file.manifest.privileged ? "true" : "false");
-                        }
-                        if (file.manifest.depCount > 0u) {
-                            printf("  deps:");
-                            for (bytes di = 0u; di < file.manifest.depCount; di++) {
-                                printf("%s%.*s", di == 0u ? " " : ", ",
-                                       (i32) file.manifest.deps[di].len, file.manifest.deps[di].data);
-                            }
-                            printf("\n");
-                        }
-                        if (file.packageDoc.len > 0u) {
-                            printf("\n  %.*s\n", (i32) file.packageDoc.len, file.packageDoc.data);
-                        }
-                    } else {
-                        ok = vex_compactor_pack_file(&arena, nullptr, nullptr, &file, &unit);
-                        if (ok) {
-                            vex_compactor_print_docs(&unit, stdout);
-                        }
+                    ok = vex_compactor_pack_file(&arena, nullptr, nullptr, &file, &unit);
+                    if (ok) {
+                        vex_compactor_print_docs(&unit, stdout);
                     }
                 }
             }
@@ -1004,6 +970,48 @@ i32 VexCli_run(int argc, char **argv)
             ok = vex_compactor_emit_arm64_macos(&unit, out, true);
             if (outPath) {
                 fclose(out);
+            }
+        }
+        VexCompilerArena_destroy(&arena);
+        return ok ? 0 : 1;
+    }
+
+    if (strcmp(cmd, "metallib") == 0) {
+        string vexcPath = nullptr;
+        string outPath = nullptr;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+                outPath = argv[++i];
+            } else if (!vexcPath) {
+                vexcPath = argv[i];
+            }
+        }
+        if (!vexcPath || !outPath) {
+            vex_diag_emit_raw(VEX_DIAG_NOTE, nullptr, 0u, 0u, "usage: vexc metallib <file.vexc> -o <out.metallib>\n");
+            VexCompilerArena_destroy(&arena);
+            return 1;
+        }
+        VexCompUnit unit;
+        bool ok = vex_compactor_read_file(&arena, vexcPath, &unit);
+        if (ok) {
+            VexAirMetallib lib;
+            u32 fnCount = 0u;
+            ok = vex_air_emit_unit_metallib(&arena, &unit, &lib, &fnCount);
+            if (!ok) {
+                vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "vexc: no #discrete shader methods found or AIR emission failed in '%s'\n", vexcPath);
+            } else {
+                FILE *fp = fopen(outPath, "wb");
+                if (!fp) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "vexc: cannot open '%s' for writing\n", outPath);
+                    ok = false;
+                } else {
+                    bytes written = fwrite(lib.data, 1u, lib.len, fp);
+                    fclose(fp);
+                    ok = (written == lib.len);
+                    if (ok) {
+                        printf("vexc: emitted AIR .metallib '%s' (%u shader(s), %zu bytes)\n", outPath, fnCount, lib.len);
+                    }
+                }
             }
         }
         VexCompilerArena_destroy(&arena);
@@ -1729,7 +1737,7 @@ i32 VexCli_run(int argc, char **argv)
     bytes userFileCount = fileCount;
     if (ok) {
         static readonly string preludeNames[] = {
-            "Primitive", "AnnotationTarget", "AnnotationRetention", "Annotation", "Array", "Atomic", "Coexist", "Final", "Future",
+            "Primitive", "AnnotationTarget", "AnnotationRetention", "AnnotationCategory", "Annotation", "Array", "Atomic", "Coexist", "Final", "Future",
             "Lazy", "Mail", "Maybe", "Paged", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual",
             "Vec2", "Vec3", "Vec4", "Mat2", "Mat3", "Mat4", "Rect",
         };
@@ -1943,7 +1951,6 @@ i32 VexCli_run(int argc, char **argv)
                 }
             }
             if (VexCli_isBuiltinSkip(files[fi].className) ||
-                files[fi].isManifest ||
                 files[fi].isFromVexc ||
                 (files[fi].isDocument && files[fi].className.len == 0u)) {
                 continue;
@@ -1991,11 +1998,15 @@ i32 VexCli_run(int argc, char **argv)
             } else {
                 for (bytes fi = 0u; fi < fileCount; fi++) {
                     for (bytes ii = 0u; ii < files[fi].importCount; ii++) {
-                        if (VexStr_equalsC(files[fi].imports[ii].className, "ObjC")) {
+                        VexStr ic = files[fi].imports[ii].className;
+                        if (VexStr_equalsC(ic, "ObjC") || VexStr_equalsC(ic, "Metal") ||
+                            VexStr_equalsC(ic, "GraphicsDevice") || VexStr_equalsC(ic, "GraphicsBuffer") ||
+                            VexStr_equalsC(ic, "GraphicsCompute")) {
                             VexCli_addAutoLinkLib(&arena, &linkLibs, "objc");
                             VexCli_addAutoFramework(&arena, &frameworks, "Foundation");
                             VexCli_addAutoFramework(&arena, &frameworks, "AppKit");
                             VexCli_addAutoFramework(&arena, &frameworks, "QuartzCore");
+                            VexCli_addAutoFramework(&arena, &frameworks, "Metal");
                         }
                     }
                     for (bytes ei = 0u; ei < files[fi].externCount; ei++) {
