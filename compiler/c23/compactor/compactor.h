@@ -315,6 +315,7 @@ typedef struct VexCompLocal {
     bool   autoDrop;
     VexStr paramDeclName;
     VexStr paramVariant;
+    readonly VexParam *paramPackAst;
 } VexCompLocal;
 
 /**
@@ -352,6 +353,10 @@ typedef struct VexCompLowerer {
     u32                    *synthMethIdx;
     u32                     synthCount;
     u32                     synthCap;
+    u16                     airSlotNameIdx[16];
+    VexStr                  airSlotMethName[16];
+    VexStr                  airSlotEntryName[16];
+    u32                     airSlotCount;
 } VexCompLowerer;
 
 /**
