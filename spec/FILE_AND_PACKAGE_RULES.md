@@ -35,9 +35,10 @@
 - Missing `#import` targets or unknown class names fail with `[IMPORT]` / `[CLASS]` (class not found).
 - Importing an `Annotation`-bearing class brings its `#annotationName(...)` directives into scope; name collisions require `#ClassName.annotationName(...)` (`[ANNOT]`).
 
-## 5. CLI Entry Convention (`vexlang run FileName.main`)
+## 5. CLI Entry Convention (`vexlang run FileName.vex`)
 
+- Entry points are regular `.vex` files declaring `i32 main(string... args) {}` (no separate `.main` file extension).
 - Use the `vexlang` CLI driver (`tools/vexlang`) from any project directory:
-  - `cd path && vexlang run FileName.main` resolves `FileName.vex` (or `FileName.main.vex`), resolves transitive `#import` dependencies and `core/shim/*.c|.m` + frameworks automatically, builds into `.vexbuild/<FileName>/`, and executes `main()`.
-  - `vexlang build FileName.main [-o <bin>]` builds an executable or static archive (`--lib`).
-  - `vexlang export FileName.main [-o <dir>]` exports a standalone `c23/` bundle + compiled binary.
+  - `cd path && vexlang run FileName.vex` resolves transitive `#import` dependencies and `core/shim/*.c|.m` + frameworks automatically, builds into `.vexbuild/<FileName>/`, and executes `main()`.
+  - `vexlang build FileName.vex [-o <bin>]` builds an executable or static archive (`--lib`).
+  - `vexlang export FileName.vex [-o <dir>]` exports a standalone `c23/` bundle + compiled binary.

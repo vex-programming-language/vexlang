@@ -8,7 +8,7 @@ This directory is the canonical rulebook for **vex lang**. Every rule has a stab
 | :--- | :--- |
 | `SPEC.md` | High-level v0 specification (frozen 23-keyword surface) and `core/` package map |
 | `LEXICAL_RULES.md` | Source encoding, identifiers, spellings, 23 reserved words, `u32` default, numeric/string/char literals, forbidden syntax |
-| `FILE_AND_PACKAGE_RULES.md` | One-class-per-file, case-sensitive naming, duplicate-file bans, `#package`, `#import`, and `vexlang run FileName.main` |
+| `FILE_AND_PACKAGE_RULES.md` | One-class-per-file, case-sensitive naming, duplicate-file bans, `#package`, `#import`, and `vexlang run FileName.vex` |
 | `SEMANTIC_RULES.md` | `#final`, `atomic`, `u32` default, `re` arenas, `utf8[]`, `T[]`, `deconstruct`, `abstract` inheritance, `Enum`, `Annotation`, `switch`, errors |
 
 ## Master Rule ID Table

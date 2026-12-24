@@ -21,16 +21,21 @@
   - `utf8` is an 8-bit UTF-8 code unit; `utf8[]` is a mutable UTF-8 slice backed by `core.lang.UTF8`.
   - `string` is an immutable UTF-8 view (`s.len`, `s[i]`, `s[first, last]`, `String.sub(s, start, end)`, `String(utf8[] buf)`).
 - **No raw array pointers or fixed `T[N]` types (`LIFE-003`):** Use `T[]` (`T[n]`, cleared via `{}`, copied via `Array.copy(src)`).
-- **Universal `deconstruct(obj)` (`LIFE-004`):**
-  - Custom `deconstruct(self)` declarations are forbidden; classes owning OS resources define `close(self)`, which `deconstruct(obj)` invokes automatically before poisoning the block.
-  - `deconstruct(x)` accepts class handles or `T[]` blocks only (`[LIFE]` on primitives/null).
-  - Use after `deconstruct(x)` (including aliases, loop back-edges, and unreturned branches) is `[UAF]`.
-  - Double `deconstruct(x)` without reconstruction is `[DOUBLE-FREE]`.
-- **Nullability (`NULL-001`):** Use `#notnull` on parameters/returns; literal `null` or provably-null dereferences fail with `[NULL]`.
+- **Universal `deconstruct(...)` intrinsic (`LIFE-004`):**
+  - **[LIVE]** Custom `deconstruct(self)` declarations are forbidden; classes owning OS resources define `close(self)`, which `deconstruct(obj)` invokes automatically before poisoning the block.
+  - **[LIVE]** `deconstruct(x)` accepts class handles or `T[]` blocks only (`[LIFE]` on primitives/null). Use after `deconstruct(x)` (including aliases, loop back-edges, and unreturned branches) is `[UAF]`; double `deconstruct(x)` without reconstruction is `[DOUBLE-FREE]`.
+  - **[DESIGN]** Compile-time-only deconstruction contract (Doctor):
+    - **No local `deconstruct(localVar)`:** Local variables are compiler-managed and auto-deconstruct at scope exit; manual `deconstruct` on locals is forbidden (use an inner scope or helper function for early release).
+    - **No conditional, loop, or concurrent standalone `deconstruct`:** Standalone `deconstruct(...)` is illegal inside `if`, `switch`, `for`, `while`, and `atomic`/`sync` blocks. This restriction is viral across calls: any function that deconstructs a parameter cannot be called inside branches, loops, or concurrent blocks.
+    - **No `deconstruct` on pinned or escaped handles:** `static`, `#final`, and container/field-escaped handles cannot be manually deconstructed; pinned handles tear down at exit and escaped handles are reclaimed by their owning container/region prune pass.
+    - **Atomic replace-deconstruct & null-safe intrinsics:** `deconstruct(slot ? replacement)` (destroy old value if non-null and install `replacement` atomically) and `deconstruct(slot?)` (idempotent null-safe destroy) are legal on unaliased owned `self.field`s and container slots inside `if` or `close()`, eliminating "maybe-dead" branch states without runtime drop flags.
+- **Nullability & object-as-boolean conditions (`NULL-001`):** Use `#notnull` on parameters/returns; literal `null` or provably-null dereferences fail with `[NULL]`. In `if`/`while` conditions, class handles, `fn` variables, and `any` are valid booleans (`if (obj)` lowers to `obj != null`, `if (!obj)` lowers to `obj == null`) with flow-sensitive null narrowing across `then`/`else` branches.
 
 ## 4. Inheritance, `Enum`, & `Annotation` (`INHERIT-001`, `ANNOT-001`)
 
-- **Sealed by default:** Concrete `class Name {}` cannot be inherited (`[INHERIT]`). Only `abstract class Base {}` can be inherited in a single acyclic downward chain (`[CYCLE]`, `[ABSTRACT]`). Subclass `struct {}` blocks inherit parent fields automatically.
+- **Sealed by default:** Concrete `class Name {}` cannot be inherited (`[INHERIT]`). Only `abstract class Base {}` can be inherited in a single acyclic downward chain (`[CYCLE]`, `[ABSTRACT]`).
+- **Inherited struct fields & no shadowing:** A subclass automatically inherits its parent's `struct {}` fields at offset 0 (no local `struct {}` block is required when adding no new fields). Redeclaring a field name that already exists in a parent class is rejected with `[SCOPE]`.
+- **Parent constructor delegation (`self(...)`):** Inside a subclass `construct(...)`, `self(args...)` delegates directly to the parent class's matching `construct(...)` (zero extra keywords; `#override` is for overridden methods, not constructors). Polymorphic base handles (`Base x = Sub(...)`) dispatch overridden `#override` methods dynamically across native ARM64, bytecode VM, and ARM64 JIT.
 - **`Enum` as a class:** Static `Enum` members inside a class (`Enum RED = 1;`) accessed as `Class.RED`, with exhaustive `switch` checking (`[SWITCH]`).
 - **`Annotation` as a class:** Static `Annotation` members (`Annotation #pragma(string... comment);`).
 
@@ -41,6 +46,7 @@
 - **Field not found (`[FIELD]`):** Reading/writing a missing or wrongly-cased field on `self` or an object.
 - **Undeclared identifier (`[IDENT]`):** Using an undeclared local, parameter, or constant.
 - **Arguments & varargs (`[ARG]` / `[VARARGS]` / `[OVERLOAD]`):** Mismatched arity/types, `T...` not in trailing position, or ambiguous overloads.
+- **Two-way overloading & `#overload` (`[OVERLOAD]` / `[W-OVERLOAD]`):** Overloaded methods on a class are disambiguated by both parameter types and expected return type (propagated from variable declarations, assignments, field/index stores, `return` statements, nested call parameter types, and explicit casts). Two methods collide only when both parameter signature and return type are identical. Unconstrained calls that still tie fail with `[OVERLOAD]`. Annotating overloaded methods with `#overload` is recommended for readability -- omitting it emits a non-fatal `[W-OVERLOAD]` warning.
 
 ## 6. Control Flow, Blocks, & Safety (`CTRL-001`, `CTRL-002`, `RETURN-001`, `BLOCK-001`, `SAFE-001`)
 
