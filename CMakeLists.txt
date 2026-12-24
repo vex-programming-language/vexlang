@@ -75,6 +75,8 @@ add_library(vex_front STATIC
     compiler/c23/check/check.c
     compiler/c23/substrate/substrate.c
     compiler/c23/emit/emit_gpu.c
+    compiler/c23/emit/emit_air_metallib.c
+    compiler/c23/compactor/compactor_trim.c
     compiler/c23/compactor/compactor_write.c
     compiler/c23/compactor/compactor_read.c
     compiler/c23/front/vex_front.c
@@ -90,10 +92,11 @@ target_compile_options(vexrun-script PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(vex_shims STATIC
     ../library/core/shim/watch_os.c
+    ../library/core/shim/vulkan.c
     ../volatile/shim/tty_os.c
     runtime/vex_runtime.c
 )
-target_include_directories(vex_shims PRIVATE runtime ../library/core ../library/core/shim ../volatile ../volatile/shim)
+target_include_directories(vex_shims PRIVATE runtime ../library/core ../library/core/shim ../volatile ../volatile/shim /opt/homebrew/include)
 target_compile_options(vex_shims PRIVATE -Os -Wall -Wextra)
 if(APPLE)
     target_compile_options(vex_shims PRIVATE -mmacosx-version-min=14.0)
