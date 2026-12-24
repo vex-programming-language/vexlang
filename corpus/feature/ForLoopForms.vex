@@ -20,7 +20,7 @@ class ForLoopForms {
         for (u32 r = 0; r < 2; r++) for (u32 c = 0; c < 3; c++) grid += 1;
 
         u32 rem = 3;
-        for (rem > 0) rem--;
+        while (rem > 0) rem--;
 
         array<u32> arrBuf = Array(3);
         u32[] arr = Array.view(arrBuf);

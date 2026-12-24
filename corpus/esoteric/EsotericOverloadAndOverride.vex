@@ -1,0 +1,114 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+
+/**
+ * Esoteric method overloading, constructor overloading, and #override
+ * dispatch combined in one hierarchy.
+ *
+ * Scope and Limitations:
+ * - Overloads differ by arity or parameter types; #overload is optional.
+ *
+ * Example:
+ * ```vex
+ * u32 a = calc.compute(4);
+ * u32 b = calc.compute(4, 5);
+ * ```
+ */
+class EsotericOverloadAndOverride {
+    abstract class Op {
+        struct {
+            u32 bias;
+        }
+
+        construct(u32 bias) {
+            self.bias = bias;
+        }
+
+        abstract u32 eval(self, u32 x);
+    }
+
+    class Adder : Op {
+        construct() {
+            self(10);
+        }
+
+        construct(u32 bias) {
+            self(bias);
+        }
+
+        #override u32 eval(self, u32 x) {
+            return x + self.bias;
+        }
+    }
+
+    class Multiplier : Op {
+        construct(u32 factor) {
+            self(factor);
+        }
+
+        #override u32 eval(self, u32 x) {
+            return x * self.bias;
+        }
+    }
+
+    /**
+     * Single-argument compute overload.
+     *
+     * @param a input value
+     * @return computed u32 result
+     */
+    u32 compute(u32 a) {
+        return a * 2;
+    }
+
+    /**
+     * Two-argument compute overload.
+     *
+     * @param a first operand
+     * @param b second operand
+     * @return computed u32 result
+     */
+    #overload
+    u32 compute(u32 a, u32 b) {
+        return a + b;
+    }
+
+    /**
+     * Three-argument compute overload.
+     *
+     * @param a first operand
+     * @param b second operand
+     * @param c third operand
+     * @return computed u32 result
+     */
+    #overload
+    u32 compute(u32 a, u32 b, u32 c) {
+        return a + b + c;
+    }
+
+    /**
+     * Entry point exercising method overloading and #override dispatch.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        u32 o1 = compute(5);
+        u32 o2 = compute(5, 7);
+        u32 o3 = compute(1, 2, 3);
+        if (o1 != 10 || o2 != 12 || o3 != 6) return 1;
+
+        Op a1 = Adder();
+        Op a2 = Adder(25);
+        Op m1 = Multiplier(4);
+        u32 r1 = a1.eval(5);
+        u32 r2 = a2.eval(5);
+        u32 r3 = m1.eval(5);
+        if (r1 != 15 || r2 != 30 || r3 != 20) return 2;
+
+        Console.println("EsotericOverloadAndOverride OK:", o1, o2, o3, r1, r2, r3);
+        return 0;
+    }
+}

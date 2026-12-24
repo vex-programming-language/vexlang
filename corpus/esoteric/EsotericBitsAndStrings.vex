@@ -1,0 +1,58 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+#import vex.lang.String
+
+/**
+ * Esoteric lexical, string-literal, and bit-level operations that look
+ * surprising at first glance but are legal Vex expressions.
+ *
+ * Scope and Limitations:
+ * - Exercises literal receivers ("hello".len, "hello"[i]), bit indexing on
+ *   integers, bit1..bit64 formatting, underscore digit separators, and ** power.
+ *
+ * Example:
+ * ```vex
+ * u32 n = "hello".len;
+ * ```
+ */
+class EsotericBitsAndStrings {
+    /**
+     * Entry point exercising bit-lane views and string/UTF-8 slicing.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        bytes litLen = "hello".len;
+        if (litLen != 5) return 1;
+
+        utf8 ch = "hello"[1];
+        if (ch != 101) return 2;
+
+        string sub = "hello world"[0, 5];
+        if (sub.len != 5) return 3;
+
+        u32 million = 1_000_000;
+        u32 mask = 0xFF_FF;
+        u32 bits = 0b1010_0101;
+        if (million != 1000000 || mask != 65535 || bits != 165) return 4;
+
+        u32 powVal = (u32) (2 ** 10);
+        if (powVal != 1024) return 5;
+
+        string bstr = "";
+        for (i32 i : [0, 64]) {
+            bstr += String.parse((bit1) ((u64) 900)[i]);
+        }
+        string direct = String.parse((bit64) 900);
+        if (bstr.len != 64 || direct.len != 64) return 6;
+
+        u32 lowByte = ((u32) 900)[0, 8];
+        if (lowByte != 132) return 7;
+
+        Console.println("EsotericBitsAndStrings OK:", litLen, powVal, (bit8) 42, lowByte);
+        return 0;
+    }
+}

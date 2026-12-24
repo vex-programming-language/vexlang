@@ -1,0 +1,105 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+
+/**
+ * Esoteric compiler contract annotations: #getter, #setter, #nonzero,
+ * #bounded, #notnull, #final, #hotcode, #coldcode, and explicit (fn)
+ * return-value discard.
+ *
+ * Scope and Limitations:
+ * - Exercises compile-time Doctor proofs alongside runtime execution.
+ *
+ * Example:
+ * ```vex
+ * u32 q = safeDiv(100, 4);
+ * ```
+ */
+class EsotericContracts {
+    class Gauge {
+        struct {
+            u32 reading;
+        }
+
+        construct(u32 initial) {
+            self.reading = initial;
+        }
+
+        #getter
+        u32 value(self) {
+            return self.reading;
+        }
+
+        #setter
+        fn setValue(self, u32 next) {
+            self.reading = next;
+        }
+    }
+
+    /**
+     * Divides numerator by a #nonzero proven divisor.
+     *
+     * @param num dividend
+     * @param den non-zero divisor
+     * @return integer quotient num / den
+     */
+    #hotcode
+    u32 safeDiv(u32 num, #nonzero u32 den) {
+        return num / den;
+    }
+
+    /**
+     * Reads the first two elements of a #bounded slice with hoisted proof.
+     *
+     * @param data slice proven to contain at least two elements
+     * @return sum of data[0] and data[1]
+     */
+    #hotcode
+    u32 headPairSum(#bounded u32[] data) {
+        if (data.len < 2) return 0;
+        return data[0] + data[1];
+    }
+
+    /**
+     * Cold-path helper returning a status code that callers may explicitly discard.
+     *
+     * @param x input seed
+     * @return x + 1
+     */
+    #coldcode
+    u32 sideNote(u32 x) {
+        return x + 1;
+    }
+
+    /**
+     * Entry point exercising contract annotations and Doctor proofs.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        #final u32 divisor = 5;
+        u32 q = safeDiv(100, divisor);
+        if (q != 20) return 1;
+
+        Gauge g = Gauge(10);
+        if (g.value() != 10) return 2;
+        g.setValue(35);
+        if (g.value() != 35) return 3;
+
+        array<u32> buf = Array(4);
+        buf[0] = 11;
+        buf[1] = 22;
+        buf[2] = 33;
+        buf[3] = 44;
+        u32 pair = headPairSum(buf[0, 4]);
+        deconstruct(buf);
+        if (pair != 33) return 4;
+
+        (fn) sideNote(99);
+
+        Console.println("EsotericContracts OK:", q, g.value(), pair);
+        return 0;
+    }
+}

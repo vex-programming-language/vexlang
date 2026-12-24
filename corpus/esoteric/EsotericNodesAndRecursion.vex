@@ -1,0 +1,99 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+
+/**
+ * Esoteric recursive functions (factorial, fibonacci, gcd) and recursive
+ * linked-list Node traversal using guarded base cases.
+ *
+ * Scope and Limitations:
+ * - Verifies Doctor [RECURSION] permits base-case-guarded recursion on both
+ *   static functions and self-referential Node handles.
+ *
+ * Example:
+ * ```vex
+ * u32 f = factorial(6);
+ * ```
+ */
+class EsotericNodesAndRecursion {
+    class Node {
+        struct {
+            u32 value;
+            bool hasNext;
+            Node next;
+        }
+
+        construct(u32 value) {
+            self.value = value;
+            self.hasNext = false;
+        }
+
+        construct(u32 value, Node next) {
+            self.value = value;
+            self.hasNext = true;
+            self.next = next;
+        }
+
+        u32 sumChain(self) {
+            if (!self.hasNext) return self.value;
+            return self.value + self.next.sumChain();
+        }
+    }
+
+    /**
+     * Computes n! recursively.
+     *
+     * @param n non-negative integer
+     * @return factorial of n
+     */
+    u32 factorial(u32 n) {
+        if (n <= 1) return 1;
+        return n * factorial(n - 1);
+    }
+
+    /**
+     * Computes the nth Fibonacci number recursively.
+     *
+     * @param n sequence index
+     * @return nth Fibonacci value
+     */
+    u32 fib(u32 n) {
+        if (n <= 1) return n;
+        return fib(n - 1) + fib(n - 2);
+    }
+
+    /**
+     * Computes greatest common divisor via Euclid's algorithm.
+     *
+     * @param a first value
+     * @param b second value
+     * @return gcd(a, b)
+     */
+    u32 gcd(u32 a, u32 b) {
+        if (b == 0) return a;
+        return gcd(b, a % b);
+    }
+
+    /**
+     * Entry point exercising recursive functions and linked node traversal.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        u32 f = factorial(6);
+        u32 fb = fib(10);
+        u32 g = gcd(48, 18);
+        if (f != 720 || fb != 55 || g != 6) return 1;
+
+        Node n3 = Node(30);
+        Node n2 = Node(20, n3);
+        Node n1 = Node(10, n2);
+        u32 chain = n1.sumChain();
+        if (chain != 60) return 2;
+
+        Console.println("EsotericNodesAndRecursion OK:", f, fb, g, chain);
+        return 0;
+    }
+}

@@ -1,0 +1,61 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+#import vex.lang.Object
+#import vex.reflection.Class
+#import vex.reflection.Field
+
+/**
+ * Esoteric metaprogramming: #reflect agnostic trait methods adopted via
+ * #implements, runtime Class.of / Class.fields / Object.* inspection, and
+ * custom Annotation declarations.
+ *
+ * Scope and Limitations:
+ * - Exercises reflection-driven mixins without compile-time macro expansion.
+ *
+ * Example:
+ * ```vex
+ * bytes n = item.fieldCount();
+ * ```
+ */
+class EsotericMetaprogramming {
+    Annotation #tag(string label);
+
+    abstract class ReflectTrait {
+        #reflect
+        string reflectType(self) {
+            return Object.typeName(self);
+        }
+    }
+
+    class Record {
+        #implements { ReflectTrait::reflectType }
+
+        struct {
+            u32 id;
+            string label;
+        }
+
+        construct(u32 id, string label) {
+            self.id = id;
+            self.label = label;
+        }
+    }
+
+    /**
+     * Entry point exercising #trait, #reflection, and Class/Field introspection.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    #intention("verify reflection metadata and custom annotations together")
+    i32 main() {
+        Record r = Record(7, "alpha");
+        string rt = r.reflectType();
+        string tname = Object.typeName(r);
+        bytes sz = Object.size(r);
+        Console.println("EsotericMetaprogramming OK:", rt, tname, sz);
+        return 0;
+    }
+}

@@ -1,21 +1,21 @@
 #package vex.demo
 
-#import core.lang.Console
-#import core.lang.Object
-#import core.lang.System
-#import core.lang.Point
-#import core.lang.UTF8
-#import core.lang.String
-#import core.io.File
-#import core.structures.ArrayList
-#import core.concurrent.Thread
+#import vex.lang.Console
+#import vex.lang.Object
+#import vex.lang.System
+#import vex.lang.Point
+#import vex.lang.UTF8
+#import vex.lang.String
+#import vex.io.File
+#import vex.structures.ArrayList
+#import vex.concurrent.Thread
 #import vex.security.DarkVault
 #import vex.security.SecureThread
-#import core.terminal.Terminal
-#import core.graphics.GraphicsBackend
+#import vex.terminal.Terminal
+#import vex.graphics.GraphicsBackend
 
 /**
- * Verifies the locked 23-keyword v0 vex lang surface:
+ * Verifies the locked v0 vex lang surface:
  * - Numeric '_' separators (decimal, hex, binary, float)
  * - Prefix ++i / --i (normal and atomic)
  * - Implicit cached acquire reads on atomic variables
@@ -24,8 +24,8 @@
  * - #final annotation + auto-inferred finality
  * - Enum class static constants + exhaustive switch
  * - Annotation #pragma(string... comment) declaration
- * - Unified 4-form for (cond) + exit-required for (;;)
- * - Consolidated core.security, core.terminal, and core.graphics packages
+ * - Exit-required for (;;)
+ * - Consolidated vex.security, vex.terminal, and vex.graphics packages
  */
 class VexV0FrozenSuite {
     Annotation #pragma(string... comment);
@@ -46,7 +46,7 @@ class VexV0FrozenSuite {
 
         #final i32 locked = 10;
         i32 n = 0;
-        for (n < 5) {
+        while (n < 5) {
             ++n;
         }
         i32 dec = --n;

@@ -1,0 +1,124 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+#import vex.lang.Object
+#import vex.reflection.Class
+#import vex.reflection.Field
+
+/**
+ * Esoteric deep runtime reflection: Class.of/name/fields, Field.name/offset/isFinal,
+ * Object.size/align/typeName/isNull/hash/equals, and multi-level inherited
+ * #reflect / #implements dispatch across abstract -> abstract -> concrete.
+ *
+ * Scope and Limitations:
+ * - Exercises compile-time metadata emission and native ARM64 reflection queries.
+ *
+ * Example:
+ * ```vex
+ * Field[] fs = Class.fields(Class.of(leaf));
+ * ```
+ */
+class EsotericReflectionDeep {
+    abstract class InspectTrait {
+        #reflect
+        bytes countFields(self) {
+            Field[] fs = Class.fields(Class.of(self));
+            return fs.len;
+        }
+    }
+
+    abstract class BaseEntity {
+        #implements { InspectTrait::countFields }
+
+        struct {
+            #final u32 id;
+        }
+
+        construct(u32 id) {
+            self.id = id;
+        }
+    }
+
+    class LeafEntity : BaseEntity {
+        struct {
+            u64 weight;
+            bool active;
+        }
+
+        construct(u32 id, u64 weight, bool active) {
+            self(id);
+            self.weight = weight;
+            self.active = active;
+        }
+
+        u64 totalScore(self) {
+            return (u64) self.id + self.weight;
+        }
+    }
+
+    class OtherEntity : BaseEntity {
+        construct(u32 id) {
+            self(id);
+        }
+    }
+
+    /**
+     * Entry point exercising Class.fields, Class.functions, Class.interfaces,
+     * Class.name, Class.size, Class.isInstance polymorphism, Field.*, and #reflect.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        bytes sz64 = Object.size(u64);
+        bytes al64 = Object.align(u64);
+        if (sz64 != 8 || al64 != 8) return 1;
+
+        LeafEntity leaf = LeafEntity(7, 42, true);
+        Class leafCls = Class.of(leaf);
+        string clsName = Class.name(leafCls);
+        if (!Object.equals(clsName, "LeafEntity")) return 2;
+
+        Field[] fs = Class.fields(leafCls);
+        if (fs.len != 3) return 3;
+
+        string f0Name = Field.name(fs[0]);
+        if (!Object.equals(f0Name, "id")) return 4;
+        if (!Field.isFinal(fs[0])) return 5;
+        if (Field.offset(fs[0]) != 0) return 6;
+
+        string f1Name = Field.name(fs[1]);
+        if (!Object.equals(f1Name, "weight")) return 7;
+        if (Field.isFinal(fs[1])) return 8;
+
+        bytes traitCount = leaf.countFields();
+        if (traitCount != 3) return 9;
+
+        string[] fns = Class.functions(leafCls);
+        if (fns.len != 1) return 12;
+        if (!Object.equals(fns[0], "totalScore")) return 13;
+
+        string[] ifaces = Class.interfaces(leafCls);
+        if (ifaces.len != 1) return 14;
+        if (!Object.equals(ifaces[0], "InspectTrait::countFields")) return 15;
+
+        if (Class.size(leafCls) == 0) return 16;
+        if (!Class.isInstance(leaf, leafCls)) return 17;
+        if (!Class.equals(leafCls, Class.of(leaf))) return 18;
+        if (leaf.totalScore() != 49) return 19;
+
+        BaseEntity poly = leaf;
+        OtherEntity other = OtherEntity(9);
+        Class otherCls = Class.of(other);
+        if (!Class.isInstance(poly, leafCls)) return 20;
+        if (Class.isInstance(other, leafCls)) return 21;
+        if (Class.equals(leafCls, otherCls)) return 22;
+
+        if (Object.isNull(leaf)) return 10;
+        if (Object.hash("vex") != Object.hash("vex")) return 11;
+
+        Console.println("EsotericReflectionDeep OK:", clsName, fs.len, fns[0], ifaces[0], traitCount);
+        return 0;
+    }
+}

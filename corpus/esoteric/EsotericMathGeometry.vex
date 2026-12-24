@@ -1,0 +1,64 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+
+/**
+ * Esoteric math and geometry primitives: vec2/vec3/vec4, mat2/mat4, rect,
+ * fixed-point fix64, and packed rgba8 operations.
+ *
+ * Scope and Limitations:
+ * - Exercises zero-import compound primitives with strict dimension and
+ *   scalar-type matching.
+ *
+ * Example:
+ * ```vex
+ * vec2<f32> a = Vec2(3.0f, 4.0f);
+ * f32 d = a.dot(a);
+ * ```
+ */
+class EsotericMathGeometry {
+    /**
+     * Entry point exercising compound math, geometry, and fixed-point types.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        vec2<f32> a = Vec2(3.0f, 4.0f);
+        vec2<f32> b = Vec2(1.0f, 2.0f);
+        f32 dot2 = a.dot(b);
+        if (dot2 < 10.9f || dot2 > 11.1f) return 1;
+
+        vec3<f32> vx = Vec3(1.0f, 0.0f, 0.0f);
+        vec3<f32> vy = Vec3(0.0f, 1.0f, 0.0f);
+        vec3<f32> vz = vx.cross(vy);
+        f32 vdot = vz.dot(Vec3(0.0f, 0.0f, 1.0f));
+        if (vdot < 0.9f || vdot > 1.1f) return 2;
+
+        mat4<f32> mt = Mat4.translate<f32>(10.0f, 20.0f, 30.0f);
+        mat4<f32> ms = Mat4.scaling<f32>(2.0f, 2.0f, 2.0f);
+        mat4<f32> mts = mt.mul(ms);
+        vec4<f32> mp = mts.mulVec(Vec4(1.0f, 2.0f, 3.0f, 1.0f));
+        if (mp.x < 11.9f || mp.x > 12.1f || mp.y < 23.9f || mp.y > 24.1f) return 3;
+
+        mat2<f32> id2 = Mat2<f32>.identity();
+        f32 det = id2.determinant();
+        if (det < 0.9f || det > 1.1f) return 4;
+
+        rect<f32> r = Rect(10.0f, 20.0f, 30.0f, 40.0f);
+        rect<f32> moved = r.translate(5.0f, 5.0f);
+        if (moved.x < 14.9f || moved.x > 15.1f || moved.y < 24.9f || moved.y > 25.1f) return 5;
+
+        fix64 fx = 12;
+        fix64 fy = 3;
+        fix64 fsum = fx + fy;
+        if (fsum != 15) return 6;
+
+        rgba8 px = 0xFF0088FF;
+        if (px == 0) return 7;
+
+        Console.println("EsotericMathGeometry OK:", dot2, vdot, det, fsum);
+        return 0;
+    }
+}

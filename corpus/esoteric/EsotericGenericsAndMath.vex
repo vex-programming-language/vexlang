@@ -1,0 +1,80 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+#import vex.lang.Discrete
+
+/**
+ * Esoteric generics, SIMD math, #hotcode, and #discrete compute kernels.
+ *
+ * Scope and Limitations:
+ * - Exercises parameterized class instantiation, vec3<f32>, #hotcode zero-alloc
+ *   calls, and in-place #discrete CPU-lane execution.
+ *
+ * Example:
+ * ```vex
+ * Discrete.run(EsotericGenericsAndMath::scaleKernel, 8, data);
+ * ```
+ */
+class EsotericGenericsAndMath {
+    class Box<T> {
+        struct {
+            T value;
+        }
+
+        construct(T value) {
+            self.value = value;
+        }
+
+        T get(self) {
+            return self.value;
+        }
+    }
+
+    /**
+     * Mixes two u32 values in a #hotcode zero-alloc helper.
+     *
+     * @param a first operand
+     * @param b second operand
+     * @return mixed u32 result
+     */
+    #hotcode
+    u32 fastMix(u32 a, u32 b) {
+        return (a * 31) + b;
+    }
+
+    /**
+     * Discrete kernel writing a scaled lane index into out.
+     *
+     * @param idx lane index
+     * @param out destination slice
+     */
+    #discrete
+    fn scaleKernel(u32 idx, u32[] out) {
+        if (idx >= out.len) return;
+        out[idx] = idx * 3;
+    }
+
+    /**
+     * Entry point exercising generic structs, math intrinsics, and #discrete.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        Box<u32> b = Box<u32>(42);
+        if (b.get() != 42) return 1;
+
+        u32 mixed = fastMix(10, 7);
+        if (mixed != 317) return 2;
+
+        array<u32> data = Array(8);
+        Discrete.run(EsotericGenericsAndMath::scaleKernel, 8, data);
+        u32 last = data[7];
+        deconstruct(data);
+        if (last != 21) return 3;
+
+        Console.println("EsotericGenericsAndMath OK:", b.get(), mixed, last);
+        return 0;
+    }
+}

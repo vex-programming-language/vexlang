@@ -1,0 +1,90 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+
+/**
+ * Esoteric OOP: single-level inheritance from an abstract class, self(...)
+ * parent constructor delegation, inherited struct fields without local struct
+ * redeclaration, extended subclass fields, dynamic dispatch, and exhaustive
+ * Enum switch.
+ *
+ * Scope and Limitations:
+ * - Single-chain inheritance from abstract base only; shadowing parent fields
+ *   is forbidden by design.
+ *
+ * Example:
+ * ```vex
+ * Animal a = Dog("gabriel", 4);
+ * ```
+ */
+class EsotericOop {
+    Enum CALM;
+    Enum HYPER;
+    Enum SLEEPY;
+
+    abstract class Animal {
+        struct {
+            string name;
+        }
+
+        construct(string name) {
+            self.name = name;
+        }
+
+        abstract string speak(self);
+    }
+
+    class Dog : Animal {
+        construct(string name) {
+            self(name);
+        }
+
+        #override string speak(self) {
+            return self.name;
+        }
+    }
+
+    class Cat : Animal {
+        struct {
+            u32 lives;
+        }
+
+        construct(string name, u32 lives) {
+            self(name);
+            self.lives = lives;
+        }
+
+        #override string speak(self) {
+            return "meow";
+        }
+    }
+
+    /**
+     * Maps an Enum mood variant to a numeric score.
+     *
+     * @param m mood enum value
+     * @return numeric score for the mood
+     */
+    u32 moodScore(Enum m) {
+        switch (m) {
+            case EsotericOop.CALM: return 1;
+            case EsotericOop.HYPER: return 2;
+            case EsotericOop.SLEEPY: return 3;
+            else: return 0;
+        }
+    }
+
+    /**
+     * Entry point exercising abstract base classes, self() forwarding, and enums.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        Animal d = Dog("gabriel");
+        Animal c = Cat("pipe", 9);
+        Console.println("EsotericOop OK:", d.speak(), c.speak(), moodScore(EsotericOop.HYPER));
+        return 0;
+    }
+}

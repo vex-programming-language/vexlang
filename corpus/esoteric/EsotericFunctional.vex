@@ -1,0 +1,136 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+
+/**
+ * Esoteric functional programming: function-typed variables, :: method
+ * references, symmetrical type-inferred lambdas, higher-order function
+ * passing, function variable reassignment, and variadic fn-type parameters
+ * including nested pack-in-pack signatures like fn(u32, T...)... whatever.
+ *
+ * Scope and Limitations:
+ * - Lambdas in Vex are captureless by design.
+ *
+ * Example:
+ * ```vex
+ * u32(u32) sq = (n) { return n * n; };
+ * ```
+ */
+class EsotericFunctional {
+    class PackHost<T> {
+        /**
+         * Accepts a variadic pack of functions that each take a u32 and a
+         * variadic T... pack, verifying nested ...)... parameter parsing
+         * and length inspection.
+         *
+         * @param whatever variadic pack of variadic callbacks
+         * @return number of callbacks passed
+         */
+        u32 smth(fn(u32, T...)... whatever) {
+            return (u32) whatever.length;
+        }
+    }
+
+    /**
+     * Squares a u32 value.
+     *
+     * @param x input value
+     * @return x * x
+     */
+    u32 square(u32 x) {
+        return x * x;
+    }
+
+    /**
+     * Applies a unary function twice to a seed value.
+     *
+     * @param f unary u32 transform
+     * @param v initial value
+     * @return f(f(v))
+     */
+    u32 applyTwice(u32(u32) f, u32 v) {
+        return f(f(v));
+    }
+
+    /**
+     * Sums zero or more u32 arguments.
+     *
+     * @param nums variadic u32 values
+     * @return sum of all arguments
+     */
+    u32 sumAll(u32... nums) {
+        u32 total = 0;
+        for (u32 n : nums) {
+            total += n;
+        }
+        return total;
+    }
+
+    /**
+     * Chains an arbitrary number of unary transforms over an initial seed.
+     *
+     * @param seed  initial value
+     * @param steps variadic sequence of unary transforms
+     * @return transformed value after applying every step in order
+     */
+    u32 chainSteps(u32 seed, u32(u32)... steps) {
+        u32 cur = seed;
+        for (u32 i : [0, steps.length]) {
+            cur = steps[i](cur);
+        }
+        return cur;
+    }
+
+    /**
+     * Accepts a variadic pack of variadic-argument void callbacks.
+     *
+     * @param whatever variadic pack of fn(u32, u32...) callbacks
+     * @return count of callbacks supplied
+     */
+    u32 countPackHandlers(fn(u32, u32...)... whatever) {
+        return (u32) whatever.length;
+    }
+
+    /**
+     * Entry point exercising inferred lambdas and variadic fn-type packs.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        fn() thunk = { Console.println("thunk fired"); };
+        thunk();
+
+        u32(u32) sq = (n) { return n * n; };
+        if (sq(5) != 25) return 1;
+
+        sq = (n) { return n * 2; };
+        if (applyTwice(sq, 3) != 12) return 2;
+
+        if (applyTwice((n) { return n + 3; }, 4) != 10) return 3;
+
+        u32(u32) op = EsotericFunctional::square;
+        if (applyTwice(op, 2) != 16) return 4;
+
+        op = sq;
+        if (op(21) != 42) return 5;
+
+        if (sumAll() != 0 || sumAll(5) != 5 || sumAll(1, 2, 3, 4) != 10) return 6;
+
+        u32 chained = chainSteps(
+            2,
+            (n) { return n + 1; },
+            (n) { return n * 3; },
+            (n) { return n * n; }
+        );
+        if (chained != 81) return 7;
+
+        if (countPackHandlers() != 0) return 8;
+        if (PackHost.smth() != 0) return 9;
+
+        fn(any... msg) log = Console::print;
+        log("EsotericFunctional OK:", applyTwice(sq, 5), chained);
+        return 0;
+    }
+}

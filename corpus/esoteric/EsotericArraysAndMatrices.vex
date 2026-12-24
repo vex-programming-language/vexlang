@@ -1,0 +1,64 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+
+/**
+ * Esoteric multi-dimensional arrays (2D grids and 3D cubes via variadic
+ * Array(d0, d1, ...)), SIMD vec3, and Math pipelines.
+ *
+ * Scope and Limitations:
+ * - Allocates 2D array<array<u32>> with Array(3, 3) and 3D
+ *   array<array<array<u32>>> with Array(2, 2, 2), releasing all layers via
+ *   single deconstruct(...) calls.
+ *
+ * Example:
+ * ```vex
+ * array<array<u32>> grid = Array(3, 3);
+ * ```
+ */
+class EsotericArraysAndMatrices {
+    /**
+     * Entry point exercising N-D arrays, matrix ops, and views.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        array<array<u32>> grid = Array(3, 3);
+        for (u32 r : [0, 3]) {
+            for (u32 c : [0, 3]) {
+                grid[r][c] = (r + 1) * 10 + (c + 1);
+            }
+        }
+
+        u32 diag = grid[0][0] + grid[1][1] + grid[2][2];
+        u32 corner = grid[2][0];
+        deconstruct(grid);
+        if (diag != 66 || corner != 31) return 1;
+
+        array<array<array<u32>>> cube = Array(2, 2, 2);
+        for (u32 x : [0, 2]) {
+            for (u32 y : [0, 2]) {
+                for (u32 z : [0, 2]) {
+                    cube[x][y][z] = (x + 1) * 100 + (y + 1) * 10 + (z + 1);
+                }
+            }
+        }
+        u32 cubeSum = cube[0][0][0] + cube[1][1][1];
+        deconstruct(cube);
+        if (cubeSum != 333) return 2;
+
+        f64 hyp = (3.0d * 3.0d + 4.0d * 4.0d) ** 0.5d;
+        u32 hypInt = (u32) hyp;
+        u32 cubed = (u32) (3 ** 3);
+        if (hypInt != 5 || cubed != 27) return 3;
+
+        vec3<f32> v = Vec3(1.0f, 2.0f, 3.0f);
+        f32 vsum = v.x + v.y + v.z;
+        if ((u32) vsum != 6) return 4;
+
+        Console.println("EsotericArraysAndMatrices OK:", diag, corner, cubeSum, hypInt, cubed, (u32) vsum);
+        return 0;
+    }
+}

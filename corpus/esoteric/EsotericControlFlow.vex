@@ -1,0 +1,88 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+
+/**
+ * Esoteric control-flow forms: all four for-loop shapes, braceless one-liners,
+ * zero-fallthrough multi-case switch with else:, chained ternary, and (fn)
+ * explicit return-value discard.
+ *
+ * Scope and Limitations:
+ * - Pure control-flow test; allocates one small array<u32> and releases it.
+ *
+ * Example:
+ * ```vex
+ * (fn) EsotericControlFlow.compute(4);
+ * ```
+ */
+class EsotericControlFlow {
+    /**
+     * Classifies an integer using Vex switch arms.
+     *
+     * @param k input key
+     * @return classification score
+     */
+    u32 classify(u32 k) {
+        switch (k) {
+            case 0: return 100;
+            case 1, 2, 3: return 200;
+            case 4: {
+                u32 v = k * 50;
+                return v + 50;
+            }
+            else: return 999;
+        }
+    }
+
+    /**
+     * Returns the maximum of three u32 values.
+     *
+     * @param a first value
+     * @param b second value
+     * @param c third value
+     * @return largest of a, b, and c
+     */
+    u32 max3(u32 a, u32 b, u32 c) {
+        return a > b ? (a > c ? a : c) : (b > c ? b : c);
+    }
+
+    /**
+     * Entry point exercising multi-init for loops, range loops, and switch.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        u32 sum = 0;
+
+        for (u32 i : [0, 5]) sum += i;
+        for (u32 i : [0, 10, 2]) sum += i;
+
+        array<u32> arr = Array(4);
+        for (u32 i : [0, 4]) arr[i] = i + 1;
+        for (u32 item : arr) sum += item;
+        deconstruct(arr);
+
+        u32 pairs = 0;
+        for (u32 i = 0, u32 j = 6; i < j; i++) {
+            pairs += j - i;
+        }
+
+        if (sum != 40) return 1;
+        if (pairs != 21) return 2;
+        if (classify(0) != 100 || classify(2) != 200 || classify(4) != 250 || classify(9) != 999) return 3;
+        if (max3(7, 42, 19) != 42) return 4;
+
+        u32 stepSum = 0;
+        for (u32 i = 0, u32 j = 10, u32 k = 20; i < 3; Console.println(i++)) {
+            stepSum += j + k;
+        }
+        if (stepSum != 90) return 5;
+
+        (fn) classify(3);
+
+        Console.println("EsotericControlFlow OK:", sum, pairs, stepSum);
+        return 0;
+    }
+}

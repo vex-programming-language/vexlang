@@ -1,0 +1,91 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+
+/**
+ * Esoteric multiple nested classes inside a single outer class, combining
+ * composition, abstract base inheritance, and cross-sibling references.
+ *
+ * Scope and Limitations:
+ * - Demonstrates multi-class encapsulation inside one .vex unit.
+ *
+ * Example:
+ * ```vex
+ * Car car = Car(Engine(200), Wheel(18));
+ * ```
+ */
+class EsotericNestedClasses {
+    abstract class Part {
+        struct {
+            string tag;
+        }
+
+        construct(string tag) {
+            self.tag = tag;
+        }
+
+        abstract u32 score(self);
+    }
+
+    class Engine : Part {
+        struct {
+            u32 hp;
+        }
+
+        construct(u32 hp) {
+            self("engine");
+            self.hp = hp;
+        }
+
+        #override u32 score(self) {
+            return self.hp;
+        }
+    }
+
+    class Wheel : Part {
+        struct {
+            u32 inches;
+        }
+
+        construct(u32 inches) {
+            self("wheel");
+            self.inches = inches;
+        }
+
+        #override u32 score(self) {
+            return self.inches * 4;
+        }
+    }
+
+    class Car {
+        struct {
+            Part power;
+            Part grip;
+        }
+
+        construct(Part power, Part grip) {
+            self.power = power;
+            self.grip = grip;
+        }
+
+        u32 totalScore(self) {
+            return self.power.score() + self.grip.score();
+        }
+    }
+
+    /**
+     * Entry point exercising nested classes and inner helper composition.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        Car car = Car(Engine(200), Wheel(18));
+        u32 total = car.totalScore();
+        if (total != 272) return 1;
+
+        Console.println("EsotericNestedClasses OK:", total);
+        return 0;
+    }
+}

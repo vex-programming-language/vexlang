@@ -1,0 +1,118 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+
+/**
+ * Esoteric function calling, views/arrays of functions, function-typed struct
+ * fields, variadic fn-type pipelines, and higher-order composition.
+ *
+ * Scope and Limitations:
+ * - Exercises array<u32(u32)> dispatch tables, struct-held function fields,
+ *   symmetrical inferred lambdas, and indexed variadic fn calls.
+ *
+ * Example:
+ * ```vex
+ * u32 out = compose(addOne, doubleIt, 10);
+ * ```
+ */
+class EsotericFunctionPipeline {
+    class Stage {
+        struct {
+            u32(u32) run;
+        }
+
+        construct(u32(u32) fnRef) {
+            self.run = fnRef;
+        }
+
+        u32 apply(self, u32 x) {
+            return self.run(x);
+        }
+    }
+
+    /**
+     * Increments a u32 value by one.
+     *
+     * @param x input value
+     * @return x + 1
+     */
+    u32 addOne(u32 x) {
+        return x + 1;
+    }
+
+    /**
+     * Multiplies a u32 value by three.
+     *
+     * @param x input value
+     * @return x * 3
+     */
+    u32 timesThree(u32 x) {
+        return x * 3;
+    }
+
+    /**
+     * Composes two unary functions f(g(x)).
+     *
+     * @param f outer function
+     * @param g inner function
+     * @param x input seed
+     * @return f(g(x))
+     */
+    u32 compose(u32(u32) f, u32(u32) g, u32 x) {
+        return f(g(x));
+    }
+
+    /**
+     * Runs a variadic sequence of unary transforms via direct indexed calls.
+     *
+     * @param seed  initial value
+     * @param funcs variadic function transforms
+     * @return final accumulated value
+     */
+    u32 runAll(u32 seed, u32(u32)... funcs) {
+        u32 v = seed;
+        for (u32 i : [0, funcs.length]) {
+            v = funcs[i](v);
+        }
+        return v;
+    }
+
+    /**
+     * Entry point exercising function dispatch tables and variadic fn pipelines.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        u32(u32) inc = EsotericFunctionPipeline::addOne;
+        u32(u32) tri = EsotericFunctionPipeline::timesThree;
+        u32(u32) sq = (n) { return n * n; };
+
+        u32 piped = compose(inc, tri, 7);
+        if (piped != 22) return 1;
+
+        Stage s1 = Stage(tri);
+        Stage s2 = Stage(sq);
+        u32 staged = s2.apply(s1.apply(2));
+        if (staged != 36) return 2;
+
+        array<u32(u32)> ops = Array(3);
+        ops[0] = inc;
+        ops[1] = tri;
+        ops[2] = sq;
+        u32 acc = 2;
+        for (u32 i : [0, 3]) {
+            u32(u32) step = ops[i];
+            acc = step(acc);
+        }
+        deconstruct(ops);
+        if (acc != 81) return 3;
+
+        u32 varPipe = runAll(2, inc, tri, (n) { return n * n; });
+        if (varPipe != 81) return 4;
+
+        Console.println("EsotericFunctionPipeline OK:", piped, staged, acc, varPipe);
+        return 0;
+    }
+}

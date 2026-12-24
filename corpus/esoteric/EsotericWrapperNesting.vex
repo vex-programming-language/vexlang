@@ -1,0 +1,85 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+#import vex.primitive.Reactive
+
+/**
+ * Esoteric 4-tier wrapper nesting and lifecycle checks: secure, transient,
+ * atomic, reactive with hooks, maybe, and legal nested pairings such as
+ * secure<array<u32>> and array<atomic<u32>>.
+ *
+ * Scope and Limitations:
+ * - Exercises valid wrapper combinations enforced by the 4-tier nesting matrix.
+ *
+ * Example:
+ * ```vex
+ * secure<u64> key = 12345;
+ * deconstruct(key);
+ * ```
+ */
+class EsotericWrapperNesting {
+    i32 changes = 0;
+
+    /**
+     * Reactive callback incremented whenever the observed cell changes value.
+     *
+     * @param v new reactive value
+     */
+    fn onCellChanged(i32 v) {
+        if (v >= 0) {
+            changes = changes + 1;
+        }
+    }
+
+    /**
+     * Entry point exercising semantic wrappers and legal tier nesting.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        secure<u64> secret = 9001;
+        deconstruct(secret);
+
+        transient<u64> scratch = 77;
+        u64 got = scratch;
+        deconstruct(scratch);
+        if (got != 77) return 1;
+
+        atomic<u32> counter = 10;
+        counter += 5;
+        counter++;
+        if (counter != 16) return 2;
+
+        reactive<i32> cell = 4;
+        Reactive.setOnChanged(cell, EsotericWrapperNesting::onCellChanged);
+        cell = 4;
+        cell = 9;
+        if (changes != 1) return 3;
+
+        maybe<u32> opt = 42;
+        u32 unwrapped = (u32) opt;
+        if (unwrapped != 42) return 4;
+
+        array<u32> raw = Array(4);
+        raw[0] = 10;
+        raw[1] = 20;
+        raw[2] = 30;
+        raw[3] = 40;
+        secure<array<u32>> secArr = raw;
+        deconstruct(secArr);
+
+        array<atomic<u32>> atomics = Array(2);
+        atomics[0] = (atomic) 7;
+        atomics[1] = (atomic) 8;
+        u32 a0 = (u32) atomics[0];
+        u32 a1 = (u32) atomics[1];
+        u32 aSum = a0 + a1;
+        deconstruct(atomics);
+        if (aSum != 15) return 5;
+
+        Console.println("EsotericWrapperNesting OK:", got, counter, changes, unwrapped, aSum);
+        return 0;
+    }
+}

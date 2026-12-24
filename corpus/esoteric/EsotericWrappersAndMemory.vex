@@ -1,0 +1,75 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.esoteric
+#import vex.lang.Console
+
+/**
+ * Esoteric memory and semantic wrapper patterns: direct array<T> slicing
+ * without .view(), deconstruct + re-allocation in the same scope, legal
+ * multi-tier wrapper nesting, and atomic<T> acquire/RMW/(atomic) store casts.
+ *
+ * Scope and Limitations:
+ * - Verifies Doctor liveness proofs and 4-tier wrapper nesting rules.
+ *
+ * Example:
+ * ```vex
+ * u32[] mid = buf[2, 6];
+ * ```
+ */
+class EsotericWrappersAndMemory {
+    struct {
+        atomic<u32> counter;
+    }
+
+    /**
+     * Constructs a counter initialized to zero.
+     */
+    construct() {
+        self.counter = (atomic) 0;
+    }
+
+    /**
+     * Increments the counter and returns the new value.
+     *
+     * @param self receiver instance
+     * @return updated counter value
+     */
+    u32 bump(self) {
+        self.counter++;
+        self.counter += 4;
+        u32 v = self.counter;
+        self.counter = (atomic) (v + 1);
+        return self.counter;
+    }
+
+    /**
+     * Entry point exercising wrapper types and manual deconstruct lifecycle.
+     *
+     * @return 0 on success, non-zero exit code on failure
+     */
+    i32 main() {
+        array<u32> buf = Array(8);
+        for (u32 i : [0, 8]) buf[i] = i * 10;
+
+        u32[] slice = buf[2, 6];
+        if (slice.len != 4 || slice[0] != 20 || slice[3] != 50) {
+            deconstruct(buf);
+            return 1;
+        }
+        deconstruct(buf);
+
+        buf = Array(4);
+        buf[0] = 99;
+        u32 first = buf[0];
+        deconstruct(buf);
+        if (first != 99) return 2;
+
+        EsotericWrappersAndMemory m = EsotericWrappersAndMemory();
+        u32 c = m.bump();
+        if (c != 6) return 3;
+
+        Console.println("EsotericWrappersAndMemory OK:", first, c);
+        return 0;
+    }
+}
