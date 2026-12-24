@@ -307,7 +307,7 @@ static bool VexParser_parseGenericArgsDepth(VexParser *p, VexStr **outArgs, byte
     bytes cap = 0u;
     while (*pendingGt == 0 && !VexParser_check(p, VEX_TOK_GT) &&
            !VexParser_check(p, VEX_TOK_SHR) && !VexParser_check(p, VEX_TOK_EOF)) {
-        if (!VexParser_check(p, VEX_TOK_IDENT)) {
+        if (!VexParser_check(p, VEX_TOK_IDENT) && !VexParser_check(p, VEX_TOK_KW_FN)) {
             (*p).pos = save;
             *pendingGt = saveGt;
             return false;
@@ -343,6 +343,45 @@ static bool VexParser_parseGenericArgsDepth(VexParser *p, VexStr **outArgs, byte
             sbuf[argName.len + 2u] = '\0';
             argName.data = sbuf;
             argName.len = argName.len + 2u;
+        }
+        if (VexParser_check(p, VEX_TOK_LPAREN)) {
+            (discard) VexParser_advance(p);
+            bytes sigCap = argName.len + 32u;
+            char *sigBuf = (char*) VexCompilerArena_alloc((*p).arena, sigCap);
+            memcpy(sigBuf, argName.data, argName.len);
+            bytes sigLen = argName.len;
+            sigBuf[sigLen] = '(';
+            sigLen = sigLen + 1u;
+            i32 pdepth = 1;
+            while (pdepth > 0 && !VexParser_check(p, VEX_TOK_EOF)) {
+                VexToken pt = VexParser_advance(p);
+                if (pt.kind == VEX_TOK_LPAREN) {
+                    pdepth = pdepth + 1;
+                } else if (pt.kind == VEX_TOK_RPAREN) {
+                    pdepth = pdepth - 1;
+                    if (pdepth == 0) {
+                        break;
+                    }
+                }
+                VexStr ps = VexParser_tokStr(pt);
+                if (sigLen + ps.len + 2u >= sigCap) {
+                    bytes nextCap = (sigCap + ps.len + 16u) * 2u;
+                    sigBuf = (char*) VexCompilerArena_grow((*p).arena, sigBuf, sigCap, nextCap);
+                    sigCap = nextCap;
+                }
+                memcpy(sigBuf + sigLen, ps.data, ps.len);
+                sigLen = sigLen + ps.len;
+            }
+            if (pdepth != 0) {
+                (*p).pos = save;
+                *pendingGt = saveGt;
+                return false;
+            }
+            sigBuf[sigLen] = ')';
+            sigLen = sigLen + 1u;
+            sigBuf[sigLen] = '\0';
+            argName.data = sigBuf;
+            argName.len = sigLen;
         }
         if (count == cap) {
             bytes next = cap > 0u ? cap * 2u : 4u;
@@ -467,6 +506,71 @@ static bool VexParser_parseU32Token(VexToken tok, u32 *outVal)
     return true;
 }
 
+static bool VexParser_looksLikeTypedFnParam(readonly VexParser *p)
+{
+    if (!VexParser_check(p, VEX_TOK_IDENT)) {
+        return false;
+    }
+    if (VexStr_equalsC(VexParser_tokStr(VexParser_peek(p)), "param")) {
+        return false;
+    }
+    bytes la = 1u;
+    if (VexParser_peekAt(p, la).kind == VEX_TOK_LT) {
+        i32 depth = 1;
+        la = la + 1u;
+        while (depth > 0 && VexParser_peekAt(p, la).kind != VEX_TOK_EOF) {
+            VexTokenKind k = VexParser_peekAt(p, la).kind;
+            if (k == VEX_TOK_LT) {
+                depth = depth + 1;
+            } else if (k == VEX_TOK_GT) {
+                depth = depth - 1;
+            } else if (k == VEX_TOK_SHR) {
+                depth = depth - 2;
+            }
+            la = la + 1u;
+        }
+    }
+    VexTokenKind next = VexParser_peekAt(p, la).kind;
+    return next == VEX_TOK_KW_FN || next == VEX_TOK_LPAREN;
+}
+
+static fn VexParser_parseParamFieldBindings(VexParser *p, VexParam *param)
+{
+    (discard) VexParser_expect(p, VEX_TOK_LPAREN, "expected '(' for param field bindings");
+    bytes fcap = 0u;
+    if (!VexParser_check(p, VEX_TOK_RPAREN)) {
+        do {
+            VexToken ftyTok = VexParser_expect(p, VEX_TOK_IDENT, "expected param field type");
+            VexStr fty = VexParser_parseParameterizedPrimType(p, ftyTok);
+            VexStr *fgArgs = nullptr;
+            bytes fgCount = 0u;
+            (discard) VexParser_parseGenericArgs(p, &fgArgs, &fgCount);
+            (discard) VexParser_parsePostfixBlock(p);
+            VexStr fnm;
+            fnm.data = nullptr;
+            fnm.len = 0u;
+            if (VexParser_check(p, VEX_TOK_IDENT)) {
+                VexToken fnmTok = VexParser_advance(p);
+                fnm = VexParser_tokStr(fnmTok);
+            }
+            if ((*param).paramFieldCount == fcap) {
+                bytes next = fcap > 0u ? fcap * 2u : 4u;
+                (*param).paramFieldTypes = (VexStr*) VexCompilerArena_grow(
+                    (*p).arena, (*param).paramFieldTypes,
+                    fcap * sizeof(VexStr), next * sizeof(VexStr));
+                (*param).paramFieldNames = (VexStr*) VexCompilerArena_grow(
+                    (*p).arena, (*param).paramFieldNames,
+                    fcap * sizeof(VexStr), next * sizeof(VexStr));
+                fcap = next;
+            }
+            (*param).paramFieldTypes[(*param).paramFieldCount] = fty;
+            (*param).paramFieldNames[(*param).paramFieldCount] = fnm;
+            (*param).paramFieldCount = (*param).paramFieldCount + 1u;
+        } while (VexParser_match(p, VEX_TOK_COMMA));
+    }
+    (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after param field bindings");
+}
+
 static fn VexParser_paramList(VexParser *p, VexMethod *m)
 {
     (discard) VexParser_expect(p, VEX_TOK_LPAREN, "expected '(' for parameter list");
@@ -506,6 +610,8 @@ static fn VexParser_paramList(VexParser *p, VexMethod *m)
                             param.isFinal = true;
                         } else if (aid == ANNOT_HANDLE) {
                             param.isHandle = true;
+                        } else if (aid == ANNOT_DISCRETE) {
+                            param.isDiscrete = true;
                         }
                         if (VexParser_match(p, VEX_TOK_DOT)) {
                             (discard) VexParser_expect(p, VEX_TOK_IDENT, "expected annotation name");
@@ -520,15 +626,14 @@ static fn VexParser_paramList(VexParser *p, VexMethod *m)
                         }
                     }
                 }
-                bool isTypedFn = VexParser_check(p, VEX_TOK_IDENT) &&
-                                 (VexParser_peekAt(p, 1u).kind == VEX_TOK_KW_FN ||
-                                  VexParser_peekAt(p, 1u).kind == VEX_TOK_LPAREN);
+                bool isTypedFn = VexParser_looksLikeTypedFnParam(p);
                 bool isVoidFn = VexParser_check(p, VEX_TOK_KW_FN);
                 if (isTypedFn || isVoidFn) {
                     param.isFnParam = true;
                     if (isTypedFn) {
                         VexToken rt = VexParser_advance(p);
                         param.fnReturnType = VexParser_tokStr(rt);
+                        (discard) VexParser_parseGenericArgs(p, &param.fnReturnGenericArgs, &param.fnReturnGenericArgCount);
                         if (VexParser_check(p, VEX_TOK_KW_FN)) {
                             VexToken fnTok = VexParser_advance(p);
                             VexParser_error(p, fnTok, "[PARSE]: function types do not use 'T fn(...)'; write 'T(...)' for value-returning functions or 'fn(...)' for void functions");
@@ -540,7 +645,26 @@ static fn VexParser_paramList(VexParser *p, VexMethod *m)
                     bytes fcap = 0u;
                     if (!VexParser_check(p, VEX_TOK_RPAREN)) {
                         do {
+                            while (VexParser_check(p, VEX_TOK_DIR_ANNOTATION)) {
+                                (discard) VexParser_advance(p);
+                            }
                             VexToken pt = VexParser_expect(p, VEX_TOK_IDENT, "expected fn param type");
+                            if (VexParser_match(p, VEX_TOK_DOT)) {
+                                (discard) VexParser_expect(p, VEX_TOK_IDENT, "expected param member name after '.'");
+                            }
+                            if (VexStr_equalsC(VexParser_tokStr(pt), "param") && VexParser_match(p, VEX_TOK_LPAREN)) {
+                                i32 pd = 1;
+                                while (pd > 0 && !VexParser_check(p, VEX_TOK_EOF)) {
+                                    VexTokenKind pk = VexParser_advance(p).kind;
+                                    if (pk == VEX_TOK_LPAREN) { pd = pd + 1; }
+                                    else if (pk == VEX_TOK_RPAREN) { pd = pd - 1; }
+                                }
+                            }
+                            VexStr *ptGenericArgs = nullptr;
+                            bytes ptGenericArgCount = 0u;
+                            (discard) VexParser_parseGenericArgs(p, &ptGenericArgs, &ptGenericArgCount);
+                            bool ptSlice = VexParser_parsePostfixBlock(p);
+                            bool ptPack = VexParser_match(p, VEX_TOK_ELLIPSIS);
                             if (VexParser_check(p, VEX_TOK_IDENT)) {
                                 (discard) VexParser_advance(p);
                             }
@@ -549,19 +673,62 @@ static fn VexParser_paramList(VexParser *p, VexMethod *m)
                                 param.fnParamTypes = (VexStr*) VexCompilerArena_grow(
                                     (*p).arena, param.fnParamTypes,
                                     fcap * sizeof(VexStr), next * sizeof(VexStr));
+                                param.fnParamSlices = (bool*) VexCompilerArena_grow(
+                                    (*p).arena, param.fnParamSlices,
+                                    fcap * sizeof(bool), next * sizeof(bool));
                                 fcap = next;
                             }
                             param.fnParamTypes[param.fnParamCount] = VexParser_tokStr(pt);
+                            param.fnParamSlices[param.fnParamCount] = ptSlice;
                             param.fnParamCount = param.fnParamCount + 1u;
+                            if (ptPack) {
+                                param.fnParamHasPack = true;
+                                break;
+                            }
                         } while (VexParser_match(p, VEX_TOK_COMMA));
                     }
                     (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after fn param types");
-                    VexToken nm = VexParser_expect(p, VEX_TOK_IDENT, "expected parameter name");
-                    param.name = VexParser_tokStr(nm);
+                    param.isSlice = VexParser_parsePostfixBlock(p);
+                    if (VexParser_match(p, VEX_TOK_ELLIPSIS)) {
+                        param.isVariadic = true;
+                        (*m).isVariadic = true;
+                        if (VexParser_check(p, VEX_TOK_INT)) {
+                            VexToken cntTok = VexParser_advance(p);
+                            u32 maxN = 0u;
+                            if (!VexParser_parseU32Token(cntTok, &maxN) || maxN == 0u) {
+                                VexParser_error(p, cntTok, "[VARARGS]: bounded variadic count must be >= 1");
+                            } else {
+                                param.variadicMax = maxN;
+                            }
+                        }
+                        if (VexParser_check(p, VEX_TOK_IDENT)) {
+                            VexToken nm = VexParser_advance(p);
+                            param.name = VexParser_tokStr(nm);
+                        }
+                    } else {
+                        VexToken nm = VexParser_expect(p, VEX_TOK_IDENT, "expected parameter name");
+                        param.name = VexParser_tokStr(nm);
+                        if (VexParser_match(p, VEX_TOK_ELLIPSIS)) {
+                            param.isVariadic = true;
+                            (*m).isVariadic = true;
+                            if (VexParser_check(p, VEX_TOK_INT)) {
+                                VexToken cntTok = VexParser_advance(p);
+                                u32 maxN = 0u;
+                                if (!VexParser_parseU32Token(cntTok, &maxN) || maxN == 0u) {
+                                    VexParser_error(p, cntTok, "[VARARGS]: bounded variadic count must be >= 1");
+                                } else {
+                                    param.variadicMax = maxN;
+                                }
+                            }
+                        }
+                    }
                 } else {
                     VexToken ty = VexParser_expect(p, VEX_TOK_IDENT, "expected parameter type");
                     param.typeName = VexParser_parseParameterizedPrimType(p, ty);
-                    if (VexParser_match(p, VEX_TOK_DOT)) {
+                    if (VexStr_equalsC(param.typeName, "param") && VexParser_check(p, VEX_TOK_LPAREN)) {
+                        param.isAnonParam = true;
+                        VexParser_parseParamFieldBindings(p, &param);
+                    } else if (VexParser_match(p, VEX_TOK_DOT)) {
                         VexToken vTok = VexParser_expect(p, VEX_TOK_IDENT, "expected param variant name after '.'");
                         if (VexParser_match(p, VEX_TOK_DOT)) {
                             VexToken vTok2 = VexParser_expect(p, VEX_TOK_IDENT, "expected param variant name after '.'");
@@ -571,6 +738,9 @@ static fn VexParser_paramList(VexParser *p, VexMethod *m)
                             param.paramVariantName = VexParser_tokStr(vTok);
                         }
                         param.paramQualExplicit = true;
+                        if (VexParser_check(p, VEX_TOK_LPAREN)) {
+                            VexParser_parseParamFieldBindings(p, &param);
+                        }
                     }
                     (discard) VexParser_parseGenericArgs(p, &param.genericArgs, &param.genericArgCount);
                     param.isSlice = VexParser_parsePostfixBlock(p);
@@ -629,14 +799,15 @@ static fn VexParser_paramList(VexParser *p, VexMethod *m)
 }
 
 /**
- * Parses a contextual 'param Name { Variant(T field), ... };' tagged union declaration inside a class.
+ * Parses a grouped param pack declaration:
+ *   param Name { (T1, T2, ...) member; ... }
  * @param p  parser state
  * @param f  enclosing class AST
  * @param kw the 'param' identifier token
  */
 static fn VexParser_paramDecl(VexParser *p, VexFile *f, VexToken kw)
 {
-    VexToken nameTok = VexParser_expect(p, VEX_TOK_IDENT, "expected param tagged union name");
+    VexToken nameTok = VexParser_expect(p, VEX_TOK_IDENT, "expected param group name");
     (discard) VexParser_expect(p, VEX_TOK_LBRACE, "expected '{' after param name");
 
     VexParamDecl decl;
@@ -645,22 +816,62 @@ static fn VexParser_paramDecl(VexParser *p, VexFile *f, VexToken kw)
     decl.line = kw.line;
 
     while (!VexParser_check(p, VEX_TOK_RBRACE) && !VexParser_check(p, VEX_TOK_EOF)) {
-        VexToken vTok = VexParser_expect(p, VEX_TOK_IDENT, "expected param variant name");
         VexParamVariant var;
         memset(&var, 0, sizeof(VexParamVariant));
-        var.name = VexParser_tokStr(vTok);
-        var.line = vTok.line;
+        var.line = VexParser_peek(p).line;
 
         if (VexParser_match(p, VEX_TOK_LPAREN)) {
+            bytes fcap = 0u;
             if (!VexParser_check(p, VEX_TOK_RPAREN)) {
-                VexToken ptyTok = VexParser_expect(p, VEX_TOK_IDENT, "expected variant payload type");
-                var.payloadType = VexParser_parseParameterizedPrimType(p, ptyTok);
-                var.payloadIsSlice = VexParser_parsePostfixBlock(p);
-                VexToken pfTok = VexParser_expect(p, VEX_TOK_IDENT, "expected variant payload field name");
-                var.payloadField = VexParser_tokStr(pfTok);
+                do {
+                    VexToken ptyTok = VexParser_expect(p, VEX_TOK_IDENT, "expected param field type");
+                    VexStr pty = VexParser_parseParameterizedPrimType(p, ptyTok);
+                    VexStr *pgArgs = nullptr;
+                    bytes pgCount = 0u;
+                    (discard) VexParser_parseGenericArgs(p, &pgArgs, &pgCount);
+                    bool pSl = VexParser_parsePostfixBlock(p);
+                    if (var.fieldCount == fcap) {
+                        bytes next = fcap > 0u ? fcap * 2u : 4u;
+                        var.fieldTypes = (VexStr*) VexCompilerArena_grow(
+                            (*p).arena, var.fieldTypes,
+                            fcap * sizeof(VexStr), next * sizeof(VexStr));
+                        var.fieldSlices = (bool*) VexCompilerArena_grow(
+                            (*p).arena, var.fieldSlices,
+                            fcap * sizeof(bool), next * sizeof(bool));
+                        fcap = next;
+                    }
+                    var.fieldTypes[var.fieldCount] = pty;
+                    var.fieldSlices[var.fieldCount] = pSl;
+                    var.fieldCount = var.fieldCount + 1u;
+                } while (VexParser_match(p, VEX_TOK_COMMA));
+            }
+            (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after param field types");
+            VexToken mTok = VexParser_expect(p, VEX_TOK_IDENT, "expected param member name after type tuple");
+            var.name = VexParser_tokStr(mTok);
+            if (var.fieldCount > 0u) {
+                var.payloadType = var.fieldTypes[0];
+                var.payloadIsSlice = var.fieldSlices[0];
                 var.hasPayload = true;
             }
-            (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after param variant payload");
+        } else {
+            VexToken vTok = VexParser_expect(p, VEX_TOK_IDENT, "expected param member declaration");
+            var.name = VexParser_tokStr(vTok);
+            if (VexParser_match(p, VEX_TOK_LPAREN)) {
+                if (!VexParser_check(p, VEX_TOK_RPAREN)) {
+                    VexToken ptyTok = VexParser_expect(p, VEX_TOK_IDENT, "expected param field type");
+                    var.payloadType = VexParser_parseParameterizedPrimType(p, ptyTok);
+                    var.payloadIsSlice = VexParser_parsePostfixBlock(p);
+                    VexToken pfTok = VexParser_expect(p, VEX_TOK_IDENT, "expected param field name");
+                    var.payloadField = VexParser_tokStr(pfTok);
+                    var.hasPayload = true;
+                    var.fieldTypes = (VexStr*) VexCompilerArena_alloc((*p).arena, sizeof(VexStr));
+                    var.fieldSlices = (bool*) VexCompilerArena_alloc((*p).arena, sizeof(bool));
+                    var.fieldTypes[0] = var.payloadType;
+                    var.fieldSlices[0] = var.payloadIsSlice;
+                    var.fieldCount = 1u;
+                }
+                (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after param payload");
+            }
         }
 
         bytes n = decl.variantCount;
@@ -670,8 +881,8 @@ static fn VexParser_paramDecl(VexParser *p, VexFile *f, VexToken kw)
         decl.variants[n] = var;
         decl.variantCount = n + 1u;
 
-        if (!VexParser_match(p, VEX_TOK_COMMA)) {
-            break;
+        if (!VexParser_match(p, VEX_TOK_SEMI)) {
+            (discard) VexParser_match(p, VEX_TOK_COMMA);
         }
     }
 
@@ -1550,10 +1761,9 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
                             break;
                         case ANNOT_NOTNULL:   isNotNull = true; break;
                         case ANNOT_EXPORT:    isExport = true; break;
-                        case ANNOT_FINAL:
-                        case ANNOT_SEALED:    isFinal = true; break;
+                        case ANNOT_FINAL:     isFinal = true; break;
                         case ANNOT_INTRINSIC: isIntrinsic = true; break;
-                        case ANNOT_INTERFACE: isInterface = true; break;
+                        case ANNOT_REFLECT: isInterface = true; break;
                         case ANNOT_GETTER:    isGetter = true; break;
                         case ANNOT_SETTER:    isSetter = true; break;
                         case ANNOT_PRIMITIVE: isPrimitive = true; break;
@@ -1893,73 +2103,6 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
     (*p).depth = (*p).depth - 1u;
 }
 
-static fn VexParser_parseManifestBlock(VexParser *p, VexFile *out)
-{
-    (discard) VexParser_expect(p, VEX_TOK_LBRACE, "expected '{' after '#manifest'");
-    while (!VexParser_check(p, VEX_TOK_RBRACE) && !VexParser_check(p, VEX_TOK_EOF)) {
-        VexToken keyTok = VexParser_expect(p, VEX_TOK_IDENT, "expected field name inside '#manifest { ... }'");
-        VexStr key = VexParser_tokStr(keyTok);
-        (discard) VexParser_expect(p, VEX_TOK_ASSIGN, "expected '=' after manifest field name");
-        if (VexStr_equalsC(key, "name") || VexStr_equalsC(key, "package") ||
-            VexStr_equalsC(key, "version") || VexStr_equalsC(key, "mount") ||
-            VexStr_equalsC(key, "tier") || VexStr_equalsC(key, "min_vexc")) {
-            VexToken valTok = VexParser_expect(p, VEX_TOK_STRING, "expected string literal in '#manifest'");
-            VexStr val = VexParser_stripQuotes(valTok);
-            if (VexStr_equalsC(key, "name")) {
-                (*out).manifest.name = val;
-            } else if (VexStr_equalsC(key, "package")) {
-                (*out).manifest.package = val;
-            } else if (VexStr_equalsC(key, "version")) {
-                (*out).manifest.version = val;
-            } else if (VexStr_equalsC(key, "mount")) {
-                (*out).manifest.mount = val;
-            } else if (VexStr_equalsC(key, "tier")) {
-                (*out).manifest.tier = val;
-            } else {
-                (*out).manifest.minVexc = val;
-            }
-        } else if (VexStr_equalsC(key, "privileged")) {
-            VexToken valTok = VexParser_peek(p);
-            if (valTok.kind == VEX_TOK_IDENT && VexStr_equalsC(VexParser_tokStr(valTok), "true")) {
-                (discard) VexParser_advance(p);
-                (*out).manifest.privileged = true;
-                (*out).manifest.hasPrivileged = true;
-            } else if (valTok.kind == VEX_TOK_IDENT && VexStr_equalsC(VexParser_tokStr(valTok), "false")) {
-                (discard) VexParser_advance(p);
-                (*out).manifest.privileged = false;
-                (*out).manifest.hasPrivileged = true;
-            } else {
-                VexParser_error(p, valTok, "[MANIFEST]: 'privileged' expects true or false");
-                (discard) VexParser_advance(p);
-            }
-        } else if (VexStr_equalsC(key, "deps")) {
-            (discard) VexParser_expect(p, VEX_TOK_LBRACKET, "expected '[' for manifest deps list");
-            if (!VexParser_check(p, VEX_TOK_RBRACKET)) {
-                do {
-                    VexToken depTok = VexParser_expect(p, VEX_TOK_STRING, "expected dependency string literal");
-                    VexStr depVal = VexParser_stripQuotes(depTok);
-                    (*out).manifest.deps = (VexStr*) VexCompilerArena_grow(
-                        (*p).arena, (*out).manifest.deps,
-                        (*out).manifest.depCount * sizeof(VexStr),
-                        ((*out).manifest.depCount + 1u) * sizeof(VexStr));
-                    (*out).manifest.deps[(*out).manifest.depCount] = depVal;
-                    (*out).manifest.depCount = (*out).manifest.depCount + 1u;
-                } while (VexParser_match(p, VEX_TOK_COMMA));
-            }
-            (discard) VexParser_expect(p, VEX_TOK_RBRACKET, "expected ']' after manifest deps list");
-        } else {
-            VexParser_error(p, keyTok, "[MANIFEST]: unknown field inside '#manifest'");
-            while (!VexParser_check(p, VEX_TOK_SEMI) &&
-                   !VexParser_check(p, VEX_TOK_RBRACE) &&
-                   !VexParser_check(p, VEX_TOK_EOF)) {
-                (discard) VexParser_advance(p);
-            }
-        }
-        (discard) VexParser_expect(p, VEX_TOK_SEMI, "expected ';' after manifest field");
-    }
-    (discard) VexParser_expect(p, VEX_TOK_RBRACE, "expected '}' to close '#manifest'");
-}
-
 /**
  * Parses a lexed token stream into a VexFile AST (including nested classes).
  * @param arena    compiler arena
@@ -2054,24 +2197,13 @@ bool vex_parse_file(VexCompilerArena *arena, readonly VexTokenList *tokens,
                 pendingDoc.len = 0u;
                 continue;
             }
-            if (use.owner.len == 0u && aid == ANNOT_MANIFEST) {
-                (*out).isManifest = true;
-                if (pendingDoc.len > 0u) {
-                    (*out).packageDoc = pendingDoc;
-                }
-                pendingDoc.data = nullptr;
-                pendingDoc.len = 0u;
-                VexParser_parseManifestBlock(&p, out);
-                continue;
-            }
             VexParser_pushAnnot(arena, &(*out).annots, &(*out).annotCount, use);
             if (use.owner.len == 0u || VexStr_equalsC(use.owner, "Annotation")) {
                 switch (aid) {
                     case ANNOT_HOTCODE:   (*out).isHotcode = true; break;
                     case ANNOT_COLDCODE:  (*out).isColdcode = true; break;
                     case ANNOT_DISCRETE:  (*out).isDiscrete = true; break;
-                    case ANNOT_FINAL:
-                    case ANNOT_SEALED:    (*out).isFinal = true; break;
+                    case ANNOT_FINAL:     (*out).isFinal = true; break;
                     case ANNOT_PRIMITIVE: (*out).isPrimitive = true; break;
                     case ANNOT_SCALAR:    (*out).isScalar = true; break;
                     case ANNOT_CLOSEABLE: (*out).isCloseable = true; break;
@@ -2084,12 +2216,6 @@ bool vex_parse_file(VexCompilerArena *arena, readonly VexTokenList *tokens,
     VexStr postDoc = VexParser_takeDoc(&p);
     if (postDoc.len > 0u) {
         pendingDoc = postDoc;
-    }
-    if ((*out).isManifest) {
-        if (!VexParser_check(&p, VEX_TOK_EOF)) {
-            VexParser_error(&p, VexParser_peek(&p), "[MANIFEST]: manifest.vex cannot declare classes or extra top-level items");
-        }
-        return !p.hadError;
     }
     if ((*out).isDocument && VexParser_check(&p, VEX_TOK_EOF)) {
         return !p.hadError;

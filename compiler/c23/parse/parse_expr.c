@@ -363,6 +363,18 @@ static VexExpr *VexParser_postfix(VexParser *p)
                         (*node).as.index.genericArgCount = gcount;
                         expr = node;
                         continue;
+                    } else if ((*expr).kind == VEX_EXPR_IDENT && VexParser_match(p, VEX_TOK_DOT)) {
+                        VexToken dot = VexParser_peek(p);
+                        VexToken field = VexParser_expect(p, VEX_TOK_IDENT, "expected member name after '.'");
+                        VexExpr *mem = VexParser_allocExpr(p, VEX_EXPR_MEMBER, dot);
+                        (*mem).as.member.object = expr;
+                        (*mem).as.member.field = VexParser_tokStr(field);
+                        expr = mem;
+                        if (VexParser_check(p, VEX_TOK_LPAREN)) {
+                            hasGenerics = true;
+                        } else {
+                            continue;
+                        }
                     } else {
                         (*p).pos = savePos;
                         gargs = nullptr;
@@ -380,7 +392,8 @@ static VexExpr *VexParser_postfix(VexParser *p)
                 (*call).as.call.callee = expr;
                 (*call).as.call.genericArgs = hasGenerics ? gargs : nullptr;
                 (*call).as.call.genericArgCount = hasGenerics ? gcount : 0u;
-                if ((*expr).kind == VEX_EXPR_IDENT && VexStr_equalsC((*expr).as.lit, "construct")) {
+                if (((*expr).kind == VEX_EXPR_IDENT && VexStr_equalsC((*expr).as.lit, "construct")) ||
+                    (*expr).kind == VEX_EXPR_SELF) {
                     (*call).as.call.isConstructDelegate = true;
                 }
 

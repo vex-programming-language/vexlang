@@ -152,6 +152,7 @@ static bool VexParser_looksLikeVarDecl(readonly VexParser *p)
     }
     if (VexParser_peekAt(p, off).kind == VEX_TOK_LT) {
         i32 depth = 1;
+        i32 pdepth = 0;
         off = off + 1u;
         while (depth > 0 && VexParser_peekAt(p, off).kind != VEX_TOK_EOF) {
             VexTokenKind k = VexParser_peekAt(p, off).kind;
@@ -161,13 +162,21 @@ static bool VexParser_looksLikeVarDecl(readonly VexParser *p)
                 depth = depth - 1;
             } else if (k == VEX_TOK_SHR) {
                 depth = depth - 2;
+            } else if (k == VEX_TOK_LPAREN) {
+                pdepth = pdepth + 1;
+            } else if (k == VEX_TOK_RPAREN) {
+                if (pdepth == 0) {
+                    return false;
+                }
+                pdepth = pdepth - 1;
             } else if (k != VEX_TOK_IDENT && k != VEX_TOK_COMMA &&
-                       k != VEX_TOK_LBRACKET && k != VEX_TOK_RBRACKET) {
+                       k != VEX_TOK_LBRACKET && k != VEX_TOK_RBRACKET &&
+                       k != VEX_TOK_KW_FN && k != VEX_TOK_ELLIPSIS) {
                 return false;
             }
             off = off + 1u;
         }
-        if (depth != 0) {
+        if (depth != 0 || pdepth != 0) {
             return false;
         }
     }
@@ -341,12 +350,13 @@ static VexStmt *VexParser_forStmt(VexParser *p, VexToken kw)
         }
     }
     if (!hasSemi) {
+        VexParser_error(p, kw, "[PARSE]: condition-only 'for (cond)' is not supported; use 'while (cond)' or 'for (init; cond; step)'");
         VexStmt *s = VexParser_allocStmt(p, VEX_STMT_FOR_C, kw);
         if (!VexParser_check(p, VEX_TOK_RPAREN)) {
             (*s).as.forC.cond = VexParser_expr(p);
             VexParser_checkAssignInCond(p);
         }
-        (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after for condition");
+        (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after for header");
         (*s).as.forC.body = VexParser_bodyStmts(p, &(*s).as.forC.bodyCount);
         return s;
     }
@@ -678,7 +688,13 @@ static VexStmt *VexParser_stmtImpl(VexParser *p)
         (discard) VexParser_advance(p);
         VexStmt *s = VexParser_allocStmt(p, VEX_STMT_DECONSTRUCT, t);
         (discard) VexParser_expect(p, VEX_TOK_LPAREN, "expected '(' after 'deconstruct'");
-        (*s).as.decon.target = VexParser_expr(p);
+        (*s).as.decon.target = VexParser_unary(p);
+        if (VexParser_match(p, VEX_TOK_QUESTION)) {
+            (*s).as.decon.isNullSafe = true;
+            if (!VexParser_check(p, VEX_TOK_RPAREN)) {
+                (*s).as.decon.replacement = VexParser_expr(p);
+            }
+        }
         (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after deconstruct target");
         (discard) VexParser_expect(p, VEX_TOK_SEMI, "expected ';' after deconstruct(...)");
         return s;
