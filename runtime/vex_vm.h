@@ -29,6 +29,21 @@ typedef struct VexVmHandleVal {
 } VexVmHandleVal;
 
 /**
+ * Runtime reflection descriptor for one class field returned inside Class.fields().
+ *
+ * VexString name      - field name string
+ * VexVmHandleVal type - Class handle for the field's declared type when resolvable
+ * u64 offset          - byte offset of the field inside the owning object struct
+ * u64 isFinal         - 1 when VEX_CFLD_FINAL is set, 0 otherwise
+ */
+typedef struct VexVmReflectField {
+    VexString      name;
+    VexVmHandleVal type;
+    u64            offset;
+    u64            isFinal;
+} VexVmReflectField;
+
+/**
  * Tagged-less 32-byte VM register value union.
  * @field i         signed 64-bit integer view
  * @field u         unsigned 64-bit integer view

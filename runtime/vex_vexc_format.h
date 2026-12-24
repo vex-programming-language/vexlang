@@ -45,6 +45,7 @@
 #define VEX_CFN_VARIADIC    (1u << 12u)
 #define VEX_CFN_EXPORT      (1u << 13u)
 #define VEX_CFN_LAMBDA      (1u << 14u)
+#define VEX_CFN_REFLECT     (1u << 15u)
 
 #define VEX_CFLD_SLICE    (1u << 0u)
 #define VEX_CFLD_PRIVATE  (1u << 1u)

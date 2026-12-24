@@ -146,6 +146,20 @@ static fn vex_jit_rt_free_slice(VexVmThread *t, void *ptr, u32 line)
     (discard) vex_arena_free_raw((*t).arena, ptr, (*t).sourceTag, line);
 }
 
+static u16 vex_jit_class_tag16(const char *name)
+{
+    if (!name || name[0] == '\0') {
+        return 1u;
+    }
+    u32 h = 2166136261u;
+    for (bytes i = 0u; name[i] != '\0'; i++) {
+        h = h ^ (u32) (u8) name[i];
+        h = h * 16777619u;
+    }
+    u16 tag = (u16) ((h >> 16u) ^ (h & 0xFFFFu));
+    return tag != 0u ? tag : 1u;
+}
+
 static fn vex_jit_rt_alloc_obj(VexVmThread *t, u64 typeId, u64 sizeBytes, u64 *outId, void **outPtr)
 {
     bytes sz = (bytes) (sizeBytes > 0u ? sizeBytes : 8u);
@@ -501,6 +515,126 @@ static u32 vex_jit_find_method_idx(const VexJitContext *ctx, const VexVmUnit *pr
         }
     }
     return 0xFFFFFFFFu;
+}
+
+static const VexVmUnit *vex_jit_find_unit_by_name(const VexJitContext *ctx, const char *clsName)
+{
+    if (!ctx || !clsName || clsName[0] == '\0') {
+        return nullptr;
+    }
+    for (u32 i = 0u; i < (*ctx).methodCount; i++) {
+        const VexVmUnit *u = (*ctx).methods[i].unit;
+        if (!u) {
+            continue;
+        }
+        if (((*u).className && vex_cstr_eq((*u).className, clsName)) ||
+            ((*u).symbolPrefix && vex_cstr_eq((*u).symbolPrefix, clsName))) {
+            return u;
+        }
+    }
+    return nullptr;
+}
+
+static bool vex_jit_unit_inherits_from(const VexJitContext *ctx, const VexVmUnit *sub, const char *baseName)
+{
+    if (!ctx || !sub || !baseName || baseName[0] == '\0') {
+        return false;
+    }
+    const VexVmUnit *cur = sub;
+    for (u32 hop = 0u; cur && hop < 16u; hop++) {
+        if (((*cur).className && vex_cstr_eq((*cur).className, baseName)) ||
+            ((*cur).symbolPrefix && vex_cstr_eq((*cur).symbolPrefix, baseName))) {
+            return true;
+        }
+        if ((*cur).parentTypeIdx == 0u) {
+            break;
+        }
+        const char *pn = vex_jit_name_str(cur, (*cur).parentTypeIdx);
+        if (!pn || pn[0] == '\0') {
+            break;
+        }
+        cur = vex_jit_find_unit_by_name(ctx, pn);
+    }
+    return false;
+}
+
+static bool vex_jit_has_subclasses(const VexJitContext *ctx, const char *baseName)
+{
+    if (!ctx || !baseName || baseName[0] == '\0') {
+        return false;
+    }
+    for (u32 i = 0u; i < (*ctx).methodCount; i++) {
+        const VexVmUnit *u = (*ctx).methods[i].unit;
+        if (!u || !(*u).className || (*u).className[0] == '\0') {
+            continue;
+        }
+        if (vex_cstr_eq((*u).className, baseName) ||
+            ((*u).symbolPrefix && vex_cstr_eq((*u).symbolPrefix, baseName))) {
+            continue;
+        }
+        if (vex_jit_unit_inherits_from(ctx, u, baseName)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static u32 vex_jit_find_exact_method_on_unit(const VexJitContext *ctx, const VexVmUnit *u, const char *fnName)
+{
+    if (!ctx || !u || !fnName) {
+        return 0xFFFFFFFFu;
+    }
+    for (u32 i = 0u; i < (*ctx).methodCount; i++) {
+        const VexJitMethod *jm = &(*ctx).methods[i];
+        if ((*jm).unit == u &&
+            vex_cstr_eq(vex_jit_name_str(u, (*(*jm).method).nameIdx), fnName)) {
+            return i;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
+static bool vex_jit_rt_call_virtual(VexJitContext *ctx, VexVmThread *t,
+                                    const char *baseName, const char *fnName,
+                                    u32 fallbackIdx, const VexVmVal *args,
+                                    u16 argc, VexVmVal *outRes)
+{
+    u32 resolvedIdx = fallbackIdx;
+    if (argc >= 1u && args && args[0].handle.ptr != nullptr && baseName && baseName[0] != '\0') {
+        u16 rtag = (u16) (args[0].handle.id & 0xFFFFu);
+        const VexVmUnit *dynUnit = nullptr;
+        for (u32 i = 0u; i < (*ctx).methodCount; i++) {
+            const VexVmUnit *u = (*ctx).methods[i].unit;
+            if (!u || !(*u).className) {
+                continue;
+            }
+            if (vex_jit_class_tag16((*u).className) == rtag &&
+                vex_jit_unit_inherits_from(ctx, u, baseName)) {
+                dynUnit = u;
+                break;
+            }
+        }
+        for (u32 hop = 0u; dynUnit && hop < 16u; hop++) {
+            u32 idx = vex_jit_find_exact_method_on_unit(ctx, dynUnit, fnName);
+            if (idx != 0xFFFFFFFFu) {
+                resolvedIdx = idx;
+                break;
+            }
+            if ((*dynUnit).parentTypeIdx == 0u) {
+                break;
+            }
+            const char *pn = vex_jit_name_str(dynUnit, (*dynUnit).parentTypeIdx);
+            dynUnit = vex_jit_find_unit_by_name(ctx, pn);
+        }
+    }
+    if (resolvedIdx == 0xFFFFFFFFu) {
+        fprintf(stderr, "error: [VEX-JIT]: unresolved virtual call '%s.%s'\n",
+                baseName ? baseName : "", fnName ? fnName : "");
+        (*t).trapped = true;
+        (*t).exitCode = 1;
+        return false;
+    }
+    return vex_jit_rt_call_uniform(ctx, t, resolvedIdx, args, argc, outRes);
 }
 
 static u32 vex_jit_load_sv_gpr(VexArm64Buf *b, const VexJitMethodState *st, u32 sv, u32 scratch)
@@ -3515,8 +3649,13 @@ static fn vex_jit_compile_method(VexJitContext *ctx, VexJitUnitPlan *plan,
                     memcpy(&fnAddr, &fnPtr, sizeof(fnAddr));
                     vex_a64_mov_imm64(b, 16u, (u64) st.tmpValOff);
                     vex_a64_add_reg(b, 16u, 31u, 16u);
+                    const char *allocTn = vex_jit_name_str(unit, a);
+                    if (!allocTn || allocTn[0] == '\0') {
+                        allocTn = (*unit).className ? (*unit).className : "";
+                    }
+                    u16 tag16 = vex_jit_class_tag16(allocTn);
                     vex_a64_mov_reg(b, 0u, 19u);
-                    vex_a64_mov_imm64(b, 1u, (u64) (a > 0u ? a : 1u));
+                    vex_a64_mov_imm64(b, 1u, (u64) tag16);
                     vex_a64_mov_imm64(b, 2u, (u64) sz);
                     vex_a64_mov_reg(b, 3u, 16u);
                     vex_a64_add_imm(b, 4u, 16u, 8u);
@@ -3672,7 +3811,13 @@ static fn vex_jit_compile_method(VexJitContext *ctx, VexJitUnitPlan *plan,
                         vex_jit_store_sv_gpr(b, &st, st.vregToSvLo[dst], 9u);
                         vex_jit_store_sv_gpr(b, &st, st.vregToSvHi[dst], 10u);
                     } else if (st.kinds[dst] == (u8) VEX_JK_F64) {
-                        vex_a64_ldr_d(b, 16u, base, 0u);
+                        if (fsz == 4u) {
+                            vex_a64_ldr_w(b, 17u, base, 0u);
+                            vex_a64_fmov_s_w(b, 16u, 17u);
+                            vex_a64_fcvt_d_s(b, 16u, 16u);
+                        } else {
+                            vex_a64_ldr_d(b, 16u, base, 0u);
+                        }
                         vex_jit_store_vreg_fpr(b, &st, dst, 16u);
                     } else if (st.kinds[dst] == (u8) VEX_JK_WIDE) {
                         vex_a64_mov_imm64(b, 17u, (u64) st.vregWideOff[dst]);
@@ -3743,7 +3888,13 @@ static fn vex_jit_compile_method(VexJitContext *ctx, VexJitUnitPlan *plan,
                         vex_a64_stp_off(b, lo, hi, base, 0);
                     } else if (st.kinds[bOp] == (u8) VEX_JK_F64) {
                         u32 dr = vex_jit_load_vreg_fpr(b, &st, bOp, 16u);
-                        vex_a64_str_d(b, dr, base, 0u);
+                        if (fsz == 4u) {
+                            vex_a64_fcvt_s_d(b, 17u, dr);
+                            vex_a64_fmov_w_s(b, 17u, 17u);
+                            vex_a64_str_w(b, 17u, base, 0u);
+                        } else {
+                            vex_a64_str_d(b, dr, base, 0u);
+                        }
                     } else {
                         u32 valR = vex_jit_load_vreg_gpr(b, &st, bOp, 9u);
                         if (fsz == 1u) {
@@ -4133,6 +4284,41 @@ static fn vex_jit_compile_method(VexJitContext *ctx, VexJitUnitPlan *plan,
                     nArgs = callArgCount;
                 }
                 u32 targetIdx = vex_jit_find_method_idx(ctx, unit, clsName, fnName);
+                const char *baseCls = isClass ? clsName : (unit ? (*unit).className : nullptr);
+                if (baseCls && baseCls[0] != '\0' && !vex_cstr_eq(fnName, "construct") &&
+                    nArgs >= 1u && vex_jit_has_subclasses(ctx, baseCls)) {
+                    u64 fnAddr = 0u;
+                    bool (*fnPtr)(VexJitContext *, VexVmThread *, const char *, const char *,
+                                  u32, const VexVmVal *, u16, VexVmVal *) = vex_jit_rt_call_virtual;
+                    memcpy(&fnAddr, &fnPtr, sizeof(fnAddr));
+                    u64 ctxAddr = 0u;
+                    memcpy(&ctxAddr, &ctx, sizeof(ctxAddr));
+                    u64 baseAddr = 0u;
+                    memcpy(&baseAddr, &baseCls, sizeof(baseAddr));
+                    u64 nameAddr = 0u;
+                    memcpy(&nameAddr, &fnName, sizeof(nameAddr));
+                    vex_a64_mov_imm64(b, 16u, (u64) st.callArgsOff);
+                    vex_a64_add_reg(b, 16u, 31u, 16u);
+                    vex_a64_mov_imm64(b, 17u, (u64) st.tmpValOff);
+                    vex_a64_add_reg(b, 17u, 31u, 17u);
+                    vex_a64_mov_imm64(b, 0u, ctxAddr);
+                    vex_a64_mov_reg(b, 1u, 19u);
+                    vex_a64_mov_imm64(b, 2u, baseAddr);
+                    vex_a64_mov_imm64(b, 3u, nameAddr);
+                    vex_a64_mov_imm64(b, 4u, (u64) targetIdx);
+                    vex_a64_mov_reg(b, 5u, 16u);
+                    vex_a64_movz(b, 6u, (u16) nArgs, 0u);
+                    vex_a64_mov_reg(b, 7u, 17u);
+                    vex_jit_emit_call_c(b, fnAddr);
+                    vex_jit_emit_check_err_to_epilogue(b, &st);
+                    if (dst < st.regCount) {
+                        vex_a64_mov_imm64(b, 17u, (u64) st.tmpValOff);
+                        vex_a64_add_reg(b, 17u, 31u, 17u);
+                        vex_jit_unpack_val_to_vreg(b, &st, dst, 17u);
+                    }
+                    callArgCount = 0u;
+                    break;
+                }
                 if (targetIdx == 0xFFFFFFFFu) {
                     const VexVmInstr *origIns = &(*origM).instrs[pc];
                     u64 cmAddr = 0u;

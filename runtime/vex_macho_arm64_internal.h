@@ -9,7 +9,7 @@
 #define VEX_MACHO_PAGE_SIZE         0x4000ULL
 #define VEX_MACHO_TEXT_VMADDR       0x100000000ULL
 #define VEX_MACHO_ARENA_BSS_SIZE    (16u * 1024u)
-#define VEX_MACHO_MAX_ARGS          32u
+#define VEX_MACHO_STACK_ARG_FAST    32u
 #define VEX_MACHO_DATA_HEADER_BYTES 192u
 
 /**
@@ -94,6 +94,11 @@ typedef struct VexMachoStubs {
     u32 strAppendOff;
     u32 strReserveOff;
     u32 strDeconOff;
+    u32 bitsToStrOff;
+    u32 classFindOff;
+    u32 classIsInstOff;
+    u32 classFieldsOff;
+    u32 classStrSliceOff;
     u32 entryOff;
 } VexMachoStubs;
 
@@ -107,6 +112,32 @@ typedef struct VexMachoObjReloc {
     u32 address;
     u32 word;
 } VexMachoObjReloc;
+
+/**
+ * Emitted O(1) PC-relative jump table record for dense switch and if/else-if chains.
+ *
+ * u32 adrIdx     - word index of the ADR x16, #0 base-PC instruction in __text
+ * u32 entryBase  - starting slot index in VexMachoCtx.jtTargets
+ * u32 entryCount - number of 32-bit signed-offset slots in this jump table
+ */
+typedef struct VexMachoJt {
+    u32 adrIdx;
+    u32 entryBase;
+    u32 entryCount;
+} VexMachoJt;
+
+/**
+ * Pending per-method jump-table slot target resolved either by label ID or bytecode PC.
+ *
+ * u32  jtEntryIdx - global slot index in VexMachoCtx.jtTargets
+ * u32  targetId   - Vex bytecode label ID (when byPc is false) or bytecode PC (when byPc is true)
+ * bool byPc       - true to resolve when method emission reaches targetId PC
+ */
+typedef struct VexMachoJtPending {
+    u32  jtEntryIdx;
+    u32  targetId;
+    bool byPc;
+} VexMachoJtPending;
 
 /**
  * Whole-image compilation and linking context for direct Mach-O emission.
@@ -161,11 +192,20 @@ typedef struct VexMachoCtx {
     u32                 extSymCount;
     u32                 extSymCap;
     VexMachoStubs       stubs;
+    VexMachoJt         *jts;
+    u32                 jtCount;
+    u32                 jtCap;
+    u32                *jtTargets;
+    u32                 jtEntryCount;
+    u32                 jtEntryCap;
     u32                 trapStrIdx;
     u32                 trueStrIdx;
     u32                 falseStrIdx;
     u32                 nlStrIdx;
     u32                 dotStrIdx;
+    u8                 *reflectBlob;
+    u32                 reflectBytes;
+    bool                isObj;
     bool                failed;
 } VexMachoCtx;
 
@@ -220,6 +260,7 @@ typedef struct VexMachoSv {
  * u32                frameBytes    - 16-byte aligned stack frame size
  * u32                argSlotsOff   - frame offset of outgoing arg slots
  * u32                argHintsOff   - frame offset of outgoing arg hints
+ * u32                maxCallArgs   - dynamic max outgoing call arg count in this method
  * bool               hasAnyCall    - true when method emits any call
  * bool               usedCalleeGpr - used flags for x20..x28
  * u8                 savedGprList  - compact list of callee-saved GPRs
@@ -253,6 +294,7 @@ typedef struct VexMachoMState {
     u32                frameBytes;
     u32                argSlotsOff;
     u32                argHintsOff;
+    u32                maxCallArgs;
     bool               hasAnyCall;
     bool               usedCalleeGpr[10];
     u8                 savedGprList[10];
