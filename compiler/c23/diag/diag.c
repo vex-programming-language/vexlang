@@ -1289,7 +1289,7 @@ const VexDiagMeta VEX_DIAG_TABLE[VEX_DIAG_COUNT] = {
         "GENERIC-BOUND",
         "generic error",
         "vex_check.c",
-        "'atomic<%.*s>' requires a lock-free scalar numeric or bool type",
+        "'atomic<%.*s>' requires a lock-free scalar numeric/bool type or 'array<T>'",
         VEX_DIAG_ERR,
         VEX_DIAG_LOC_FILE_LINE_COL
     },
@@ -1320,6 +1320,46 @@ const VexDiagMeta VEX_DIAG_TABLE[VEX_DIAG_COUNT] = {
         "generic error",
         "vex_check.c",
         "'virtual<%.*s>' cannot store '%.*s' in GPU VRAM",
+        VEX_DIAG_ERR,
+        VEX_DIAG_LOC_FILE_LINE_COL
+    },
+    {
+        VEX_DIAG_COMPILER_ERR_GENERIC_BOUND_WRAPPER_VOID_PAYLOAD,
+        "compiler.err.generic_bound.wrapper_void_payload",
+        "GENERIC-BOUND",
+        "generic error",
+        "vex_check.c",
+        "'%.*s<%.*s>' cannot store void/fn payload",
+        VEX_DIAG_ERR,
+        VEX_DIAG_LOC_FILE_LINE_COL
+    },
+    {
+        VEX_DIAG_COMPILER_ERR_GENERIC_BOUND_WRAPPER_SELF_NESTING,
+        "compiler.err.generic_bound.wrapper_self_nesting",
+        "GENERIC-BOUND",
+        "generic error",
+        "vex_check.c",
+        "'%.*s<%.*s>' cannot self-nest the same wrapper (only 'array<array<T>>' may self-nest)",
+        VEX_DIAG_ERR,
+        VEX_DIAG_LOC_FILE_LINE_COL
+    },
+    {
+        VEX_DIAG_COMPILER_ERR_GENERIC_BOUND_WRAPPER_NESTING_FORBIDDEN,
+        "compiler.err.generic_bound.wrapper_nesting_forbidden",
+        "GENERIC-BOUND",
+        "generic error",
+        "vex_check.c",
+        "'%.*s<%.*s>' is not a permitted wrapper nesting (%s)",
+        VEX_DIAG_ERR,
+        VEX_DIAG_LOC_FILE_LINE_COL
+    },
+    {
+        VEX_DIAG_COMPILER_ERR_GENERIC_BOUND_PAGED_REQUIRES_ARRAY_PAYLOAD,
+        "compiler.err.generic_bound.paged_requires_array_payload",
+        "PAGED-SIZE",
+        "generic error",
+        "vex_check.c",
+        "'paged<%.*s>' requires an 'array<T>' or bulk payload >= 16384 bytes (OS page granularity)",
         VEX_DIAG_ERR,
         VEX_DIAG_LOC_FILE_LINE_COL
     },
@@ -2124,6 +2164,16 @@ const VexDiagMeta VEX_DIAG_TABLE[VEX_DIAG_COUNT] = {
         VEX_DIAG_LOC_FILE_LINE_COL
     },
     {
+        VEX_DIAG_COMPILER_ERR_LEAK_OVERWRITE_CANNOT_OVERWRITE_SOLE_LIVE_OWNER,
+        "compiler.err.leak_overwrite.cannot_overwrite_sole_live_owner",
+        "LEAK-OVERWRITE",
+        "lifetime error",
+        "vex_doctor.c",
+        "cannot overwrite sole live owner '%.*s' before deconstruct or transfer",
+        VEX_DIAG_ERR,
+        VEX_DIAG_LOC_FILE_LINE_COL
+    },
+    {
         VEX_DIAG_COMPILER_ERR_LIFE_ESCAPE_BORROWED_VIEW_ESCAPES,
         "compiler.err.life_escape.borrowed_view_escapes",
         "LIFE-ESCAPE",
@@ -2630,6 +2680,16 @@ const VexDiagMeta VEX_DIAG_TABLE[VEX_DIAG_COUNT] = {
         "nullability error",
         "vex_check.c",
         "returning null from #notnull method '%.*s'",
+        VEX_DIAG_ERR,
+        VEX_DIAG_LOC_FILE_LINE_COL
+    },
+    {
+        VEX_DIAG_COMPILER_ERR_NULL_COPY_PROVABLY_NULL_HANDLE,
+        "compiler.err.null.copy_provably_null_handle",
+        "NULL",
+        "nullability error",
+        "vex_doctor.c",
+        "cannot copy provably null handle '%.*s' into '%.*s' (use 'maybe<T>' if null is intentional)",
         VEX_DIAG_ERR,
         VEX_DIAG_LOC_FILE_LINE_COL
     },
@@ -3799,7 +3859,7 @@ const VexDiagMeta VEX_DIAG_TABLE[VEX_DIAG_COUNT] = {
         "W-MEM-008",
         "warning",
         "vex_check.c",
-        "string concatenation inside a loop allocates on every iteration (prefer StringBuilder)",
+        "string concatenation inside a loop allocates on every iteration (prefer String.buffer + String.append / +=)",
         VEX_DIAG_WARN,
         VEX_DIAG_LOC_FILE_LINE_COL
     },
@@ -4670,6 +4730,26 @@ fn vex_err_generic_bound_virtual_cannot_store_gpu_vram(string file, u32 line, u3
     vex_diag_emit(VEX_DIAG_COMPILER_ERR_GENERIC_BOUND_VIRTUAL_CANNOT_STORE_GPU_VRAM, file, line, col, (int) a0.len, a0.data, (int) a1.len, a1.data);
 }
 
+fn vex_err_generic_bound_wrapper_void_payload(string file, u32 line, u32 col, VexStr a0, VexStr a1)
+{
+    vex_diag_emit(VEX_DIAG_COMPILER_ERR_GENERIC_BOUND_WRAPPER_VOID_PAYLOAD, file, line, col, (int) a0.len, a0.data, (int) a1.len, a1.data);
+}
+
+fn vex_err_generic_bound_wrapper_self_nesting(string file, u32 line, u32 col, VexStr a0, VexStr a1)
+{
+    vex_diag_emit(VEX_DIAG_COMPILER_ERR_GENERIC_BOUND_WRAPPER_SELF_NESTING, file, line, col, (int) a0.len, a0.data, (int) a1.len, a1.data);
+}
+
+fn vex_err_generic_bound_wrapper_nesting_forbidden(string file, u32 line, u32 col, VexStr a0, VexStr a1, string a2)
+{
+    vex_diag_emit(VEX_DIAG_COMPILER_ERR_GENERIC_BOUND_WRAPPER_NESTING_FORBIDDEN, file, line, col, (int) a0.len, a0.data, (int) a1.len, a1.data, a2);
+}
+
+fn vex_err_generic_bound_paged_requires_array_payload(string file, u32 line, u32 col, VexStr a0)
+{
+    vex_diag_emit(VEX_DIAG_COMPILER_ERR_GENERIC_BOUND_PAGED_REQUIRES_ARRAY_PAYLOAD, file, line, col, (int) a0.len, a0.data);
+}
+
 fn vex_err_op_arithmetic_operator_requires_numeric_operands(string file, u32 line, u32 col, VexStr a0, string a1, VexStr a2, string a3)
 {
     vex_diag_emit(VEX_DIAG_COMPILER_ERR_OP_ARITHMETIC_OPERATOR_REQUIRES_NUMERIC_OPERANDS, file, line, col, (int) a0.len, a0.data, a1, (int) a2.len, a2.data, a3);
@@ -5070,6 +5150,11 @@ fn vex_err_uaf_use_self_after_deconstruct_line(string file, u32 line, u32 col, V
     vex_diag_emit(VEX_DIAG_COMPILER_ERR_UAF_USE_SELF_AFTER_DECONSTRUCT_LINE, file, line, col, (int) a0.len, a0.data, (unsigned int) a1);
 }
 
+fn vex_err_leak_overwrite_cannot_overwrite_sole_live_owner(string file, u32 line, u32 col, VexStr a0)
+{
+    vex_diag_emit(VEX_DIAG_COMPILER_ERR_LEAK_OVERWRITE_CANNOT_OVERWRITE_SOLE_LIVE_OWNER, file, line, col, (int) a0.len, a0.data);
+}
+
 fn vex_err_life_escape_borrowed_view_escapes(string file, u32 line, u32 col)
 {
     vex_diag_emit(VEX_DIAG_COMPILER_ERR_LIFE_ESCAPE_BORROWED_VIEW_ESCAPES, file, line, col);
@@ -5323,6 +5408,11 @@ fn vex_err_null_passing_null_notnull_parameter(string file, u32 line, u32 col, V
 fn vex_err_null_returning_null_notnull_method(string file, u32 line, u32 col, VexStr a0)
 {
     vex_diag_emit(VEX_DIAG_COMPILER_ERR_NULL_RETURNING_NULL_NOTNULL_METHOD, file, line, col, (int) a0.len, a0.data);
+}
+
+fn vex_err_null_copy_provably_null_handle(string file, u32 line, u32 col, VexStr a0, VexStr a1)
+{
+    vex_diag_emit(VEX_DIAG_COMPILER_ERR_NULL_COPY_PROVABLY_NULL_HANDLE, file, line, col, (int) a0.len, a0.data, (int) a1.len, a1.data);
 }
 
 fn vex_err_null_redundant_null_comparison(string file, u32 line, u32 col, VexStr a0, string a1)
