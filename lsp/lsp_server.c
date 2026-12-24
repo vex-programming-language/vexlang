@@ -968,7 +968,7 @@ static void vex_lsp_handle_completion(VexLspServer *server, FILE *out,
             "import", "package", "abstract", "final", "private", "internal",
             "override", "getter", "setter", "hotcode", "discrete", "notnull",
             "nonzero", "bounded", "primitive", "scalar", "closeable", "extern",
-            "implements", "interface", "intention", "handle", "export", "intrinsic"
+            "implements", "reflect", "intention", "handle", "export", "intrinsic"
         };
         size_t dcount = sizeof(directives) / sizeof(directives[0]);
         for (size_t i = 0u; i < dcount; i++) {
