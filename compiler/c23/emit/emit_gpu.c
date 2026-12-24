@@ -219,30 +219,34 @@ static bool VexGpu_onEntryExpr(readonly VexExpr *e, any ud)
     struct VexGpuEntryScanCtx *ctx = (struct VexGpuEntryScanCtx *) ud;
     if ((*e).kind == VEX_EXPR_CALL) {
         readonly VexExpr *cal = (*e).as.call.callee;
+        readonly VexExpr *fnArg = nullptr;
+        VexGpuStage stage = VEX_GPU_STAGE_COMPUTE;
         if (cal && (*cal).kind == VEX_EXPR_MEMBER && (*cal).as.member.object &&
             (*(*cal).as.member.object).kind == VEX_EXPR_IDENT &&
             VexStr_equalsC((*cal).as.member.field, "fromDiscrete")) {
             VexStr clsLit = (*(*cal).as.member.object).as.lit;
-            readonly VexExpr *fnArg = nullptr;
-            VexGpuStage stage = VEX_GPU_STAGE_COMPUTE;
             if (VexStr_equalsC(clsLit, "GraphicsCompute") && (*e).as.call.argCount == 2u) {
                 fnArg = (*e).as.call.args[1];
                 stage = VEX_GPU_STAGE_COMPUTE;
-            } else if (VexStr_equalsC(clsLit, "VertexCompute") && (*e).as.call.argCount == 1u) {
+            }
+        } else if (cal && (*cal).kind == VEX_EXPR_IDENT) {
+            VexStr clsLit = (*cal).as.lit;
+            if (VexStr_equalsC(clsLit, "VertexCompute") && (*e).as.call.argCount == 1u) {
                 fnArg = (*e).as.call.args[0];
                 stage = VEX_GPU_STAGE_VERTEX;
-            } else if (VexStr_equalsC(clsLit, "FragmentCompute") && (*e).as.call.argCount == 2u) {
+            } else if (VexStr_equalsC(clsLit, "FragmentFunction") &&
+                       ((*e).as.call.argCount >= 2u && (*e).as.call.argCount <= 4u)) {
                 fnArg = (*e).as.call.args[1];
                 stage = VEX_GPU_STAGE_FRAGMENT;
             }
-            if (fnArg && (*fnArg).kind == VEX_EXPR_FN_REF) {
-                VexStr owner = (*fnArg).as.fnRef.owner;
-                VexStr target = (*fnArg).as.fnRef.target;
-                readonly VexFile *refCls = owner.len > 0u ? vex_overseer_find_class((*ctx).ov, owner) : (*ctx).curCls;
-                readonly VexMethod *refMeth = VexGpu_findMethod(refCls, target);
-                if (refCls && refMeth && ((*refCls).isDiscrete || (*refMeth).isDiscrete)) {
-                    VexGpu_listPush((*ctx).arena, (*ctx).entries, refCls, refMeth, stage);
-                }
+        }
+        if (fnArg && (*fnArg).kind == VEX_EXPR_FN_REF) {
+            VexStr owner = (*fnArg).as.fnRef.owner;
+            VexStr target = (*fnArg).as.fnRef.target;
+            readonly VexFile *refCls = owner.len > 0u ? vex_overseer_find_class((*ctx).ov, owner) : (*ctx).curCls;
+            readonly VexMethod *refMeth = VexGpu_findMethod(refCls, target);
+            if (refCls && refMeth && ((*refCls).isDiscrete || (*refMeth).isDiscrete)) {
+                VexGpu_listPush((*ctx).arena, (*ctx).entries, refCls, refMeth, stage);
             }
         }
     }
@@ -363,6 +367,8 @@ static bool VexGpu_onDepStmt(readonly VexStmt *s, any ud)
         for (bytes k = 0u; k < (*s).as.forC.initCount; k++) {
             VexGpu_collectScalarType((*ctx).ov, (*ctx).arena, (*s).as.forC.inits[k].typeName, (*ctx).structs, 0u);
         }
+    } else if ((*s).kind == VEX_STMT_FOR_IN) {
+        VexGpu_collectScalarType((*ctx).ov, (*ctx).arena, (*s).as.forIn.typeName, (*ctx).structs, 0u);
     }
     return true;
 }
@@ -419,7 +425,7 @@ static string VexGpu_mapType(VexGpuTarget target, VexStr t)
     VexStr mElem;
     mElem.data = nullptr;
     mElem.len = 0u;
-    if (vex_prim_decode_math_type(t, VexStr_fromParts(nullptr, 0u), &mKind, &mDim, &mElem) && mElem.len > 0u) {
+    if (vex_prim_decode_math_type(t, VexStr_fromC("f32"), &mKind, &mDim, &mElem) && mElem.len > 0u) {
         if (mKind == 'v') {
             if (VexStr_equalsC(mElem, "f32")) {
                 if (target == VEX_GPU_METAL) {
@@ -594,6 +600,21 @@ static bool VexGpu_isBuiltinStageParam(VexGpuStage stage, readonly VexParam *p)
     return VexStr_equalsC((*p).name, "fragPos") || VexStr_equalsC((*p).name, "_vex_pos") || VexGpu_isVec4Type((*p).typeName);
 }
 
+static bool VexGpu_isParamPackParam(readonly VexGpuEmitCtx *ctx, VexStr name)
+{
+    if (!(*ctx).inEntry || !(*ctx).entryMeth) {
+        return false;
+    }
+    for (bytes i = 0u; i < (*(*ctx).entryMeth).paramCount; i++) {
+        readonly VexParam *p = &(*(*ctx).entryMeth).params[i];
+        if (!(*p).isSlice && ((*p).paramFieldCount > 0u || (*p).isAnonParam || (*p).paramVariantName.len > 0u) &&
+            VexStr_equals((*p).name, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool VexGpu_isUniformParam(readonly VexGpuEmitCtx *ctx, VexStr name)
 {
     if (!(*ctx).inEntry || !(*ctx).entryMeth) {
@@ -601,7 +622,9 @@ static bool VexGpu_isUniformParam(readonly VexGpuEmitCtx *ctx, VexStr name)
     }
     for (bytes i = 0u; i < (*(*ctx).entryMeth).paramCount; i++) {
         readonly VexParam *p = &(*(*ctx).entryMeth).params[i];
-        if (!(*p).isSlice && !VexGpu_isBuiltinStageParam((*ctx).stage, p) && VexStr_equals((*p).name, name)) {
+        if (!(*p).isSlice && !VexGpu_isBuiltinStageParam((*ctx).stage, p) &&
+            (*p).paramFieldCount == 0u && !(*p).isAnonParam && (*p).paramVariantName.len == 0u &&
+            VexStr_equals((*p).name, name)) {
             return true;
         }
     }
@@ -719,6 +742,9 @@ static VexStr VexGpu_inferExprType(readonly VexGpuEmitCtx *ctx, readonly VexExpr
     }
     if ((*e).kind == VEX_EXPR_CALL && (*e).as.call.callee && (*(*e).as.call.callee).kind == VEX_EXPR_IDENT) {
         VexStr cn = (*(*e).as.call.callee).as.lit;
+        if (VexStr_equalsC(cn, "Color")) {
+            return VexStr_fromC("color");
+        }
         if (vex_prim_is_vec(cn)) {
             return cn;
         }
@@ -766,6 +792,11 @@ static void VexGpu_emitExpr(VexGpuEmitCtx *ctx, readonly VexExpr *e)
         case VEX_EXPR_MEMBER: {
             readonly VexExpr *obj = (*e).as.member.object;
             if (obj && (*obj).kind == VEX_EXPR_IDENT) {
+                if (VexGpu_isParamPackParam(ctx, (*obj).as.lit)) {
+                    VexGpuBuf_puts(out, "_vp.");
+                    VexGpuBuf_putStr(out, (*e).as.member.field);
+                    break;
+                }
                 u32 sliceBind = 0u;
                 VexStr sliceElemTy;
                 memset(&sliceElemTy, 0, sizeof(VexStr));
@@ -945,14 +976,81 @@ static void VexGpu_emitExpr(VexGpuEmitCtx *ctx, readonly VexExpr *e)
         case VEX_EXPR_CALL: {
             readonly VexExpr *cal = (*e).as.call.callee;
             bool isScalarCtor = false;
+            if (cal && (*cal).kind == VEX_EXPR_IDENT && VexStr_equalsC((*cal).as.lit, "Color")) {
+                string v4 = (*ctx).target == VEX_GPU_METAL ? "float4" : "vec4";
+                string fOne = (*ctx).target == VEX_GPU_METAL ? "1.0f" : "1.0";
+                string f255 = (*ctx).target == VEX_GPU_METAL ? "255.0f" : "255.0";
+                bytes argc = (*e).as.call.argCount;
+                if (argc == 4u) {
+                    VexGpuBuf_puts(out, v4);
+                    VexGpuBuf_putc(out, '(');
+                    for (bytes ci = 0u; ci < 4u; ci++) {
+                        if (ci > 0u) {
+                            VexGpuBuf_puts(out, ", ");
+                        }
+                        VexGpu_emitExpr(ctx, (*e).as.call.args[ci]);
+                    }
+                    VexGpuBuf_putc(out, ')');
+                    break;
+                }
+                if (argc == 3u) {
+                    VexGpuBuf_puts(out, v4);
+                    VexGpuBuf_putc(out, '(');
+                    for (bytes ci = 0u; ci < 3u; ci++) {
+                        if (ci > 0u) {
+                            VexGpuBuf_puts(out, ", ");
+                        }
+                        VexGpu_emitExpr(ctx, (*e).as.call.args[ci]);
+                    }
+                    VexGpuBuf_puts(out, ", ");
+                    VexGpuBuf_puts(out, fOne);
+                    VexGpuBuf_putc(out, ')');
+                    break;
+                }
+                if (argc == 1u) {
+                    VexStr a0Ty = VexGpu_inferExprType(ctx, (*e).as.call.args[0]);
+                    if (VexStr_equalsC(a0Ty, "color") || VexGpu_isVec4Type(a0Ty)) {
+                        VexGpuBuf_puts(out, v4);
+                        VexGpuBuf_putc(out, '(');
+                        VexGpu_emitExpr(ctx, (*e).as.call.args[0]);
+                        VexGpuBuf_putc(out, ')');
+                        break;
+                    }
+                    VexGpuBuf_puts(out, v4);
+                    VexGpuBuf_puts(out, "(float(((uint(");
+                    VexGpu_emitExpr(ctx, (*e).as.call.args[0]);
+                    VexGpuBuf_puts(out, ") >> 24u) & 255u)) / ");
+                    VexGpuBuf_puts(out, f255);
+                    VexGpuBuf_puts(out, ", float(((uint(");
+                    VexGpu_emitExpr(ctx, (*e).as.call.args[0]);
+                    VexGpuBuf_puts(out, ") >> 16u) & 255u)) / ");
+                    VexGpuBuf_puts(out, f255);
+                    VexGpuBuf_puts(out, ", float(((uint(");
+                    VexGpu_emitExpr(ctx, (*e).as.call.args[0]);
+                    VexGpuBuf_puts(out, ") >> 8u) & 255u)) / ");
+                    VexGpuBuf_puts(out, f255);
+                    VexGpuBuf_puts(out, ", float((uint(");
+                    VexGpu_emitExpr(ctx, (*e).as.call.args[0]);
+                    VexGpuBuf_puts(out, ") & 255u)) / ");
+                    VexGpuBuf_puts(out, f255);
+                    VexGpuBuf_putc(out, ')');
+                    break;
+                }
+            }
             if (cal && (*cal).kind == VEX_EXPR_IDENT) {
                 VexStr fnName = (*cal).as.lit;
                 readonly VexFile *scCls = vex_overseer_find_class((*ctx).ov, fnName);
+                char cKind = 0;
+                u32 cDim = 0u;
+                VexStr cElem;
+                cElem.data = nullptr;
+                cElem.len = 0u;
+                VexStr cGarg = (*e).as.call.genericArgCount > 0u ? (*e).as.call.genericArgs[0] : VexStr_fromC("f32");
                 if (scCls && (*scCls).isScalar) {
                     VexGpuBuf_putStr(out, (*scCls).className);
                     isScalarCtor = true;
-                } else if (vex_prim_is_vec(fnName)) {
-                    VexGpu_emitType((*ctx).ov, (*ctx).target, out, fnName);
+                } else if (vex_prim_is_vec(fnName) || vex_prim_decode_math_type(fnName, cGarg, &cKind, &cDim, &cElem)) {
+                    VexGpuBuf_puts(out, VexGpu_mapType((*ctx).target, fnName));
                 } else if (VexGpu_classHasExtern((*ctx).curCls, fnName)) {
                     string mapped = VexGpu_mapExternMath((*ctx).target, fnName);
                     if (mapped) {
@@ -1134,6 +1232,51 @@ static void VexGpu_emitStmt(VexGpuEmitCtx *ctx, readonly VexStmt *s)
             VexGpuBuf_indent(out, (*ctx).indent);
             VexGpuBuf_puts(out, "}\n");
             break;
+        case VEX_STMT_FOR_IN: {
+            readonly VexExpr *it = (*s).as.forIn.iterable;
+            readonly VexExpr *startE = nullptr;
+            readonly VexExpr *endE = nullptr;
+            readonly VexExpr *stepE = nullptr;
+            if (it && (*it).kind == VEX_EXPR_VIEW_LIT && (*it).as.viewLit.itemCount >= 2u) {
+                startE = (*it).as.viewLit.items[0];
+                endE = (*it).as.viewLit.items[1];
+                if ((*it).as.viewLit.itemCount >= 3u) {
+                    stepE = (*it).as.viewLit.items[2];
+                }
+            } else if (it && (*it).kind == VEX_EXPR_SLICE) {
+                startE = (*it).as.slice.start;
+                endE = (*it).as.slice.end;
+            }
+            if (startE && endE) {
+                VexStr loopTy = (*s).as.forIn.typeName.len > 0u ? (*s).as.forIn.typeName : VexStr_fromC("i32");
+                VexGpuBuf_indent(out, (*ctx).indent);
+                VexGpuBuf_puts(out, "for (");
+                VexGpu_emitType((*ctx).ov, (*ctx).target, out, loopTy);
+                VexGpuBuf_putc(out, ' ');
+                VexGpuBuf_putStr(out, (*s).as.forIn.varName);
+                VexGpuBuf_puts(out, " = ");
+                VexGpu_emitExpr(ctx, startE);
+                VexGpuBuf_puts(out, "; ");
+                VexGpuBuf_putStr(out, (*s).as.forIn.varName);
+                VexGpuBuf_puts(out, " < ");
+                VexGpu_emitExpr(ctx, endE);
+                VexGpuBuf_puts(out, "; ");
+                VexGpuBuf_putStr(out, (*s).as.forIn.varName);
+                if (stepE) {
+                    VexGpuBuf_puts(out, " += ");
+                    VexGpu_emitExpr(ctx, stepE);
+                } else {
+                    VexGpuBuf_puts(out, " += 1");
+                }
+                VexGpuBuf_puts(out, ") {\n");
+                (*ctx).indent = (*ctx).indent + 1u;
+                VexGpu_emitStmts(ctx, (*s).as.forIn.body, (*s).as.forIn.bodyCount);
+                (*ctx).indent = (*ctx).indent - 1u;
+                VexGpuBuf_indent(out, (*ctx).indent);
+                VexGpuBuf_puts(out, "}\n");
+            }
+            break;
+        }
         case VEX_STMT_BREAK:
             VexGpuBuf_indent(out, (*ctx).indent);
             VexGpuBuf_puts(out, "break;\n");
@@ -1446,14 +1589,46 @@ static void VexGpu_emitShader(readonly VexOverseer *ov,
                 VexGpuBuf_puts(out, "    float4 position [[position]];\n");
             }
             VexGpuBuf_puts(out, "};\n\n");
+            if (hasUniforms) {
+                VexGpuBuf_puts(out, "struct _VexParams {\n");
+                for (bytes p = 0u; p < (*entryMeth).paramCount; p++) {
+                    readonly VexParam *prm = &(*entryMeth).params[p];
+                    if (!(*prm).isSlice && !VexGpu_isBuiltinStageParam(stage, prm)) {
+                        VexGpuBuf_puts(out, "    ");
+                        VexGpu_emitType(ov, target, out, (*prm).typeName);
+                        VexGpuBuf_putc(out, ' ');
+                        VexGpuBuf_putStr(out, (*prm).name);
+                        VexGpuBuf_puts(out, ";\n");
+                    }
+                }
+                VexGpuBuf_puts(out, "};\n\n");
+            }
             VexGpuBuf_puts(out, "static inline ");
             VexGpu_emitType(ov, target, out, retTy);
             VexGpuBuf_putc(out, ' ');
             VexGpuBuf_putStr(out, (*entryCls).className);
             VexGpuBuf_putc(out, '_');
             VexGpuBuf_putStr(out, (*entryMeth).name);
-            VexGpuBuf_puts(out, "_body(uint vid, uint iid) {\n");
+            if (hasUniforms) {
+                VexGpuBuf_puts(out, "_body(uint vid, uint iid, constant _VexParams &_vp) {\n");
+            } else {
+                VexGpuBuf_puts(out, "_body(uint vid, uint iid) {\n");
+            }
             VexGpuBuf_puts(out, "    uint gid = vid; (void)gid; (void)iid;\n");
+            if (hasUniforms) {
+                for (bytes p = 0u; p < (*entryMeth).paramCount; p++) {
+                    readonly VexParam *prm = &(*entryMeth).params[p];
+                    if (!(*prm).isSlice && !VexGpu_isBuiltinStageParam(stage, prm)) {
+                        VexGpuBuf_puts(out, "    ");
+                        VexGpu_emitType(ov, target, out, (*prm).typeName);
+                        VexGpuBuf_putc(out, ' ');
+                        VexGpuBuf_putStr(out, (*prm).name);
+                        VexGpuBuf_puts(out, " = _vp.");
+                        VexGpuBuf_putStr(out, (*prm).name);
+                        VexGpuBuf_puts(out, ";\n");
+                    }
+                }
+            }
             ctx.curCls = entryCls;
             ctx.curMeth = entryMeth;
             ctx.inEntry = true;
@@ -1468,14 +1643,22 @@ static void VexGpu_emitShader(readonly VexOverseer *ov,
             VexGpuBuf_putStr(out, (*entryCls).className);
             VexGpuBuf_putc(out, '_');
             VexGpuBuf_putStr(out, (*entryMeth).name);
-            VexGpuBuf_puts(out, "(uint vid [[vertex_id]], uint iid [[instance_id]]) {\n");
+            if (hasUniforms) {
+                VexGpuBuf_puts(out, "(uint vid [[vertex_id]], uint iid [[instance_id]], constant _VexParams &_vp [[buffer(0)]]) {\n");
+            } else {
+                VexGpuBuf_puts(out, "(uint vid [[vertex_id]], uint iid [[instance_id]]) {\n");
+            }
             VexGpuBuf_puts(out, "    ");
             VexGpu_emitType(ov, target, out, retTy);
             VexGpuBuf_puts(out, " _r = ");
             VexGpuBuf_putStr(out, (*entryCls).className);
             VexGpuBuf_putc(out, '_');
             VexGpuBuf_putStr(out, (*entryMeth).name);
-            VexGpuBuf_puts(out, "_body(vid, iid);\n");
+            if (hasUniforms) {
+                VexGpuBuf_puts(out, "_body(vid, iid, _vp);\n");
+            } else {
+                VexGpuBuf_puts(out, "_body(vid, iid);\n");
+            }
             VexGpuBuf_puts(out, "    _VexVertOut_");
             VexGpuBuf_putStr(out, (*entryCls).className);
             VexGpuBuf_putc(out, '_');
@@ -1513,12 +1696,40 @@ static void VexGpu_emitShader(readonly VexOverseer *ov,
             }
             VexGpuBuf_puts(out, "    return _o;\n}\n");
         } else {
+            if (hasUniforms) {
+                VexGpuBuf_puts(out, "layout(std140, binding = 0) uniform _VexParams {\n");
+                for (bytes p = 0u; p < (*entryMeth).paramCount; p++) {
+                    readonly VexParam *prm = &(*entryMeth).params[p];
+                    if (!(*prm).isSlice && !VexGpu_isBuiltinStageParam(stage, prm)) {
+                        VexGpuBuf_puts(out, "    ");
+                        VexGpu_emitType(ov, target, out, (*prm).typeName);
+                        VexGpuBuf_putc(out, ' ');
+                        VexGpuBuf_putStr(out, (*prm).name);
+                        VexGpuBuf_puts(out, ";\n");
+                    }
+                }
+                VexGpuBuf_puts(out, "} _vp;\n\n");
+            }
             VexGpu_emitType(ov, target, out, retTy);
             VexGpuBuf_putc(out, ' ');
             VexGpuBuf_putStr(out, (*entryCls).className);
             VexGpuBuf_putc(out, '_');
             VexGpuBuf_putStr(out, (*entryMeth).name);
             VexGpuBuf_puts(out, "_body(uint vid, uint iid) {\n    uint gid = vid;\n");
+            if (hasUniforms) {
+                for (bytes p = 0u; p < (*entryMeth).paramCount; p++) {
+                    readonly VexParam *prm = &(*entryMeth).params[p];
+                    if (!(*prm).isSlice && !VexGpu_isBuiltinStageParam(stage, prm)) {
+                        VexGpuBuf_puts(out, "    ");
+                        VexGpu_emitType(ov, target, out, (*prm).typeName);
+                        VexGpuBuf_putc(out, ' ');
+                        VexGpuBuf_putStr(out, (*prm).name);
+                        VexGpuBuf_puts(out, " = _vp.");
+                        VexGpuBuf_putStr(out, (*prm).name);
+                        VexGpuBuf_puts(out, ";\n");
+                    }
+                }
+            }
             ctx.curCls = entryCls;
             ctx.curMeth = entryMeth;
             ctx.inEntry = true;
@@ -1563,12 +1774,57 @@ static void VexGpu_emitShader(readonly VexOverseer *ov,
     }
 
     if (stage == VEX_GPU_STAGE_FRAGMENT) {
+        bool hasFragParams = false;
+        for (bytes p = 0u; p < (*entryMeth).paramCount; p++) {
+            readonly VexParam *prm = &(*entryMeth).params[p];
+            if (!(*prm).isSlice && !VexGpu_isBuiltinStageParam(stage, prm)) {
+                hasFragParams = true;
+                break;
+            }
+        }
         if (target == VEX_GPU_METAL) {
+            if (hasFragParams) {
+                VexGpuBuf_puts(out, "struct _VexParams_");
+                VexGpuBuf_putStr(out, (*entryCls).className);
+                VexGpuBuf_putc(out, '_');
+                VexGpuBuf_putStr(out, (*entryMeth).name);
+                VexGpuBuf_puts(out, " {\n");
+                for (bytes p = 0u; p < (*entryMeth).paramCount; p++) {
+                    readonly VexParam *prm = &(*entryMeth).params[p];
+                    if ((*prm).isSlice || VexGpu_isBuiltinStageParam(stage, prm)) {
+                        continue;
+                    }
+                    if ((*prm).paramFieldCount > 0u) {
+                        for (bytes fk = 0u; fk < (*prm).paramFieldCount; fk++) {
+                            VexGpuBuf_puts(out, "    ");
+                            VexGpu_emitType(ov, target, out, (*prm).paramFieldTypes[fk]);
+                            VexGpuBuf_putc(out, ' ');
+                            VexGpuBuf_putStr(out, (*prm).paramFieldNames[fk]);
+                            VexGpuBuf_puts(out, ";\n");
+                        }
+                    } else {
+                        VexGpuBuf_puts(out, "    ");
+                        VexGpu_emitType(ov, target, out, (*prm).typeName);
+                        VexGpuBuf_putc(out, ' ');
+                        VexGpuBuf_putStr(out, (*prm).name);
+                        VexGpuBuf_puts(out, ";\n");
+                    }
+                }
+                VexGpuBuf_puts(out, "};\n\n");
+            }
             VexGpuBuf_puts(out, "static inline float4 ");
             VexGpuBuf_putStr(out, (*entryCls).className);
             VexGpuBuf_putc(out, '_');
             VexGpuBuf_putStr(out, (*entryMeth).name);
-            VexGpuBuf_puts(out, "_eval(float4 _vex_pos) {\n");
+            VexGpuBuf_puts(out, "_eval(float4 _vex_pos");
+            if (hasFragParams) {
+                VexGpuBuf_puts(out, ", constant _VexParams_");
+                VexGpuBuf_putStr(out, (*entryCls).className);
+                VexGpuBuf_putc(out, '_');
+                VexGpuBuf_putStr(out, (*entryMeth).name);
+                VexGpuBuf_puts(out, "& _vp");
+            }
+            VexGpuBuf_puts(out, ") {\n");
             for (bytes p = 0u; p < (*entryMeth).paramCount; p++) {
                 readonly VexParam *prm = &(*entryMeth).params[p];
                 if (!(*prm).isSlice && VexGpu_isBuiltinStageParam(stage, prm) && !VexStr_equalsC((*prm).name, "_vex_pos")) {
@@ -1586,12 +1842,49 @@ static void VexGpu_emitShader(readonly VexOverseer *ov,
             VexGpuBuf_putStr(out, (*entryCls).className);
             VexGpuBuf_putc(out, '_');
             VexGpuBuf_putStr(out, (*entryMeth).name);
-            VexGpuBuf_puts(out, "(float4 _vex_pos [[position]]) {\n    return ");
+            VexGpuBuf_puts(out, "(float4 _vex_pos [[position]]");
+            if (hasFragParams) {
+                VexGpuBuf_puts(out, ", constant _VexParams_");
+                VexGpuBuf_putStr(out, (*entryCls).className);
+                VexGpuBuf_putc(out, '_');
+                VexGpuBuf_putStr(out, (*entryMeth).name);
+                VexGpuBuf_puts(out, "& _vp [[buffer(0)]]");
+            }
+            VexGpuBuf_puts(out, ") {\n    return ");
             VexGpuBuf_putStr(out, (*entryCls).className);
             VexGpuBuf_putc(out, '_');
             VexGpuBuf_putStr(out, (*entryMeth).name);
-            VexGpuBuf_puts(out, "_eval(_vex_pos);\n}\n");
+            VexGpuBuf_puts(out, hasFragParams ? "_eval(_vex_pos, _vp);\n}\n" : "_eval(_vex_pos);\n}\n");
         } else {
+            if (hasFragParams) {
+                VexGpuBuf_puts(out, "layout(std140, binding = 0) uniform _VexParams_");
+                VexGpuBuf_putStr(out, (*entryCls).className);
+                VexGpuBuf_putc(out, '_');
+                VexGpuBuf_putStr(out, (*entryMeth).name);
+                VexGpuBuf_puts(out, " {\n");
+                for (bytes p = 0u; p < (*entryMeth).paramCount; p++) {
+                    readonly VexParam *prm = &(*entryMeth).params[p];
+                    if ((*prm).isSlice || VexGpu_isBuiltinStageParam(stage, prm)) {
+                        continue;
+                    }
+                    if ((*prm).paramFieldCount > 0u) {
+                        for (bytes fk = 0u; fk < (*prm).paramFieldCount; fk++) {
+                            VexGpuBuf_puts(out, "    ");
+                            VexGpu_emitType(ov, target, out, (*prm).paramFieldTypes[fk]);
+                            VexGpuBuf_putc(out, ' ');
+                            VexGpuBuf_putStr(out, (*prm).paramFieldNames[fk]);
+                            VexGpuBuf_puts(out, ";\n");
+                        }
+                    } else {
+                        VexGpuBuf_puts(out, "    ");
+                        VexGpu_emitType(ov, target, out, (*prm).typeName);
+                        VexGpuBuf_putc(out, ' ');
+                        VexGpuBuf_putStr(out, (*prm).name);
+                        VexGpuBuf_puts(out, ";\n");
+                    }
+                }
+                VexGpuBuf_puts(out, "} _vp;\n\n");
+            }
             VexGpuBuf_puts(out, "layout(location = 0) out vec4 _vex_frag_out;\n\nvec4 ");
             VexGpuBuf_putStr(out, (*entryCls).className);
             VexGpuBuf_putc(out, '_');
