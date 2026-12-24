@@ -698,7 +698,7 @@ bool vex_front_compile_source(const char *src, size_t srcLen, const char *virtua
 
     if (ok) {
         static readonly string preludeNames[] = {
-            "Primitive", "AnnotationTarget", "AnnotationRetention", "Annotation",
+            "Primitive", "AnnotationTarget", "AnnotationRetention", "AnnotationCategory", "Annotation",
             "Array", "Atomic", "Coexist", "Final", "Future", "Lazy", "Mail", "Maybe",
             "Paged", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual",
             "Vec2", "Vec3", "Vec4", "Mat2", "Mat3", "Mat4", "Rect"
@@ -1526,7 +1526,7 @@ bool vex_front_analyze_source(const char *src, size_t srcLen, const char *virtua
         }
 
         static readonly string preludeNames[] = {
-            "Primitive", "AnnotationTarget", "AnnotationRetention", "Annotation",
+            "Primitive", "AnnotationTarget", "AnnotationRetention", "AnnotationCategory", "Annotation",
             "Array", "Atomic", "Coexist", "Final", "Future", "Lazy", "Mail", "Maybe",
             "Paged", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual",
             "Vec2", "Vec3", "Vec4", "Mat2", "Mat3", "Mat4", "Rect"
