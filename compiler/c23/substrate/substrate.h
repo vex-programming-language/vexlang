@@ -10,9 +10,8 @@
  * bytes fileIdx      - index into Overseer.files
  * VexStr className   - declaring class name
  * bytes sizeBytes    - total struct size including trailing alignment padding
- * bytes alignBytes   - natural alignment in bytes (1 when #packed)
+ * bytes alignBytes   - natural alignment in bytes
  * bytes paddingBytes - internal and trailing padding bytes
- * bool  isPacked     - true when class carries #packed
  * bool  isScalar     - true when class carries #scalar
  */
 typedef struct SubstrateStructLayout {
@@ -21,7 +20,6 @@ typedef struct SubstrateStructLayout {
     bytes  sizeBytes;
     bytes  alignBytes;
     bytes  paddingBytes;
-    bool   isPacked;
     bool   isScalar;
 } SubstrateStructLayout;
 

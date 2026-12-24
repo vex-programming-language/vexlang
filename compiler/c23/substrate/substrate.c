@@ -1,19 +1,6 @@
 #include "substrate/substrate.h"
 #include "instance/instance.h"
 
-static bool substrate_fileIsPacked(readonly VexFile *f)
-{
-    if (!f) {
-        return false;
-    }
-    for (bytes i = 0u; i < (*f).annotCount; i++) {
-        if (VexStr_equalsC((*f).annots[i].name, "packed")) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static bytes substrate_alignUp(bytes offset, bytes align)
 {
     if (align <= 1u) {
@@ -96,19 +83,17 @@ static fn substrate_typeSizeAlign(readonly VexOverseer *ov, VexStr typeName,
         *outAlign = 8u;
         return;
     }
-    if (cls && ((*cls).isScalar || (*cls).isPrimitive) && (*cls).hasStruct && depth < 16u) {
-        bool packed = substrate_fileIsPacked(cls);
+    if (cls && ((*cls).isScalar || (*cls).isPrimitive) && vex_overseer_has_struct(ov, cls) && depth < 16u) {
         bytes off = 0u;
         bytes maxA = 1u;
-        if ((*cls).inheritsStruct && (*cls).parentName.len > 0u) {
+        if ((*cls).parentName.len > 0u) {
             readonly VexFile *parent = vex_overseer_find_class(ov, (*cls).parentName);
-            if (parent && (*parent).hasStruct) {
+            if (parent && vex_overseer_has_struct(ov, parent)) {
                 bytes ps = 0u;
                 bytes pa = 1u;
                 substrate_typeSizeAlign(ov, (*parent).className, false, false, depth + 1u, &ps, &pa);
-                bytes effPa = packed ? 1u : pa;
-                if (effPa > maxA) {
-                    maxA = effPa;
+                if (pa > maxA) {
+                    maxA = pa;
                 }
                 off = ps;
             }
@@ -120,11 +105,10 @@ static fn substrate_typeSizeAlign(readonly VexOverseer *ov, VexStr typeName,
                                     (*cls).fields[i].isFnField, depth + 1u, &fs, &fa);
             u32 arrLen = substrate_parseArrayLen((*cls).fields[i].arrayLen);
             fs = fs * (bytes) arrLen;
-            bytes effA = packed ? 1u : fa;
-            if (effA > maxA) {
-                maxA = effA;
+            if (fa > maxA) {
+                maxA = fa;
             }
-            off = substrate_alignUp(off, effA) + fs;
+            off = substrate_alignUp(off, fa) + fs;
         }
         *outSize = substrate_alignUp(off, maxA);
         *outAlign = maxA;
@@ -143,7 +127,6 @@ static bool substrate_computeClassLayoutDepth(readonly VexOverseer *ov, readonly
     if (!ov || !f || depth >= 16u) {
         return false;
     }
-    bool packed = substrate_fileIsPacked(f);
     bytes off = 0u;
     bytes rawFields = 0u;
     bytes maxA = 1u;
@@ -152,17 +135,16 @@ static bool substrate_computeClassLayoutDepth(readonly VexOverseer *ov, readonly
     bytes baseSize = 0u;
     bytes baseAlign = 1u;
     bytes basePad = 0u;
-    if ((*f).inheritsStruct && (*f).parentName.len > 0u) {
+    if ((*f).parentName.len > 0u) {
         parent = vex_overseer_find_class(ov, (*f).parentName);
-        if (parent && (*parent).hasStruct) {
+        if (parent && vex_overseer_has_struct(ov, parent)) {
             if (!substrate_computeClassLayoutDepth(ov, parent, nullptr, depth + 1u,
                                                    nullptr, nullptr,
                                                    &baseSize, &baseAlign, &basePad)) {
                 return false;
             }
-            bytes effBa = packed ? 1u : baseAlign;
-            if (effBa > maxA) {
-                maxA = effBa;
+            if (baseAlign > maxA) {
+                maxA = baseAlign;
             }
             off = baseSize;
             rawFields = baseSize > basePad ? (baseSize - basePad) : 0u;
@@ -183,7 +165,7 @@ static bool substrate_computeClassLayoutDepth(readonly VexOverseer *ov, readonly
         arr[slotIdx].name = (*parent).className;
         arr[slotIdx].offsetBytes = 0u;
         arr[slotIdx].sizeBytes = baseSize;
-        arr[slotIdx].alignBytes = packed ? 1u : baseAlign;
+        arr[slotIdx].alignBytes = baseAlign;
         arr[slotIdx].arrayLen = 1u;
         slotIdx = slotIdx + 1u;
     }
@@ -195,16 +177,15 @@ static bool substrate_computeClassLayoutDepth(readonly VexOverseer *ov, readonly
                                 (*f).fields[i].isFnField, depth + 1u, &fs, &fa);
         u32 arrLen = substrate_parseArrayLen((*f).fields[i].arrayLen);
         bytes fieldTotal = fs * (bytes) arrLen;
-        bytes effA = packed ? 1u : fa;
-        if (effA > maxA) {
-            maxA = effA;
+        if (fa > maxA) {
+            maxA = fa;
         }
-        bytes fieldOff = substrate_alignUp(off, effA);
+        bytes fieldOff = substrate_alignUp(off, fa);
         if (wantFields && arr != nullptr) {
             arr[slotIdx].name = (*f).fields[i].name;
             arr[slotIdx].offsetBytes = fieldOff;
             arr[slotIdx].sizeBytes = fieldTotal;
-            arr[slotIdx].alignBytes = effA;
+            arr[slotIdx].alignBytes = fa;
             arr[slotIdx].arrayLen = arrLen;
             slotIdx = slotIdx + 1u;
         }
@@ -246,10 +227,8 @@ static fn substrate_computeStructLayout(readonly VexOverseer *ov, bytes fileIdx,
                                         SubstrateStructLayout *out)
 {
     readonly VexFile *f = &(*ov).files[fileIdx];
-    bool packed = substrate_fileIsPacked(f);
     (*out).fileIdx = fileIdx;
     (*out).className = (*f).className;
-    (*out).isPacked = packed;
     (*out).isScalar = (*f).isScalar;
     bytes total = 0u;
     bytes maxA = 1u;
@@ -387,7 +366,7 @@ static fn substrate_evalExpr(SubstrateReport *rep, readonly VexOverseer *ov,
                 VexStr cname = (*cal).as.lit;
                 readonly VexFile *targetCls = vex_overseer_find_class(ov, cname);
                 if (targetCls) {
-                    if (!(*targetCls).isScalar && !(*targetCls).isPrimitive && (*targetCls).hasStruct) {
+                    if (!(*targetCls).isScalar && !(*targetCls).isPrimitive && vex_overseer_has_struct(ov, targetCls)) {
                         bytes allocSz = substrate_findStructSize(rep, cname);
                         if (allocSz == 0u) {
                             allocSz = 16u;
@@ -719,7 +698,7 @@ bool Substrate_analyze(SubstrateReport *report, VexCompilerArena *arena, readonl
     bytes staticGlobals = 0u;
     for (bytes fi = 0u; fi < (*ov).fileCount; fi++) {
         readonly VexFile *f = &(*ov).files[fi];
-        if ((*f).hasStruct) {
+        if (vex_overseer_has_struct(ov, f)) {
             structCount = structCount + 1u;
         }
         for (bytes mi = 0u; mi < (*f).methodCount; mi++) {
@@ -745,7 +724,7 @@ bool Substrate_analyze(SubstrateReport *report, VexCompilerArena *arena, readonl
             arena, structCount * sizeof(SubstrateStructLayout));
         bytes si = 0u;
         for (bytes fi = 0u; fi < (*ov).fileCount; fi++) {
-            if ((*ov).files[fi].hasStruct) {
+            if (vex_overseer_has_struct(ov, &(*ov).files[fi])) {
                 substrate_computeStructLayout(ov, fi, &(*report).structs[si]);
                 si = si + 1u;
             }
@@ -837,10 +816,9 @@ fn Substrate_printReport(readonly SubstrateReport *report, FILE *out)
         fprintf(out, "\n[structs]\n");
         for (bytes i = 0u; i < (*report).structCount; i++) {
             readonly SubstrateStructLayout *s = &(*report).structs[i];
-            fprintf(out, "  %-24.*s size=%zu B  align=%zu B  padding=%zu B%s%s\n",
+            fprintf(out, "  %-24.*s size=%zu B  align=%zu B  padding=%zu B%s\n",
                     (i32) (*s).className.len, (*s).className.data,
                     (*s).sizeBytes, (*s).alignBytes, (*s).paddingBytes,
-                    (*s).isPacked ? "  #packed" : "",
                     (*s).isScalar ? "  #scalar" : "");
         }
     }
