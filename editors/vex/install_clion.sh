@@ -92,7 +92,6 @@ ft_el = ET.SubElement(ft_opt, "fileType", {"name": "vex"})
 pats_opt = ET.SubElement(ft_el, "option", {"name": "patterns"})
 pats_list = ET.SubElement(pats_opt, "list")
 ET.SubElement(pats_list, "option", {"value": "*.vex"})
-ET.SubElement(pats_list, "option", {"value": "*.main"})
 
 ET.indent(root, space="  ")
 lsp_xml.write_text(ET.tostring(root, encoding="unicode") + "\n")

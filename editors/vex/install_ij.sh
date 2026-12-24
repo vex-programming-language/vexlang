@@ -151,7 +151,6 @@ for ide_dir in target_ide_dirs:
     pats_opt = ET.SubElement(ft_el, "option", {"name": "patterns"})
     pats_list = ET.SubElement(pats_opt, "list")
     ET.SubElement(pats_list, "option", {"value": "*.vex"})
-    ET.SubElement(pats_list, "option", {"value": "*.main"})
 
     ET.indent(root, space="  ")
     lsp_xml.write_text(ET.tostring(root, encoding="unicode") + "\n")
@@ -161,7 +160,7 @@ for ide_dir in target_ide_dirs:
     tool_set.append(
         make_tool(
             "Vex: Run Current File",
-            "Run the current .vex or .main file with vexlang",
+            "Run the current .vex file with vexlang",
             str(vexlang_bin),
             'run "$FilePath$"',
             "$ProjectFileDir$",
@@ -170,7 +169,7 @@ for ide_dir in target_ide_dirs:
     tool_set.append(
         make_tool(
             "Vex: Run Current File (Debug + Sanitize)",
-            "Run the current .vex or .main file with --debug --sanitize",
+            "Run the current .vex file with --debug --sanitize",
             str(vexlang_bin),
             'run --debug --sanitize "$FilePath$"',
             "$ProjectFileDir$",
@@ -179,7 +178,7 @@ for ide_dir in target_ide_dirs:
     tool_set.append(
         make_tool(
             "Vex: Lint & Check Current File",
-            "Lint and type-check the current .vex or .main file",
+            "Lint and type-check the current .vex file",
             "/bin/zsh",
             f'-c \'"{vexlang_bin}" lint "$1" && "{vexlang_bin}" check "$1"\' -- "$FilePath$"',
             "$ProjectFileDir$",
