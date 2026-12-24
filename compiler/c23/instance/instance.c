@@ -166,15 +166,6 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         ANNOT_ROLE_META | ANNOT_ROLE_PARSE
     },
     {
-        "interface",
-        "#interface",
-        ANNOT_INTERFACE,
-        ANNOT_TARGET_METHOD,
-        0u,
-        0u,
-        ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_EMIT
-    },
-    {
         "intrinsic",
         "#intrinsic",
         ANNOT_INTRINSIC,
@@ -182,15 +173,6 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         0u,
         1u,
         ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_EMIT
-    },
-    {
-        "manifest",
-        "#manifest",
-        ANNOT_MANIFEST,
-        ANNOT_TARGET_FILE,
-        0u,
-        0u,
-        ANNOT_ROLE_META | ANNOT_ROLE_PARSE
     },
     {
         "nonzero",
@@ -227,15 +209,6 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         0u,
         0u,
         ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK
-    },
-    {
-        "packed",
-        "#packed",
-        ANNOT_PACKED,
-        ANNOT_TARGET_CLASS | ANNOT_TARGET_STRUCT,
-        0u,
-        0u,
-        ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_EMIT
     },
     {
         "platform_apple_silicon",
@@ -319,15 +292,6 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         ANNOT_ROLE_PARSE
     },
     {
-        "pragma",
-        "#pragma",
-        ANNOT_PRAGMA,
-        ANNOT_TARGET_ANY,
-        0u,
-        255u,
-        ANNOT_ROLE_META | ANNOT_ROLE_PARSE
-    },
-    {
         "primitive",
         "#primitive",
         ANNOT_PRIMITIVE,
@@ -337,6 +301,15 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK
     },
     {
+        "reflect",
+        "#reflect",
+        ANNOT_REFLECT,
+        ANNOT_TARGET_METHOD,
+        0u,
+        0u,
+        ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_EMIT
+    },
+    {
         "scalar",
         "#scalar",
         ANNOT_SCALAR,
@@ -344,15 +317,6 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         0u,
         0u,
         ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_EMIT | ANNOT_ROLE_GPU
-    },
-    {
-        "sealed",
-        "#sealed",
-        ANNOT_SEALED,
-        ANNOT_TARGET_CLASS | ANNOT_TARGET_METHOD,
-        0u,
-        0u,
-        ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK
     },
     {
         "setter",
