@@ -293,6 +293,8 @@ struct VexStmt {
         } asmStmt;
         struct {
             VexExpr *target;
+            VexExpr *replacement;
+            bool     isNullSafe;
         } decon;
         struct {
             VexExpr  *arenaExpr;
@@ -331,11 +333,20 @@ struct VexParam {
     bool         isAbsolute;
     bool         isBounded;
     bool         isHandle;
+    bool         isDiscrete;
     VexStr       fnReturnType;
+    VexStr      *fnReturnGenericArgs;
+    bytes        fnReturnGenericArgCount;
     VexStr      *fnParamTypes;
+    bool        *fnParamSlices;
+    bool         fnParamHasPack;
     bytes        fnParamCount;
     VexStr       paramVariantName;
     bool         paramQualExplicit;
+    bool         isAnonParam;
+    VexStr      *paramFieldTypes;
+    VexStr      *paramFieldNames;
+    bytes        paramFieldCount;
     VexAnnotUse *annots;
     bytes        annotCount;
     u32          line;
@@ -385,30 +396,36 @@ typedef struct VexEnumDecl {
 } VexEnumDecl;
 
 /**
- * Single tagged variant inside a param tagged union declaration.
+ * Single member pack inside a grouped param declaration.
  *
- * VexStr name           - variant name (e.g. Circle, Square, Empty)
- * VexStr payloadType    - payload type name when hasPayload is true
- * bool   payloadIsSlice - true when payload type is a slice T[]
- * VexStr payloadField   - payload field name (e.g. r, side)
- * bool   hasPayload     - true when variant carries a typed payload
- * u32    line           - source line of the variant declaration
+ * VexStr  name           - member name (e.g. uniforms, x, y)
+ * VexStr *fieldTypes     - ordered flat field type names (e.g. u32, u32, f32)
+ * bool   *fieldSlices    - slice flag per field
+ * bytes   fieldCount     - number of flat fields in this pack
+ * VexStr  payloadType    - legacy single-field alias (mirrors fieldTypes[0])
+ * bool    payloadIsSlice - legacy single-field slice flag
+ * VexStr  payloadField   - legacy single-field name
+ * bool    hasPayload     - true when fieldCount > 0
+ * u32     line           - source line of the member declaration
  */
 typedef struct VexParamVariant {
-    VexStr name;
-    VexStr payloadType;
-    bool   payloadIsSlice;
-    VexStr payloadField;
-    bool   hasPayload;
-    u32    line;
+    VexStr  name;
+    VexStr *fieldTypes;
+    bool   *fieldSlices;
+    bytes   fieldCount;
+    VexStr  payloadType;
+    bool    payloadIsSlice;
+    VexStr  payloadField;
+    bool    hasPayload;
+    u32     line;
 } VexParamVariant;
 
 /**
- * Tagged union declaration introduced by contextual 'param Name { ... };' inside a class.
+ * Grouped parameter pack declaration introduced by 'param Name { (T1, T2, ...) member; ... }'.
  *
- * VexStr           name         - union type name (e.g. Shape, Hello)
- * VexParamVariant *variants     - ordered variant table (0-based tag = index)
- * bytes            variantCount - number of variants
+ * VexStr           name         - group type name (e.g. FireParams, Parameters)
+ * VexParamVariant *variants     - ordered member pack table (zero runtime tag)
+ * bytes            variantCount - number of member packs
  * u32              line         - source line of the param keyword
  */
 typedef struct VexParamDecl {
@@ -475,9 +492,9 @@ typedef struct VexExternBlock {
  * Class method, static function, or constructor.
  */
 /**
- * Adopted #interface method reference inside a class #implements { Owner::method, ... } block.
- * @field ownerClass abstract class declaring the #interface method
- * @field methodName name of the #interface method
+ * Adopted #reflect method reference inside a class #implements { Owner::method, ... } block.
+ * @field ownerClass abstract class declaring the #reflect method
+ * @field methodName name of the #reflect method
  * @field line       1-based source line
  */
 typedef struct VexImplEntry {
@@ -540,22 +557,6 @@ typedef struct VexImport {
 } VexImport;
 
 /**
- * Package or project manifest metadata parsed from #manifest { ... } in manifest.vex.
- */
-typedef struct VexManifest {
-    VexStr  name;
-    VexStr  package;
-    VexStr  version;
-    VexStr  mount;
-    VexStr  tier;
-    VexStr  minVexc;
-    bool    privileged;
-    bool    hasPrivileged;
-    VexStr *deps;
-    bytes   depCount;
-} VexManifest;
-
-/**
  * Root AST for one .vex translation unit (one class per file).
  */
 typedef struct VexFile {
@@ -580,8 +581,6 @@ typedef struct VexFile {
     bool               isScalar;
     bool               isCloseable;
     bool               isDocument;
-    bool               isManifest;
-    VexManifest        manifest;
     VexStr             packageDoc;
     VexStr             docComment;
     bool               isFromVexc;

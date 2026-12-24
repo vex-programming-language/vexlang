@@ -193,6 +193,10 @@ bool vex_ast_walk_stmts(VexStmt *readonly *stmts,
                 if (!vex_ast_walk_expr((*s).as.decon.target, onExpr, onStmt, ud)) {
                     return false;
                 }
+                if ((*s).as.decon.replacement &&
+                    !vex_ast_walk_expr((*s).as.decon.replacement, onExpr, onStmt, ud)) {
+                    return false;
+                }
                 break;
             case VEX_STMT_EXPR:
                 if (!vex_ast_walk_expr((*s).as.exprStmt.expr, onExpr, onStmt, ud)) {
