@@ -1,8 +1,8 @@
 # vex lang (`vex-programming-language/vexlang`)
 
-**vex lang** (`.vex`) v0.1.5 is a zero-GC, statically typed systems language with **17 reserved keywords**, annotation-driven compiler proofs, and a 1-to-1 C23 transpiler plus native ARM64 Mach-O backend (`vexc`), pure C23 language server (`vex-lsp`), and `.vexc` VM/JIT runtime.
+**vex lang** (`.vex`) v0.1.5 -- by **vexgraph** -- is a zero-GC, statically typed systems language with **17 reserved keywords**, annotation-driven compiler proofs, and a 1-to-1 C23 transpiler plus native ARM64 Mach-O backend (`vexc`), pure C23 language server (`vex-lsp`), and `.vexc` VM/JIT runtime.
 
-See [`PHILOSOPHY.md`](PHILOSOPHY.md) for the full design rationale and [`CHANGELOG.md`](CHANGELOG.md) for the release history (`v0.1.0` to `v0.1.5`).
+See [`PHILOSOPHY.md`](PHILOSOPHY.md) for the design rationale, [`FEAT_COMPARE.md`](FEAT_COMPARE.md) for code-verified comparisons against 13 languages, [`SECURITY.md`](SECURITY.md) for the safety boundary and threat model, [`KNOWN_GAPS.md`](KNOWN_GAPS.md) for current pre-alpha limits, and [`CHANGELOG.md`](CHANGELOG.md) for release history (`v0.1.0` to `v0.1.5`).
 
 ---
 
@@ -62,9 +62,9 @@ class ViewportDemo {
 - Mixed-dimension or mixed-scalar math (`vec2<u64> * vec3<f32>`, `vec2<u64> * vec2<f32>`) is a compile-time error (`[OP-MATH]`).
 - `rect<T>` rejects raw `+ - * /` (`[OP-RECT]`) and uses explicit `#discrete`/`#hotcode` methods (`translate`, `scale`, `inset`, `expand`, `intersect`, `unite`, `contains`) with unsigned-safe zero-clamping.
 
-### `param` Tagged Unions, Exhaustive `switch`, & `for`-in Ranges
+### `param` Tagged Unions, Flat Uniform Packs, Exhaustive `switch`, & `for`-in Ranges
 
-`enum` stays strictly for bare tags; `param` handles zero-heap tagged unions with payloads (16-byte register-pair ABI) and exhaustive `switch` with zero fallthrough:
+`enum` stays strictly for bare tags; `param` supports two distinct forms: zero-heap tagged unions with payloads (`param Shape { circle(f64 radius), square(f64 side) };`, 16-byte register-pair ABI) for exhaustive `switch` with zero fallthrough, and flat zero-tag uniform packs (`param FireParams { (u32, u32, f32) uniforms; }`) for naturally-aligned CPU/GPU shader buffers:
 
 ```vex
 #import vex.lang.Console
@@ -104,7 +104,7 @@ class ShapeDemo {
 
 - **17 reserved keywords:** `class`, `abstract`, `struct`, `internal`, `private`, `construct`, `fn`, `self`, `return`, `if`, `else`, `while`, `for`, `switch`, `case`, `break`, `continue` (plus literals `true`, `false`, `null`).
 - **Annotation-heavy contracts:** Performance, safety, and dispatch rules live right above declarations (`#hotcode`, `#coldcode`, `#discrete`, `#nullable`, `#notnull`, `#closeable`, `#primitive`, `#scalar`, `#handle`, `#bounded`, `#overload`, `#override`, `#extern`, `#intrinsic`).
-- **Statically typed & public by default:** Explicit types and explicit narrowing casts (`u32` is the default integer for non-negative counts and indices); no `public` keyword, no header files, and no `//` stray comments (Javadoc `/** ... */` only).
+- **Statically typed & public by default:** Explicit types and explicit narrowing casts (`u32` is the default integer for non-negative counts and indices); no `public` keyword and no header files. User `.vex` code may use `//` line comments; `vexlang lint` enforces `/** ... */` Javadoc-only style across `library/` core files.
 - **Zero-GC memory with Doctor proofs:** Runtime-managed arenas and 16-byte generation-checked handles, paired with static Doctor checks for scope-exit cleanup, use-after-free (`[UAF]`), double-free (`[DF]`), `#nullable` alias leaks (`[LEAK-OVERWRITE]`), `#closeable` leaks (`[UNCLOSED]`), and `#hotcode`/`#coldcode` isolation.
 - **Multiple backends from one frontend:** 1-to-1 C23 output (`pure -O2`), zero-Clang native ARM64 Mach-O (`--native` + NEON auto-vectorizer), `.vexc` bytecode VM/JIT, and Metal/GLSL `#discrete` GPU kernels.
 
@@ -116,7 +116,7 @@ Read [`PHILOSOPHY.md`](PHILOSOPHY.md) for the full design philosophy ("boring wh
 
 | Repository | Role | Source Language |
 | :--- | :--- | :--- |
-| **[`vex-programming-language/vex`](https://github.com/vex-programming-language/vex)** (this repo) | Compiler (`vexc`), C23 runtime, specs, corpus, editor bundle & LSP | C23, `.vex` fixtures, Python |
+| **[`vex-programming-language/vexlang`](https://github.com/vex-programming-language/vexlang)** (this repo) | Compiler (`vexc`), C23 runtime, specs, corpus, editor bundle & LSP | C23, `.vex` fixtures, Python |
 | **[`vex-programming-language/core`](https://github.com/vex-programming-language/core)** | Native `.vex` v0.1.5 stdlib (`vex.primitive`, `vex.lang`, `vex.sys`, `vex.net`, `vex.error`, `vex.re`, `vex.structures`, `vex.graphics`, `vex.concurrent`, `vex.io`) | Pure `.vex` |
 | **[`vex-lib/vexspoke`](https://github.com/vex-lib/vexspoke)** | Preserved legacy C23 library snapshot (no `.vex` sources) | C23 |
 
@@ -142,8 +142,8 @@ Compile and run a `.vex` file via C23 (`pure -O2`) or natively on macOS ARM64 wi
 
 ```zsh
 ./build/vexc build path/to/App.vex -o build/app
-./build/vexc build --native path/to/App.main -o build/app
-./build/vexc run --native path/to/App.main
+./build/vexc build --native path/to/App.vex -o build/app
+./build/vexc run --native path/to/App.vex
 ./build/vexc obj path/to/App.vexc -o build/App.o
 ```
 
