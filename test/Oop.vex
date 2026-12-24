@@ -1,0 +1,80 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.test
+#import vex.lang.Console
+
+/**
+ * Verifies single-level inheritance, parent constructor delegation via self(...),
+ * polymorphic Animal handles, and dynamic dispatch on invoke().
+ */
+class Oop {
+    abstract class Animal {
+        struct {
+            string name;
+            string type;
+            string placeOfBirth;
+        }
+
+        construct(string name, string type, string pob) {
+            self.name = name;
+            self.type = type;
+            self.placeOfBirth = pob;
+        }
+
+        abstract string invoke(self);
+    }
+
+    class Dog : Animal {
+        construct(string name, string type, string pob) {
+            self(name, type, pob);
+        }
+
+        #override string invoke(self) {
+            return "arf arf arf";
+        }
+    }
+
+    class Cat : Animal {
+        construct(string name, string type, string pob) {
+            self(name, type, pob);
+        }
+
+        #override string invoke(self) {
+            return "meow mrrp";
+        }
+    }
+
+    class Snake : Animal {
+        construct(string name, string type, string pob) {
+            self(name, type, pob);
+        }
+
+        #override string invoke(self) {
+            return "sssssssssssssss";
+        }
+    }
+
+    class Fox : Animal {
+        construct(string name, string type, string pob) {
+            self(name, type, pob);
+        }
+
+        #override string invoke(self) {
+            return "vex";
+        }
+    }
+
+    i32 main() {
+        Animal dog = Dog("gabriel", "husky", "maryland");
+        Animal mewo = Cat("pipe", "calico", "canada");
+        Animal sss = Snake("viper", "python", "amazon");
+        Animal vex = Fox("vex", "red fop", "minsk");
+
+        Console.println(dog.invoke());
+        Console.println(mewo.invoke());
+        Console.println(sss.invoke());
+        Console.println(vex.invoke());
+        return 0;
+    }
+}

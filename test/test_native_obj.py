@@ -36,7 +36,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="vex_native_obj_") as tmp:
         # 1. Comprehensive single-file program: ints, loops, strings, f64
-        src_path = os.path.join(tmp, "NativeMath.main")
+        src_path = os.path.join(tmp, "NativeMath.vex")
         with open(src_path, "w", encoding="utf-8") as f:
             f.write(
                 "class NativeMath {\n"
@@ -136,7 +136,7 @@ def main():
 
         # Check 6: Multi-file native build (App importing Helper.vex)
         helper_path = os.path.join(tmp, "Helper.vex")
-        app_path = os.path.join(tmp, "App.main")
+        app_path = os.path.join(tmp, "App.vex")
         with open(helper_path, "w", encoding="utf-8") as f:
             f.write(
                 "class Helper {\n"
@@ -166,7 +166,7 @@ def main():
         # Check 7: Heap objects, structs, constructors, self methods, cross-class fields, nested 16-byte object fields
         point_path = os.path.join(tmp, "Point.vex")
         box_path = os.path.join(tmp, "Box.vex")
-        obj_app_path = os.path.join(tmp, "ObjApp.main")
+        obj_app_path = os.path.join(tmp, "ObjApp.vex")
         with open(point_path, "w", encoding="utf-8") as f:
             f.write(
                 "class Point {\n"
@@ -248,7 +248,7 @@ def main():
         print("[PASS 7/12] objects, structs, constructors, self methods, nested 16-byte fields passed")
 
         # Check 8: Slices passed to helpers, mutated in place, sub-sliced, and returned
-        slice_app_path = os.path.join(tmp, "SliceApp.main")
+        slice_app_path = os.path.join(tmp, "SliceApp.vex")
         with open(slice_app_path, "w", encoding="utf-8") as f:
             f.write(
                 "class SliceApp {\n"
@@ -298,7 +298,7 @@ def main():
         print("[PASS 8/12] slices passed, mutated, sub-sliced, and returned via 16-byte ABI")
 
         # Check 9: #extern C libc calls (abs, puts, cos) linked zero-clang via /usr/bin/ld -lSystem
-        ext_app_path = os.path.join(tmp, "ExternApp.main")
+        ext_app_path = os.path.join(tmp, "ExternApp.vex")
         with open(ext_app_path, "w", encoding="utf-8") as f:
             f.write(
                 "class ExternApp {\n"
@@ -336,7 +336,7 @@ def main():
         print("[PASS 9/12] #extern C libc calls (abs, cos, puts) linked zero-clang via /usr/bin/ld")
 
         # Check 10: System.exit(7) and Console.eprintln
-        exit_app_path = os.path.join(tmp, "ExitApp.main")
+        exit_app_path = os.path.join(tmp, "ExitApp.vex")
         exit_bin_path = os.path.join(tmp, "ExitApp_native")
         with open(exit_app_path, "w", encoding="utf-8") as f:
             f.write(
@@ -358,7 +358,7 @@ def main():
         print("[PASS 10/12] System.exit(7) and Console.eprintln verified")
 
         # Check 11: ARM64 NEON 128-bit auto-vectorization (odd lengths, maps, AXPY, reductions, alias guard)
-        vec_app_path = os.path.join(tmp, "VecApp.main")
+        vec_app_path = os.path.join(tmp, "VecApp.vex")
         vec_vexc_path = os.path.join(tmp, "VecApp.vexc")
         vec_obj_path = os.path.join(tmp, "VecApp.o")
         with open(vec_app_path, "w", encoding="utf-8") as f:
@@ -592,7 +592,7 @@ def main():
 
         # Check 13: fix64 hardware arithmetic (MUL+SMULH+EXTR, zero-external fix64DivOff), bit64 bitcast,
         # bit1/bit2/bit4 masks, and fix64[] 128-bit NEON auto-vectorization under zero-Clang native ARM64
-        fix_app_path = os.path.join(tmp, "FixApp.main")
+        fix_app_path = os.path.join(tmp, "FixApp.vex")
         fix_vexc_path = os.path.join(tmp, "FixApp.vexc")
         fix_obj_path = os.path.join(tmp, "FixApp.o")
         with open(fix_app_path, "w", encoding="utf-8") as f:
@@ -692,7 +692,7 @@ def main():
         print("[PASS 14/16] vexrun --interp and --jit matched exact fix64 + bit2 + bit64 output")
 
         # Check 15: C backend bit2 lane read/write on fix64/bit64 + vec3q exact math & Math.rebase -> vec3f
-        vecq_app_path = os.path.join(tmp, "VecQApp.main")
+        vecq_app_path = os.path.join(tmp, "VecQApp.vex")
         with open(vecq_app_path, "w", encoding="utf-8") as f:
             f.write(
                 "#import core.lang.Math\n"
@@ -1554,7 +1554,7 @@ class Shape25 {
     }
 }
 """
-        s25_path = os.path.join(tmp, "Shape25.main")
+        s25_path = os.path.join(tmp, "Shape25.vex")
         s25_vexc = os.path.join(tmp, "Shape25.vexc")
         s25_macho = os.path.join(tmp, "Shape25.macho")
         s25_cbin = os.path.join(tmp, "Shape25.cbin")
@@ -1600,7 +1600,7 @@ class Shape25 {
              "    i32 main() { Shape s = Shape.Circle(\"nope\"); return 0; }\n}\n"),
         ]
         for cls_name, expected_tag, bad_src in neg_param_cases:
-            bp = os.path.join(tmp, f"{cls_name}.main")
+            bp = os.path.join(tmp, f"{cls_name}.vex")
             with open(bp, "w", encoding="utf-8") as f:
                 f.write(bad_src)
             br = subprocess.run([VEXC, "check", bp], capture_output=True, text=True)

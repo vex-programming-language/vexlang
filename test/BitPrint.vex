@@ -1,0 +1,27 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+#package vex.test
+#import vex.lang.Console
+#import vex.lang.String
+
+/**
+ * Verifies bit-indexing a u64 and printing a bit64 directly produce identical
+ * fixed-width MSB-first binary strings.
+ */
+class BitPrint {
+    /**
+     * Builds the 64-bit string via bit-indexing and compares with direct bit64 print.
+     *
+     * @return 0 on success
+     */
+    i32 main() {
+        string x = "";
+        for(i32 i : [0, 64]) {
+            x += String.parse((bit1) ((u64) 900)[i]);
+        }
+        Console.println(x);
+        Console.println((bit64) 900);
+        return 0;
+    }
+}

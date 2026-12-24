@@ -11,7 +11,7 @@
 #import core.re.SpinLock
 #import core.re.Platform
 #import core.io.File
-#import core.re.StringBuilder
+#import vex.lang.String
 #import core.re.ByteBuffer
 #import core.re.Variable
 #import core.re.Varchar
@@ -102,13 +102,13 @@ class Main {
         }
         (fn) File.remove(tmpPath);
 
-        StringBuilder sb = StringBuilder();
-        StringBuilder.append(sb, "vex:");
-        StringBuilder.appendI64(sb, -42);
-        StringBuilder.appendChar(sb, ':');
-        StringBuilder.appendU64(sb, 99);
-        if (StringBuilder.toString(sb) != "vex:-42:99") {
-            Console.print("FAIL StringBuilder=", StringBuilder.toString(sb));
+        string sb = String.buffer(64);
+        String.append(sb, "vex:");
+        String.appendI64(sb, -42);
+        String.appendChar(sb, (utf8) ':');
+        String.appendU64(sb, 99);
+        if (sb != "vex:-42:99") {
+            Console.print("FAIL String.buffer=", sb);
             return 1;
         }
 
