@@ -23,14 +23,13 @@
 #endif
 
 #define VEX_DEFAULT_CHUNK_BYTES (16u * 1024u)
-#define VEX_MAX_AUTO_CHUNK_BYTES (1024u * 1024u)
-#define VEX_FREE_BINS 24u
-#define VEX_FREE_SCAN_LIMIT 16u
+#define VEX_LARGE_ALLOC_THRESHOLD 8192u
+#define VEX_FREE_BINS 9u
 
 /**
- * Intrusive node stored inside a freed block payload for arena recycling.
- * @field next       next freed block in the same segregated size bin
- * @field capPayload reusable 32-byte-aligned payload capacity in bytes
+ * Intrusive node stored inside a freed small-block payload for O(1) recycling.
+ * @field next       next freed block in the same exact power-of-two bin
+ * @field capPayload exact power-of-two slot capacity in bytes
  * @field chunk      owning VexArenaChunk for live-block accounting
  */
 typedef struct VexFreeNode {
@@ -47,6 +46,7 @@ typedef struct VexFreeNode {
  * @field liveBlocks count of currently live allocations in this chunk
  * @field prev       previous chunk in arena chain
  * @field next       next chunk in arena chain
+ * @field dedicated  true for standalone >8 KiB chunks unmapped immediately on free
  */
 struct VexArenaChunk {
     u8            *base;
@@ -55,13 +55,15 @@ struct VexArenaChunk {
     bytes          liveBlocks;
     VexArenaChunk *prev;
     VexArenaChunk *next;
+    bool           dedicated;
 };
 
 /**
  * Growable OS-page-backed arena owning VexMemoryHeader blocks.
- * @field head            first chunk
- * @field tail            current active chunk
- * @field freeBins        segregated power-of-two free lists (32 B to 256 MiB)
+ * @field head            first chunk in chronological chain
+ * @field tail            last chunk in chronological chain
+ * @field activeSmall     current 16 KiB small-object bump chunk (never dedicated)
+ * @field freeBins        exact power-of-two free lists (32 B to 8192 B)
  * @field byteBudget      optional byte ceiling (0 = unbounded)
  * @field maxPages        optional OS page ceiling (0 = unbounded)
  * @field totalAllocated  cumulative mapped bytes across chunks
@@ -72,6 +74,7 @@ struct VexArenaChunk {
 struct VexArena {
     VexArenaChunk  *head;
     VexArenaChunk  *tail;
+    VexArenaChunk  *activeSmall;
     VexFreeNode    *freeBins[VEX_FREE_BINS];
     bytes           byteBudget;
     bytes           maxPages;
@@ -363,15 +366,17 @@ static fn vex_os_advise_free(void *ptr, bytes byteCount)
 #endif
 }
 
-static VexArenaChunk *vex_chunk_new(bytes minBytes)
+/**
+ * Maps a new page-aligned OS chunk for either small 16 KiB slabs or dedicated large blocks.
+ * @param minTotalBytes minimum total chunk bytes including VexArenaChunk header
+ * @param dedicated     true when this chunk owns a single >8 KiB allocation
+ * @return newly mapped chunk, or nullptr on OS mapping failure
+ */
+static VexArenaChunk *vex_chunk_new(bytes minTotalBytes, bool dedicated)
 {
-    bytes bodySize = minBytes > VEX_DEFAULT_CHUNK_BYTES ? minBytes : VEX_DEFAULT_CHUNK_BYTES;
-    bytes overhead = sizeof(VexArenaChunk) + VEX_MEMORY_PAYLOAD_ALIGN;
-    if (bodySize > SIZE_MAX - overhead) {
-        return nullptr;
-    }
+    bytes target = minTotalBytes > VEX_DEFAULT_CHUNK_BYTES ? minTotalBytes : VEX_DEFAULT_CHUNK_BYTES;
     bytes total = 0u;
-    if (!vex_align_up_checked(overhead + bodySize, VEX_PAGE_SIZE, &total)) {
+    if (!vex_align_up_checked(target, VEX_PAGE_SIZE, &total)) {
         return nullptr;
     }
     u8 *mem = (u8*) vex_os_map_pages(total);
@@ -385,6 +390,7 @@ static VexArenaChunk *vex_chunk_new(bytes minBytes)
     (*chunk).liveBlocks = 0u;
     (*chunk).prev = nullptr;
     (*chunk).next = nullptr;
+    (*chunk).dedicated = dedicated;
     return chunk;
 }
 
@@ -507,6 +513,7 @@ VexArena *vex_arena_create(bytes byteBudget, bytes maxPages)
     }
     (*arena).head = nullptr;
     (*arena).tail = nullptr;
+    (*arena).activeSmall = nullptr;
     for (bytes b = 0u; b < VEX_FREE_BINS; b++) {
         (*arena).freeBins[b] = nullptr;
     }
@@ -521,19 +528,41 @@ VexArena *vex_arena_create(bytes byteBudget, bytes maxPages)
 }
 
 /**
- * Maps an aligned payload size to its floor segregated free-list bin.
- * @param alignedPayload 32-byte-aligned payload size in bytes
- * @return bin index in 0..VEX_FREE_BINS-1
+ * Rounds a small payload request (<= VEX_LARGE_ALLOC_THRESHOLD) up to its
+ * exact power-of-two slot class (32..8192 B) and returns its free-list bin.
+ * @param requested requested payload size in bytes
+ * @param outBin    optional output pointer receiving bin index 0..VEX_FREE_BINS-1
+ * @return exact power-of-two slot size in bytes
  */
-static bytes vex_free_bin_floor(bytes alignedPayload)
+static bytes vex_small_slot_class(bytes requested, bytes *outBin)
 {
+    bytes slot = VEX_MEMORY_PAYLOAD_ALIGN;
     bytes bin = 0u;
-    bytes thresh = 64u;
-    while (bin + 1u < VEX_FREE_BINS && alignedPayload >= thresh) {
+    while (slot < requested && bin + 1u < VEX_FREE_BINS) {
+        slot = slot << 1u;
         bin = bin + 1u;
-        thresh = thresh << 1u;
     }
-    return bin;
+    if (outBin) {
+        *outBin = bin;
+    }
+    return slot;
+}
+
+/**
+ * Walks backward from a chunk to find the nearest non-dedicated small chunk.
+ * @param start starting chunk pointer (may be nullptr)
+ * @return nearest non-dedicated chunk, or nullptr if none exists
+ */
+static VexArenaChunk *vex_arena_find_prev_small_locked(VexArenaChunk *start)
+{
+    VexArenaChunk *it = start;
+    while (it) {
+        if (!(*it).dedicated) {
+            return it;
+        }
+        it = (*it).prev;
+    }
+    return nullptr;
 }
 
 /**
@@ -555,6 +584,10 @@ static fn vex_arena_clear_free_bins_locked(VexArena *arena)
  */
 static VexArenaChunk *vex_arena_find_chunk_locked(VexArena *arena, const u8 *ptr)
 {
+    VexArenaChunk *small = (*arena).activeSmall;
+    if (small && ptr >= (*small).base && ptr < (*small).base + (*small).capBytes) {
+        return small;
+    }
     VexArenaChunk *tail = (*arena).tail;
     if (tail && ptr >= (*tail).base && ptr < (*tail).base + (*tail).capBytes) {
         return tail;
@@ -595,76 +628,73 @@ static fn vex_arena_purge_chunk_free_bins_locked(VexArena *arena, const VexArena
 }
 
 /**
- * Pops a reusable freed block from the arena's segregated free lists.
- * @param arena          locked arena pointer
- * @param alignedPayload required 32-byte-aligned payload size
- * @param outChunk       optional output pointer receiving the owning chunk
- * @return reusable payload pointer, or nullptr when no suitable block exists
+ * Pops a reusable freed block from the exact power-of-two free-list bin in O(1).
+ * @param arena    locked arena pointer
+ * @param bin      exact power-of-two bin index in 0..VEX_FREE_BINS-1
+ * @param outChunk optional output pointer receiving the owning chunk
+ * @return reusable payload pointer, or nullptr when the bin is empty
  */
-static u8 *vex_arena_pop_free_locked(VexArena *arena, bytes alignedPayload, VexArenaChunk **outChunk)
+static u8 *vex_arena_pop_free_locked(VexArena *arena, bytes bin, VexArenaChunk **outChunk)
 {
-    bytes bin = vex_free_bin_floor(alignedPayload);
-    VexFreeNode **prev = &(*arena).freeBins[bin];
-    VexFreeNode *cur = *prev;
-    bytes scanned = 0u;
-    while (cur && scanned < VEX_FREE_SCAN_LIMIT) {
-        if ((*cur).capPayload >= alignedPayload) {
-            *prev = (*cur).next;
-            if (outChunk) {
-                *outChunk = (*cur).chunk;
-            }
-            return (u8*) cur;
-        }
-        prev = &(*cur).next;
-        cur = (*cur).next;
-        scanned = scanned + 1u;
+    if (bin >= VEX_FREE_BINS) {
+        return nullptr;
     }
-    if (bin + 1u < VEX_FREE_BINS) {
-        VexFreeNode *nextBin = (*arena).freeBins[bin + 1u];
-        if (nextBin && (*nextBin).capPayload >= alignedPayload) {
-            (*arena).freeBins[bin + 1u] = (*nextBin).next;
-            if (outChunk) {
-                *outChunk = (*nextBin).chunk;
-            }
-            return (u8*) nextBin;
-        }
+    VexFreeNode *node = (*arena).freeBins[bin];
+    if (!node) {
+        return nullptr;
     }
-    return nullptr;
+    (*arena).freeBins[bin] = (*node).next;
+    if (outChunk) {
+        *outChunk = (*node).chunk;
+    }
+    return (u8*) node;
 }
 
 /**
- * Reclaims a freed block via chunk unmap, LIFO tail rewind, or free-list push
- * while releasing unused whole OS pages back to the kernel via madvise.
+ * Reclaims a freed block via immediate chunk unmap (dedicated >8 KiB chunks or
+ * drained non-head small chunks), LIFO tail rewind, or O(1) exact-bin push.
  * @param owner owning arena
  * @param hdr   32-byte block header immediately preceding the payload
  * @param len   original requested payload byte length
  */
 static fn vex_arena_reclaim_block(VexArena *owner, VexMemoryHeader *hdr, bytes len)
 {
-    bytes alignedPayload = 0u;
-    if (!vex_align_up_checked(len > 0u ? len : 1u, VEX_MEMORY_PAYLOAD_ALIGN, &alignedPayload) ||
-        alignedPayload > SIZE_MAX - VEX_MEMORY_HEADER_SIZE) {
-        return;
+    bool isLarge = len > VEX_LARGE_ALLOC_THRESHOLD;
+    bytes slotSize = 0u;
+    bytes bin = 0u;
+    if (isLarge) {
+        if (!vex_align_up_checked(len, VEX_MEMORY_PAYLOAD_ALIGN, &slotSize) ||
+            slotSize > SIZE_MAX - VEX_MEMORY_HEADER_SIZE) {
+            return;
+        }
+    } else {
+        slotSize = vex_small_slot_class(len > 0u ? len : 1u, &bin);
     }
-    bytes totalNeed = VEX_MEMORY_HEADER_SIZE + alignedPayload;
+    bytes totalNeed = VEX_MEMORY_HEADER_SIZE + slotSize;
     vex_arena_lock_acquire(owner);
     VexArenaChunk *chunk = vex_arena_find_chunk_locked(owner, (u8*) hdr);
     if (chunk && (*chunk).liveBlocks > 0u) {
         (*chunk).liveBlocks = (*chunk).liveBlocks - 1u;
     }
     if (chunk && (*chunk).liveBlocks == 0u) {
-        if (chunk != (*owner).head) {
-            vex_arena_purge_chunk_free_bins_locked(owner, chunk);
+        if ((*chunk).dedicated || chunk != (*owner).head) {
+            if (!(*chunk).dedicated) {
+                vex_arena_purge_chunk_free_bins_locked(owner, chunk);
+            }
             VexArenaChunk *prev = (*chunk).prev;
             VexArenaChunk *next = (*chunk).next;
             if (prev) {
                 (*prev).next = next;
+            } else {
+                (*owner).head = next;
             }
             if (next) {
                 (*next).prev = prev;
+            } else {
+                (*owner).tail = prev;
             }
-            if ((*owner).tail == chunk) {
-                (*owner).tail = prev ? prev : (*owner).head;
+            if ((*owner).activeSmall == chunk) {
+                (*owner).activeSmall = vex_arena_find_prev_small_locked(prev);
             }
             u8 *unmapBase = (*chunk).base;
             bytes unmapCap = (*chunk).capBytes;
@@ -685,26 +715,25 @@ static fn vex_arena_reclaim_block(VexArena *owner, VexMemoryHeader *hdr, bytes l
         vex_os_advise_free(advPtr, advLen);
         return;
     }
-    VexArenaChunk *tail = (*owner).tail;
-    if (tail && (u8*) hdr >= (*tail).base &&
-        (u8*) hdr + totalNeed == (*tail).base + (*tail).offset) {
-        (*tail).offset = (bytes) ((u8*) hdr - (*tail).base);
+    VexArenaChunk *smallTail = (*owner).activeSmall;
+    if (!isLarge && smallTail && (u8*) hdr >= (*smallTail).base &&
+        (u8*) hdr + totalNeed == (*smallTail).base + (*smallTail).offset) {
+        (*smallTail).offset = (bytes) ((u8*) hdr - (*smallTail).base);
         vex_arena_lock_release(owner);
         vex_os_advise_free((u8*) hdr, totalNeed);
         return;
     }
     u8 *advPtr = nullptr;
     bytes advLen = 0u;
-    if (alignedPayload >= sizeof(VexFreeNode)) {
+    if (!isLarge && slotSize >= sizeof(VexFreeNode)) {
         u8 *payload = (u8*) hdr + VEX_MEMORY_HEADER_SIZE;
         VexFreeNode *node = (VexFreeNode*) payload;
-        bytes bin = vex_free_bin_floor(alignedPayload);
-        (*node).capPayload = alignedPayload;
+        (*node).capPayload = slotSize;
         (*node).chunk = chunk;
         (*node).next = (*owner).freeBins[bin];
         (*owner).freeBins[bin] = node;
         advPtr = payload + sizeof(VexFreeNode);
-        advLen = alignedPayload - sizeof(VexFreeNode);
+        advLen = slotSize - sizeof(VexFreeNode);
     }
     vex_arena_lock_release(owner);
     if (advPtr && advLen > 0u) {
@@ -721,6 +750,7 @@ fn vex_arena_destroy(VexArena *arena)
     VexArenaChunk *c = (*arena).head;
     (*arena).head = nullptr;
     (*arena).tail = nullptr;
+    (*arena).activeSmall = nullptr;
     vex_arena_clear_free_bins_locked(arena);
     atomic_store_explicit(&(*arena).totalAllocated, 0u, memory_order_relaxed);
     atomic_store_explicit(&(*arena).activeBytes, 0u, memory_order_relaxed);
@@ -749,6 +779,22 @@ fn vex_arena_reset(VexArena *arena)
         vex_arena_lock_release(arena);
         return;
     }
+    if ((*first).dedicated) {
+        (*arena).head = nullptr;
+        (*arena).tail = nullptr;
+        (*arena).activeSmall = nullptr;
+        vex_arena_clear_free_bins_locked(arena);
+        atomic_store_explicit(&(*arena).totalAllocated, 0u, memory_order_relaxed);
+        atomic_store_explicit(&(*arena).activeBytes, 0u, memory_order_relaxed);
+        vex_arena_lock_release(arena);
+        while (first) {
+            VexArenaChunk *next = (*first).next;
+            vex_chunk_unregister((*first).base);
+            vex_os_unmap_pages((*first).base, (*first).capBytes);
+            first = next;
+        }
+        return;
+    }
     VexArenaChunk *extra = (*first).next;
     bytes reclaimed = 0u;
     VexArenaChunk *it = extra;
@@ -765,6 +811,7 @@ fn vex_arena_reset(VexArena *arena)
     (*first).offset = resetOff;
     (*first).liveBlocks = 0u;
     (*arena).tail = first;
+    (*arena).activeSmall = first;
     vex_arena_clear_free_bins_locked(arena);
     atomic_store_explicit(&(*arena).activeBytes, 0u, memory_order_relaxed);
     u8 *advPtr = (*first).base + resetOff;
@@ -808,67 +855,55 @@ void *vex_arena_try_alloc(VexArena *arena, u64 typeTag, bytes sz, u64 *outHandle
     if (!arena) {
         arena = vex_ensure_default_arena();
     }
-    bytes alignedPayload = 0u;
-    if (!vex_align_up_checked(sz > 0u ? sz : 1u, VEX_MEMORY_PAYLOAD_ALIGN, &alignedPayload) ||
-        alignedPayload > SIZE_MAX - VEX_MEMORY_HEADER_SIZE) {
-        atomic_fetch_add(&(*arena).exhaustionCount, 1u);
-        return nullptr;
-    }
-    bytes totalNeed = VEX_MEMORY_HEADER_SIZE + alignedPayload;
-
-    vex_arena_lock_acquire(arena);
-    VexArenaChunk *reusedChunk = nullptr;
-    u8 *reused = vex_arena_pop_free_locked(arena, alignedPayload, &reusedChunk);
-    if (reused) {
-        u8 *hdrPtr = reused - VEX_MEMORY_HEADER_SIZE;
-        memset(reused, 0, sz);
-        u32 gen = atomic_fetch_add_explicit(&s_vex_gen_counter, 1u, memory_order_relaxed);
-        if (gen == 0u) {
-            gen = atomic_fetch_add_explicit(&s_vex_gen_counter, 1u, memory_order_relaxed);
-        }
-        u64 fullId = VEX_MEMORY_SUGAR_VALUE | (((u64) gen) << 16u) | (typeTag & 0xFFFFULL);
-        VexMemoryHeader *hdr = (VexMemoryHeader*) hdrPtr;
-        (*hdr).typeId = fullId;
-        (*hdr).length = (u64) sz;
-        (*hdr).pointer = (u64) (uintptr_t) reused;
-        (*hdr).hash = vex_hash_header(fullId, (u64) sz, (*hdr).pointer);
-        if (reusedChunk) {
-            (*reusedChunk).liveBlocks = (*reusedChunk).liveBlocks + 1u;
-        }
-        atomic_fetch_add_explicit(&(*arena).activeBytes, sz, memory_order_relaxed);
-        vex_arena_lock_release(arena);
-        if (outHandleId) {
-            *outHandleId = fullId;
-        }
-        return reused;
-    }
-    VexArenaChunk *c = (*arena).tail;
-    bytes curOff = 0u;
-    bool fitsCur = c &&
-                   vex_align_up_checked((*c).offset, VEX_MEMORY_PAYLOAD_ALIGN, &curOff) &&
-                   curOff <= (*c).capBytes &&
-                   totalNeed <= (*c).capBytes - curOff;
-    if (!fitsCur) {
-        if (totalNeed > SIZE_MAX - 64u) {
-            vex_arena_lock_release(arena);
+    bool isLarge = sz > VEX_LARGE_ALLOC_THRESHOLD;
+    bytes slotSize = 0u;
+    bytes bin = 0u;
+    if (isLarge) {
+        if (!vex_align_up_checked(sz, VEX_MEMORY_PAYLOAD_ALIGN, &slotSize) ||
+            slotSize > SIZE_MAX - VEX_MEMORY_HEADER_SIZE) {
             atomic_fetch_add(&(*arena).exhaustionCount, 1u);
             return nullptr;
         }
-        bytes chunkMin = totalNeed + 64u;
-        bytes targetChunk = VEX_DEFAULT_CHUNK_BYTES;
-        if (c && (*c).capBytes >= VEX_DEFAULT_CHUNK_BYTES) {
-            bytes doubled = (*c).capBytes <= (VEX_MAX_AUTO_CHUNK_BYTES / 2u)
-                                ? ((*c).capBytes * 2u)
-                                : VEX_MAX_AUTO_CHUNK_BYTES;
-            if (doubled > targetChunk) {
-                targetChunk = doubled;
+    } else {
+        slotSize = vex_small_slot_class(sz > 0u ? sz : 1u, &bin);
+    }
+    bytes totalNeed = VEX_MEMORY_HEADER_SIZE + slotSize;
+    bytes chunkHeaderBytes = vex_align_up(sizeof(VexArenaChunk), VEX_MEMORY_PAYLOAD_ALIGN);
+
+    vex_arena_lock_acquire(arena);
+    if (!isLarge) {
+        VexArenaChunk *reusedChunk = nullptr;
+        u8 *reused = vex_arena_pop_free_locked(arena, bin, &reusedChunk);
+        if (reused) {
+            u8 *hdrPtr = reused - VEX_MEMORY_HEADER_SIZE;
+            memset(reused, 0, sz);
+            u32 gen = atomic_fetch_add_explicit(&s_vex_gen_counter, 1u, memory_order_relaxed);
+            if (gen == 0u) {
+                gen = atomic_fetch_add_explicit(&s_vex_gen_counter, 1u, memory_order_relaxed);
             }
+            u64 fullId = VEX_MEMORY_SUGAR_VALUE | (((u64) gen) << 16u) | (typeTag & 0xFFFFULL);
+            VexMemoryHeader *hdr = (VexMemoryHeader*) hdrPtr;
+            (*hdr).typeId = fullId;
+            (*hdr).length = (u64) sz;
+            (*hdr).pointer = (u64) (uintptr_t) reused;
+            (*hdr).hash = vex_hash_header(fullId, (u64) sz, (*hdr).pointer);
+            if (reusedChunk) {
+                (*reusedChunk).liveBlocks = (*reusedChunk).liveBlocks + 1u;
+            }
+            atomic_fetch_add_explicit(&(*arena).activeBytes, sz, memory_order_relaxed);
+            vex_arena_lock_release(arena);
+            if (outHandleId) {
+                *outHandleId = fullId;
+            }
+            return reused;
         }
-        bytes bodySize = chunkMin > targetChunk ? chunkMin : targetChunk;
-        bytes overhead = sizeof(VexArenaChunk) + VEX_MEMORY_PAYLOAD_ALIGN;
+    }
+
+    VexArenaChunk *c = nullptr;
+    if (isLarge) {
         bytes predicted = 0u;
-        if (bodySize > SIZE_MAX - overhead ||
-            !vex_align_up_checked(overhead + bodySize, VEX_PAGE_SIZE, &predicted)) {
+        if (totalNeed > SIZE_MAX - chunkHeaderBytes ||
+            !vex_align_up_checked(chunkHeaderBytes + totalNeed, VEX_PAGE_SIZE, &predicted)) {
             vex_arena_lock_release(arena);
             atomic_fetch_add(&(*arena).exhaustionCount, 1u);
             return nullptr;
@@ -878,22 +913,61 @@ void *vex_arena_try_alloc(VexArena *arena, u64 typeTag, bytes sz, u64 *outHandle
             atomic_fetch_add(&(*arena).exhaustionCount, 1u);
             return nullptr;
         }
-        VexArenaChunk *next = vex_chunk_new(bodySize);
-        if (!next) {
+        VexArenaChunk *large = vex_chunk_new(chunkHeaderBytes + totalNeed, true);
+        if (!large) {
             vex_arena_lock_release(arena);
             atomic_fetch_add(&(*arena).exhaustionCount, 1u);
             return nullptr;
         }
-        vex_chunk_register((*next).base, (*next).capBytes, arena);
-        atomic_fetch_add_explicit(&(*arena).totalAllocated, (*next).capBytes, memory_order_relaxed);
+        vex_chunk_register((*large).base, (*large).capBytes, arena);
+        atomic_fetch_add_explicit(&(*arena).totalAllocated, (*large).capBytes, memory_order_relaxed);
         if (!(*arena).head) {
-            (*arena).head = next;
+            (*arena).head = large;
         } else {
-            (*next).prev = (*arena).tail;
-            (*(*arena).tail).next = next;
+            (*large).prev = (*arena).tail;
+            (*(*arena).tail).next = large;
         }
-        (*arena).tail = next;
-        c = next;
+        (*arena).tail = large;
+        c = large;
+    } else {
+        c = (*arena).activeSmall;
+        bytes curOff = 0u;
+        bool fitsCur = c &&
+                       vex_align_up_checked((*c).offset, VEX_MEMORY_PAYLOAD_ALIGN, &curOff) &&
+                       curOff <= (*c).capBytes &&
+                       totalNeed <= (*c).capBytes - curOff;
+        if (!fitsCur) {
+            bytes minTotal = chunkHeaderBytes + totalNeed;
+            bytes targetChunk = minTotal > VEX_DEFAULT_CHUNK_BYTES ? minTotal : VEX_DEFAULT_CHUNK_BYTES;
+            bytes predicted = 0u;
+            if (!vex_align_up_checked(targetChunk, VEX_PAGE_SIZE, &predicted)) {
+                vex_arena_lock_release(arena);
+                atomic_fetch_add(&(*arena).exhaustionCount, 1u);
+                return nullptr;
+            }
+            if (!vex_arena_can_grow(arena, predicted)) {
+                vex_arena_lock_release(arena);
+                atomic_fetch_add(&(*arena).exhaustionCount, 1u);
+                return nullptr;
+            }
+            VexArenaChunk *next = vex_chunk_new(targetChunk, false);
+            if (!next) {
+                vex_arena_lock_release(arena);
+                atomic_fetch_add(&(*arena).exhaustionCount, 1u);
+                return nullptr;
+            }
+            vex_chunk_register((*next).base, (*next).capBytes, arena);
+            atomic_fetch_add_explicit(&(*arena).totalAllocated, (*next).capBytes, memory_order_relaxed);
+            if (!(*arena).head) {
+                (*arena).head = next;
+            } else {
+                (*next).prev = (*arena).tail;
+                (*(*arena).tail).next = next;
+            }
+            (*arena).tail = next;
+            (*arena).activeSmall = next;
+            c = next;
+        }
     }
 
     bytes hdrOff = 0u;
@@ -1141,6 +1215,7 @@ fn vex_arena_leave(VexArenaMark mark)
         (*mark.chunk).liveBlocks = 0u;
     }
     (*mark.arena).tail = mark.chunk;
+    (*mark.arena).activeSmall = vex_arena_find_prev_small_locked(mark.chunk);
     for (bytes b = 0u; b < VEX_FREE_BINS; b++) {
         VexFreeNode **prev = &(*mark.arena).freeBins[b];
         VexFreeNode *cur = *prev;

@@ -18,8 +18,8 @@ Explicit ledger of unfinished features, known compiler bugs, runtime limits, and
 
 | Area | Gap |
 | --- | --- |
-| `vex_runtime.c` | Vex `difference` RSS is 21.7 MB vs C 2.6 MB (8.3x higher) |
-| `vex_runtime.c` | Vex `difference` binary is 417.7 KB vs C 261.2 KB (1.6x larger) |
+| `vex_runtime.c` / `watch_os.c` | Vex `difference` live RSS is ~6.1 MB (`7.97 MB` peak footprint; `1.02 MB` Vex allocator + `0.08 MB` `paged<T>` + `2.11 MB` kqueue snapshot) vs C 2.6 MB (~2.3x; down from 21.7-65.4 MB) |
+| `vex_macho_arm64.c` | Vex `difference` binary is 330 KB (`-Wl,-dead_strip`) vs C 261.2 KB (1.26x; down from 417.7 KB) |
 | `vex_crypto.c` | Pure-C23 SHA-256 / SHA-512 / Ed25519 has no external audit |
 | `vex_jit_arm64.c` | No native x86-64 JIT backend for Tier 2 Linux/Windows yet |
 | `vex_macho_arm64.c` | Direct native object/executable emission is macOS ARM64 only |
