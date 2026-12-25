@@ -24,6 +24,9 @@ static bool VexDoctor_exprBorrowsLocal(readonly VexDocMethodCtx *mc, readonly Ve
     if ((*e).kind == VEX_EXPR_SLICE) {
         return VexDoctor_exprBorrowsLocal(mc, st, (*e).as.slice.object);
     }
+    if ((*e).kind == VEX_EXPR_INDEX) {
+        return VexDoctor_exprBorrowsLocal(mc, st, (*e).as.index.object);
+    }
     if ((*e).kind == VEX_EXPR_CALL && (*e).as.call.callee &&
         (*(*e).as.call.callee).kind == VEX_EXPR_MEMBER) {
         VexStr mname = (*(*e).as.call.callee).as.member.field;
@@ -40,6 +43,9 @@ static bool VexDoctor_exprHasLocalView(readonly VexDocMethodCtx *mc, readonly Ve
 {
     if (!e) {
         return false;
+    }
+    if ((*e).kind == VEX_EXPR_CAST) {
+        return VexDoctor_exprHasLocalView(mc, st, (*e).as.cast.operand);
     }
     if ((*e).kind == VEX_EXPR_IDENT) {
         bytes idx = VexDoctor_findSlot(mc, (*e).as.lit, false);
@@ -216,12 +222,46 @@ fn VexDoctor_markExprReads(readonly VexDocMethodCtx *mc, VexDocState *st,
                 VexDoctor_markExprReads(mc, st, (*e).as.viewLit.items[i], markEscape);
             }
             break;
-        case VEX_EXPR_CALL:
+        case VEX_EXPR_CALL: {
             VexDoctor_markExprReads(mc, st, (*e).as.call.callee, false);
+            bool argsEscape = true;
+            readonly VexExpr *cal = (*e).as.call.callee;
+            if (cal && (*cal).kind == VEX_EXPR_MEMBER && (*cal).as.member.object &&
+                (*(*cal).as.member.object).kind == VEX_EXPR_IDENT) {
+                VexStr clsN = (*(*cal).as.member.object).as.lit;
+                VexStr fnN = (*cal).as.member.field;
+                if (VexStr_equalsC(clsN, "String") &&
+                    (VexStr_equalsC(fnN, "equals") || VexStr_equalsC(fnN, "isEmpty") ||
+                     VexStr_equalsC(fnN, "concatenate") || VexStr_equalsC(fnN, "join") ||
+                     VexStr_equalsC(fnN, "startsWith") || VexStr_equalsC(fnN, "endsWith") ||
+                     VexStr_equalsC(fnN, "contains") || VexStr_equalsC(fnN, "indexOf") ||
+                     VexStr_equalsC(fnN, "lastIndexOf") || VexStr_equalsC(fnN, "compare") ||
+                     VexStr_equalsC(fnN, "split") || VexStr_equalsC(fnN, "splitLine") ||
+                     VexStr_equalsC(fnN, "hash"))) {
+                    argsEscape = false;
+                } else if (VexStr_equalsC(clsN, "File") &&
+                           (VexStr_equalsC(fnN, "exists") || VexStr_equalsC(fnN, "sizeOf") ||
+                            VexStr_equalsC(fnN, "mtimeMs") || VexStr_equalsC(fnN, "inode") ||
+                            VexStr_equalsC(fnN, "readAllBytes") || VexStr_equalsC(fnN, "readAllText") ||
+                            VexStr_equalsC(fnN, "isBinary"))) {
+                    argsEscape = false;
+                } else if (VexStr_equalsC(clsN, "Directory") &&
+                           (VexStr_equalsC(fnN, "exists") || VexStr_equalsC(fnN, "list") ||
+                            VexStr_equalsC(fnN, "listEntries"))) {
+                    argsEscape = false;
+                } else if (VexStr_equalsC(clsN, "FileWatchProps") &&
+                           VexStr_equalsC(fnN, "matchesIgnore")) {
+                    argsEscape = false;
+                } else if (VexStr_equalsC(clsN, "Object") &&
+                           VexStr_equalsC(fnN, "equals")) {
+                    argsEscape = false;
+                }
+            }
             for (bytes i = 0u; i < (*e).as.call.argCount; i++) {
-                VexDoctor_markExprReads(mc, st, (*e).as.call.args[i], true);
+                VexDoctor_markExprReads(mc, st, (*e).as.call.args[i], argsEscape);
             }
             break;
+        }
         case VEX_EXPR_INDEX: {
             bool idxMaySlice = false;
             readonly VexExpr *idxE = (*e).as.index.index;
@@ -347,6 +387,318 @@ static bool VexDoctor_exprIsOwningAlloc(readonly VexDocMethodCtx *mc, bytes idx,
     return false;
 }
 
+static bool VexDoctor_methodReturnsFreshArray(readonly VexOverseer *ov, readonly VexFile *cls,
+                                              readonly VexMethod *m, u32 depth);
+
+/**
+ * Resolves a call expression to its target method definition in the overseer.
+ *
+ * @param ov       overseer containing parsed classes
+ * @param curFile  enclosing class file for unqualified or self calls
+ * @param mc       optional caller method context for local receiver lookup
+ * @param callExpr call expression to resolve
+ * @param outCls   receives the declaring class file when found
+ * @return matching method declaration, or nullptr if unresolved
+ */
+static readonly VexMethod *VexDoctor_resolveCallMethod(readonly VexOverseer *ov,
+                                                       readonly VexFile *curFile,
+                                                       readonly VexDocMethodCtx *mc,
+                                                       readonly VexExpr *callExpr,
+                                                       readonly VexFile **outCls)
+{
+    if (!ov || !callExpr || (*callExpr).kind != VEX_EXPR_CALL || !(*callExpr).as.call.callee) {
+        return nullptr;
+    }
+    readonly VexExpr *cal = (*callExpr).as.call.callee;
+    readonly VexFile *cls = nullptr;
+    VexStr mname;
+    memset(&mname, 0, sizeof(VexStr));
+    if ((*cal).kind == VEX_EXPR_IDENT) {
+        cls = curFile;
+        mname = (*cal).as.lit;
+    } else if ((*cal).kind == VEX_EXPR_MEMBER && (*cal).as.member.object) {
+        mname = (*cal).as.member.field;
+        readonly VexExpr *obj = (*cal).as.member.object;
+        if ((*obj).kind == VEX_EXPR_SELF) {
+            cls = curFile;
+        } else if ((*obj).kind == VEX_EXPR_IDENT) {
+            cls = vex_overseer_find_class(ov, (*obj).as.lit);
+            if (!cls && mc) {
+                bytes oidx = VexDoctor_findSlot(mc, (*obj).as.lit, false);
+                if (oidx != (bytes) -1 && (*mc).slots[oidx].typeName.len > 0u) {
+                    cls = vex_overseer_find_class(ov, (*mc).slots[oidx].typeName);
+                }
+            }
+        }
+    }
+    if (!cls || mname.len == 0u) {
+        return nullptr;
+    }
+    readonly VexFile *cur = cls;
+    for (u32 hop = 0u; cur && hop < 16u; hop++) {
+        for (bytes mi = 0u; mi < (*cur).methodCount; mi++) {
+            readonly VexMethod *m = &(*cur).methods[mi];
+            if ((*m).isConstruct || (*m).isDeconstruct || !VexStr_equals((*m).name, mname)) {
+                continue;
+            }
+            bytes nonSelf = 0u;
+            for (bytes pi = 0u; pi < (*m).paramCount; pi++) {
+                if (!(*m).params[pi].isSelf) {
+                    nonSelf = nonSelf + 1u;
+                }
+            }
+            if (nonSelf == (*callExpr).as.call.argCount || (*m).paramCount == (*callExpr).as.call.argCount) {
+                if (outCls) {
+                    *outCls = cur;
+                }
+                return m;
+            }
+        }
+        if ((*cur).parentName.len == 0u) {
+            break;
+        }
+        cur = vex_overseer_find_class(ov, (*cur).parentName);
+    }
+    return nullptr;
+}
+
+/**
+ * Checks whether an expression directly produces a freshly allocated array or null.
+ *
+ * @param ov    overseer for resolving transitive factory calls
+ * @param cls   enclosing class file
+ * @param e     expression to inspect
+ * @param depth recursion depth bound
+ * @return true when e provably produces a fresh owned array or null
+ */
+static bool VexDoctor_exprIsFreshArrayExpr(readonly VexOverseer *ov, readonly VexFile *cls,
+                                           readonly VexExpr *e, u32 depth)
+{
+    if (!e || (*e).kind == VEX_EXPR_NULL || (*e).kind == VEX_EXPR_EMPTY_BLOCK) {
+        return true;
+    }
+    if ((*e).kind == VEX_EXPR_CALL && (*e).as.call.callee) {
+        if ((*(*e).as.call.callee).kind == VEX_EXPR_IDENT &&
+            VexStr_equalsC((*(*e).as.call.callee).as.lit, "Array")) {
+            return true;
+        }
+        if (depth < 4u) {
+            readonly VexFile *calleeCls = nullptr;
+            readonly VexMethod *calleeMeth = VexDoctor_resolveCallMethod(ov, cls, nullptr, e, &calleeCls);
+            if (calleeMeth) {
+                return VexDoctor_methodReturnsFreshArray(ov, calleeCls, calleeMeth, depth + 1u);
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * Walks a statement list verifying that a named local is only initialized or
+ * assigned fresh arrays and never stored into an object field.
+ *
+ * @param ov      overseer for transitive call inspection
+ * @param cls     enclosing class file
+ * @param stmts   statement list to inspect
+ * @param count   number of statements in stmts
+ * @param varName local variable name being verified
+ * @param depth   recursion depth bound
+ * @param sawDecl set to true when the local declaration is encountered
+ * @param ok      set to false when a non-fresh assignment or field store occurs
+ */
+static fn VexDoctor_scanFreshArrayLocalStmts(readonly VexOverseer *ov, readonly VexFile *cls,
+                                             VexStmt *readonly *stmts, bytes count,
+                                             VexStr varName, u32 depth,
+                                             bool *sawDecl, bool *ok)
+{
+    if (!stmts || !*ok) {
+        return;
+    }
+    for (bytes i = 0u; i < count && *ok; i++) {
+        readonly VexStmt *s = stmts[i];
+        if (!s) {
+            continue;
+        }
+        switch ((*s).kind) {
+            case VEX_STMT_VAR_DECL: {
+                if (VexStr_equals((*s).as.varDecl.varName, varName)) {
+                    *sawDecl = true;
+                    if (!VexDoctor_exprIsFreshArrayExpr(ov, cls, (*s).as.varDecl.init, depth)) {
+                        *ok = false;
+                    }
+                }
+                break;
+            }
+            case VEX_STMT_ASSIGN: {
+                readonly VexExpr *tgt = (*s).as.assign.target;
+                readonly VexExpr *val = (*s).as.assign.value;
+                if (tgt && (*tgt).kind == VEX_EXPR_IDENT && VexStr_equals((*tgt).as.lit, varName)) {
+                    if (!VexDoctor_exprIsFreshArrayExpr(ov, cls, val, depth)) {
+                        *ok = false;
+                    }
+                } else if (tgt && (*tgt).kind == VEX_EXPR_MEMBER &&
+                           val && (*val).kind == VEX_EXPR_IDENT && VexStr_equals((*val).as.lit, varName)) {
+                    *ok = false;
+                }
+                break;
+            }
+            case VEX_STMT_IF:
+                VexDoctor_scanFreshArrayLocalStmts(ov, cls, (*s).as.ifStmt.thenStmts,
+                                                   (*s).as.ifStmt.thenCount, varName, depth, sawDecl, ok);
+                VexDoctor_scanFreshArrayLocalStmts(ov, cls, (*s).as.ifStmt.elseStmts,
+                                                   (*s).as.ifStmt.elseCount, varName, depth, sawDecl, ok);
+                break;
+            case VEX_STMT_WHILE:
+                VexDoctor_scanFreshArrayLocalStmts(ov, cls, (*s).as.whileStmt.body,
+                                                   (*s).as.whileStmt.bodyCount, varName, depth, sawDecl, ok);
+                break;
+            case VEX_STMT_FOR_C:
+                VexDoctor_scanFreshArrayLocalStmts(ov, cls, (*s).as.forC.body,
+                                                   (*s).as.forC.bodyCount, varName, depth, sawDecl, ok);
+                break;
+            case VEX_STMT_FOR_IN:
+                VexDoctor_scanFreshArrayLocalStmts(ov, cls, (*s).as.forIn.body,
+                                                   (*s).as.forIn.bodyCount, varName, depth, sawDecl, ok);
+                break;
+            case VEX_STMT_SWITCH: {
+                for (bytes ci = 0u; ci < (*s).as.switchStmt.caseCount && *ok; ci++) {
+                    VexDoctor_scanFreshArrayLocalStmts(ov, cls, (*s).as.switchStmt.cases[ci].body,
+                                                       (*s).as.switchStmt.cases[ci].bodyCount,
+                                                       varName, depth, sawDecl, ok);
+                }
+                break;
+            }
+
+            case VEX_STMT_BLOCK:
+                VexDoctor_scanFreshArrayLocalStmts(ov, cls, (*s).as.block.stmts,
+                                                   (*s).as.block.count, varName, depth, sawDecl, ok);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+/**
+ * Checks whether varName is a non-parameter local of m holding only a fresh array.
+ *
+ * @param ov      overseer for transitive call inspection
+ * @param cls     enclosing class file
+ * @param m       method containing varName
+ * @param varName local variable name returned by m
+ * @param depth   recursion depth bound
+ * @return true when varName is a local initialized solely from fresh arrays
+ */
+static bool VexDoctor_varIsFreshArrayLocal(readonly VexOverseer *ov, readonly VexFile *cls,
+                                           readonly VexMethod *m, VexStr varName, u32 depth)
+{
+    for (bytes pi = 0u; pi < (*m).paramCount; pi++) {
+        if (VexStr_equals((*m).params[pi].name, varName)) {
+            return false;
+        }
+    }
+    bool sawDecl = false;
+    bool ok = true;
+    VexDoctor_scanFreshArrayLocalStmts(ov, cls, (*m).body, (*m).bodyCount, varName, depth, &sawDecl, &ok);
+    return sawDecl && ok;
+}
+
+/**
+ * Walks all return statements inside stmts checking that every return yields a fresh array.
+ *
+ * @param ov        overseer for transitive call inspection
+ * @param cls       enclosing class file
+ * @param m         enclosing method
+ * @param stmts     statement list to inspect
+ * @param count     number of statements in stmts
+ * @param depth     recursion depth bound
+ * @param sawReturn set to true when at least one return statement is seen
+ * @param allFresh  set to false if any return path may return a borrowed array
+ */
+static fn VexDoctor_scanFreshArrayReturns(readonly VexOverseer *ov, readonly VexFile *cls,
+                                          readonly VexMethod *m, VexStmt *readonly *stmts, bytes count,
+                                          u32 depth, bool *sawReturn, bool *allFresh)
+{
+    if (!stmts || !*allFresh) {
+        return;
+    }
+    for (bytes i = 0u; i < count && *allFresh; i++) {
+        readonly VexStmt *s = stmts[i];
+        if (!s) {
+            continue;
+        }
+        switch ((*s).kind) {
+            case VEX_STMT_RETURN: {
+                *sawReturn = true;
+                readonly VexExpr *rv = (*s).as.ret.value;
+                if (VexDoctor_exprIsFreshArrayExpr(ov, cls, rv, depth)) {
+                    break;
+                }
+                if (rv && (*rv).kind == VEX_EXPR_IDENT &&
+                    VexDoctor_varIsFreshArrayLocal(ov, cls, m, (*rv).as.lit, depth)) {
+                    break;
+                }
+                *allFresh = false;
+                break;
+            }
+            case VEX_STMT_IF:
+                VexDoctor_scanFreshArrayReturns(ov, cls, m, (*s).as.ifStmt.thenStmts,
+                                                (*s).as.ifStmt.thenCount, depth, sawReturn, allFresh);
+                VexDoctor_scanFreshArrayReturns(ov, cls, m, (*s).as.ifStmt.elseStmts,
+                                                (*s).as.ifStmt.elseCount, depth, sawReturn, allFresh);
+                break;
+            case VEX_STMT_WHILE:
+                VexDoctor_scanFreshArrayReturns(ov, cls, m, (*s).as.whileStmt.body,
+                                                (*s).as.whileStmt.bodyCount, depth, sawReturn, allFresh);
+                break;
+            case VEX_STMT_FOR_C:
+                VexDoctor_scanFreshArrayReturns(ov, cls, m, (*s).as.forC.body,
+                                                (*s).as.forC.bodyCount, depth, sawReturn, allFresh);
+                break;
+            case VEX_STMT_FOR_IN:
+                VexDoctor_scanFreshArrayReturns(ov, cls, m, (*s).as.forIn.body,
+                                                (*s).as.forIn.bodyCount, depth, sawReturn, allFresh);
+                break;
+            case VEX_STMT_SWITCH: {
+                for (bytes ci = 0u; ci < (*s).as.switchStmt.caseCount && *allFresh; ci++) {
+                    VexDoctor_scanFreshArrayReturns(ov, cls, m, (*s).as.switchStmt.cases[ci].body,
+                                                    (*s).as.switchStmt.cases[ci].bodyCount,
+                                                    depth, sawReturn, allFresh);
+                }
+                break;
+            }
+
+            case VEX_STMT_BLOCK:
+                VexDoctor_scanFreshArrayReturns(ov, cls, m, (*s).as.block.stmts,
+                                                (*s).as.block.count, depth, sawReturn, allFresh);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+/**
+ * Proves whether every return path of method m yields a freshly allocated owned array.
+ *
+ * @param ov    overseer for transitive call resolution
+ * @param cls   declaring class file of m
+ * @param m     method to inspect
+ * @param depth recursion depth bound
+ * @return true when m provably returns a fresh owned array on every return path
+ */
+static bool VexDoctor_methodReturnsFreshArray(readonly VexOverseer *ov, readonly VexFile *cls,
+                                              readonly VexMethod *m, u32 depth)
+{
+    if (!ov || !cls || !m || (*m).bodyCount == 0u || depth > 4u) {
+        return false;
+    }
+    bool sawReturn = false;
+    bool allFresh = true;
+    VexDoctor_scanFreshArrayReturns(ov, cls, m, (*m).body, (*m).bodyCount, depth, &sawReturn, &allFresh);
+    return sawReturn && allFresh;
+}
+
 static bool VexDoctor_exprIsOwningDecl(readonly VexDocMethodCtx *mc, bytes idx, readonly VexExpr *e)
 {
     if (!mc || idx >= (*mc).slotCount) {
@@ -364,20 +716,49 @@ static bool VexDoctor_exprIsOwningDecl(readonly VexDocMethodCtx *mc, bytes idx, 
         return false;
     }
     readonly VexDocSlot *sl = &(*mc).slots[idx];
-    if ((*e).kind == VEX_EXPR_CALL && (*e).as.call.callee &&
-        (*(*e).as.call.callee).kind == VEX_EXPR_IDENT) {
-        VexStr cname = (*(*e).as.call.callee).as.lit;
-        if (VexStr_equalsC(cname, "Array") &&
-            ((*sl).isSlice || VexStr_equalsC((*sl).typeName, "array") || VexStr_equalsC((*sl).typeName, "Array"))) {
-            return true;
+    if ((*e).kind == VEX_EXPR_CALL && (*e).as.call.callee) {
+        if ((*(*e).as.call.callee).kind == VEX_EXPR_IDENT) {
+            VexStr cname = (*(*e).as.call.callee).as.lit;
+            if (VexStr_equalsC(cname, "Array") &&
+                ((*sl).isSlice || VexStr_equalsC((*sl).typeName, "array") || VexStr_equalsC((*sl).typeName, "Array"))) {
+                return true;
+            }
+            readonly VexFile *cls = (*mc).ov ? vex_overseer_find_class((*mc).ov, cname) : nullptr;
+            if (cls && !(*cls).isScalar && !(*cls).isPrimitive && (*sl).isHandle && !(*sl).isSlice) {
+                return true;
+            }
         }
-        readonly VexFile *cls = (*mc).ov ? vex_overseer_find_class((*mc).ov, cname) : nullptr;
-        if (cls && !(*cls).isScalar && !(*cls).isPrimitive && (*sl).isHandle && !(*sl).isSlice) {
-            return true;
+        bool isArraySlot = ((*sl).isSlice ||
+                            VexStr_equalsC((*sl).typeName, "array") ||
+                            VexStr_equalsC((*sl).typeName, "Array")) &&
+                           !VexStr_equalsC((*sl).typeName, "view") &&
+                           !VexStr_equalsC((*sl).typeName, "View");
+        if (isArraySlot && (*mc).ov) {
+            readonly VexFile *calleeCls = nullptr;
+            readonly VexMethod *calleeMeth = VexDoctor_resolveCallMethod((*mc).ov, (*mc).file, mc, e, &calleeCls);
+            if (calleeMeth && VexDoctor_methodReturnsFreshArray((*mc).ov, calleeCls, calleeMeth, 0u)) {
+                return true;
+            }
         }
     }
     if (!(*sl).isSlice && VexStr_equalsC((*sl).typeName, "string")) {
-        return true;
+        if ((*e).kind == VEX_EXPR_SLICE) {
+            return true;
+        }
+        if ((*e).kind == VEX_EXPR_CALL && (*e).as.call.callee &&
+            (*(*e).as.call.callee).kind == VEX_EXPR_MEMBER &&
+            (*(*e).as.call.callee).as.member.object &&
+            (*(*(*e).as.call.callee).as.member.object).kind == VEX_EXPR_IDENT) {
+            VexStr clsN = (*(*(*e).as.call.callee).as.member.object).as.lit;
+            VexStr fnN = (*(*e).as.call.callee).as.member.field;
+            if ((VexStr_equalsC(clsN, "String") &&
+                 (VexStr_equalsC(fnN, "concatenate") || VexStr_equalsC(fnN, "join") ||
+                  VexStr_equalsC(fnN, "parse") || VexStr_equalsC(fnN, "substring"))) ||
+                (VexStr_equalsC(clsN, "UTF8") && VexStr_equalsC(fnN, "toString"))) {
+                return true;
+            }
+        }
+        return false;
     }
     if (!(*sl).isSlice &&
         (VexStr_equalsC((*sl).typeName, "paged") || VexStr_equalsC((*sl).typeName, "Paged"))) {
@@ -1462,6 +1843,223 @@ static bool VexDoctor_exprHasTransientSlot(readonly VexDocMethodCtx *mc, readonl
     }
 }
 
+/**
+ * Returns true when filename belongs to the standard library tree.
+ * @param filename source file path
+ * @return true for library/ paths
+ */
+static bool VexDoctor_isStdlibPath(string filename)
+{
+    if (!filename) {
+        return false;
+    }
+    if (strncmp(filename, "library/", 8u) == 0) {
+        return true;
+    }
+    return strstr(filename, "/library/") != nullptr;
+}
+
+/**
+ * Checks whether a call expression spawns work on Thread, Future, or Discrete.
+ * @param e call expression to classify
+ * @return true when e is Thread(...), Thread.*, Future.*, or Discrete.*
+ */
+static bool VexDoctor_isTaskSpawnCall(readonly VexExpr *e)
+{
+    if (!e || (*e).kind != VEX_EXPR_CALL || !(*e).as.call.callee) {
+        return false;
+    }
+    readonly VexExpr *cal = (*e).as.call.callee;
+    if ((*cal).kind == VEX_EXPR_IDENT) {
+        return VexStr_equalsC((*cal).as.lit, "Thread");
+    }
+    if ((*cal).kind == VEX_EXPR_MEMBER && (*cal).as.member.object &&
+        (*(*cal).as.member.object).kind == VEX_EXPR_IDENT) {
+        VexStr objName = (*(*cal).as.member.object).as.lit;
+        return VexStr_equalsC(objName, "Thread") ||
+               VexStr_equalsC(objName, "Future") ||
+               VexStr_equalsC(objName, "Discrete");
+    }
+    return false;
+}
+
+/**
+ * Checks whether a type is safe to cross a thread/task boundary without a wrapper.
+ * Primitives, #scalar/#primitive values, sync<T>, mail<T>, atomic<T>, future<T>,
+ * and #final classes whose fields are all #final/atomic/sync/mail are thread-safe.
+ * @param ov       overseer containing class definitions
+ * @param typeName type name to verify
+ * @param depth    recursion depth guard
+ * @return true when values of typeName may cross a thread boundary
+ */
+static bool VexDoctor_isThreadSafeHandleType(readonly VexOverseer *ov, VexStr typeName, u32 depth)
+{
+    if (typeName.len == 0u || depth >= 8u) {
+        return true;
+    }
+    if (VexStr_equalsC(typeName, "sync") || VexStr_equalsC(typeName, "Sync") ||
+        VexStr_equalsC(typeName, "mail") || VexStr_equalsC(typeName, "Mail") ||
+        VexStr_equalsC(typeName, "atomic") || VexStr_equalsC(typeName, "Atomic") ||
+        VexStr_equalsC(typeName, "future") || VexStr_equalsC(typeName, "Future") ||
+        VexStr_equalsC(typeName, "final") || VexStr_equalsC(typeName, "Final") ||
+        VexStr_equalsC(typeName, "Thread") || VexStr_equalsC(typeName, "string") ||
+        VexStr_equalsC(typeName, "any") || VexStr_equalsC(typeName, "fn") ||
+        VexStr_equalsC(typeName, "array") || VexStr_equalsC(typeName, "Array") ||
+        VexStr_equalsC(typeName, "virtual") || VexStr_equalsC(typeName, "Virtual") ||
+        VexStr_equalsC(typeName, "paged") || VexStr_equalsC(typeName, "Paged")) {
+        return true;
+    }
+    if (!ov) {
+        return true;
+    }
+    readonly VexFile *cls = vex_overseer_find_class(ov, typeName);
+    if (!cls) {
+        return true;
+    }
+    if ((*cls).isScalar || (*cls).isPrimitive) {
+        return true;
+    }
+    if (!(*cls).isFinal) {
+        return false;
+    }
+    for (bytes fi = 0u; fi < (*cls).fieldCount; fi++) {
+        readonly VexField *fld = &(*cls).fields[fi];
+        bool fldSafeWrapper = VexStr_equalsC((*fld).typeName, "sync") ||
+                              VexStr_equalsC((*fld).typeName, "Sync") ||
+                              VexStr_equalsC((*fld).typeName, "mail") ||
+                              VexStr_equalsC((*fld).typeName, "Mail") ||
+                              VexStr_equalsC((*fld).typeName, "atomic") ||
+                              VexStr_equalsC((*fld).typeName, "Atomic") ||
+                              VexStr_equalsC((*fld).typeName, "final") ||
+                              VexStr_equalsC((*fld).typeName, "Final");
+        if (!(*fld).isFinal && !(*fld).isAtomic && !fldSafeWrapper) {
+            return false;
+        }
+        if (!fldSafeWrapper && !(*fld).isSlice &&
+            !VexDoctor_isThreadSafeHandleType(ov, (*fld).typeName, depth + 1u)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Checks whether an expression passes a raw mutable boxed class handle across a
+ * Thread, Future, or Discrete boundary (looking through casts such as (any)).
+ * @param mc      enclosing method doctor context
+ * @param e       argument or lambda expression to inspect
+ * @param outName receives the offending variable/self name when rejected
+ * @param outType receives the offending class type name when rejected
+ * @return true when e contains a raw mutable class handle
+ */
+static bool VexDoctor_exprHasMutableHandle(readonly VexDocMethodCtx *mc, readonly VexExpr *e,
+                                           VexStr *outName, VexStr *outType)
+{
+    if (!e || !mc) {
+        return false;
+    }
+    while ((*e).kind == VEX_EXPR_CAST && (*e).as.cast.operand) {
+        e = (*e).as.cast.operand;
+    }
+    if ((*e).kind == VEX_EXPR_IDENT) {
+        bytes idx = VexDoctor_findSlot(mc, (*e).as.lit, false);
+        if (idx != (bytes) -1 && (*mc).slots[idx].isHandle && !(*mc).slots[idx].isSlice &&
+            !(*mc).slots[idx].isFnVar &&
+            !VexDoctor_isThreadSafeHandleType((*mc).ov, (*mc).slots[idx].typeName, 0u)) {
+            if (outName) {
+                *outName = (*e).as.lit;
+            }
+            if (outType) {
+                *outType = (*mc).slots[idx].typeName;
+            }
+            return true;
+        }
+        return false;
+    }
+    if ((*e).kind == VEX_EXPR_SELF && (*mc).file) {
+        if (!VexDoctor_isThreadSafeHandleType((*mc).ov, (*(*mc).file).className, 0u)) {
+            if (outName) {
+                *outName = VexStr_fromC("self");
+            }
+            if (outType) {
+                *outType = (*(*mc).file).className;
+            }
+            return true;
+        }
+        return false;
+    }
+    if ((*e).kind == VEX_EXPR_LAMBDA) {
+        for (bytes i = 0u; i < (*e).as.lambda.bodyCount; i++) {
+            readonly VexStmt *bs = (*e).as.lambda.body[i];
+            if (!bs) {
+                continue;
+            }
+            if ((*bs).kind == VEX_STMT_EXPR && VexDoctor_exprHasMutableHandle(mc, (*bs).as.exprStmt.expr, outName, outType)) {
+                return true;
+            }
+            if ((*bs).kind == VEX_STMT_RETURN && VexDoctor_exprHasMutableHandle(mc, (*bs).as.ret.value, outName, outType)) {
+                return true;
+            }
+            if ((*bs).kind == VEX_STMT_ASSIGN && (VexDoctor_exprHasMutableHandle(mc, (*bs).as.assign.target, outName, outType) || VexDoctor_exprHasMutableHandle(mc, (*bs).as.assign.value, outName, outType))) {
+                return true;
+            }
+            if ((*bs).kind == VEX_STMT_VAR_DECL && VexDoctor_exprHasMutableHandle(mc, (*bs).as.varDecl.init, outName, outType)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if ((*e).kind == VEX_EXPR_CALL) {
+        if ((*e).as.call.callee && (*(*e).as.call.callee).kind == VEX_EXPR_MEMBER &&
+            VexDoctor_exprHasMutableHandle(mc, (*(*e).as.call.callee).as.member.object, outName, outType)) {
+            return true;
+        }
+        for (bytes i = 0u; i < (*e).as.call.argCount; i++) {
+            if (VexDoctor_exprHasMutableHandle(mc, (*e).as.call.args[i], outName, outType)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if ((*e).kind == VEX_EXPR_MEMBER) {
+        return VexDoctor_exprHasMutableHandle(mc, (*e).as.member.object, outName, outType);
+    }
+    return false;
+}
+
+/**
+ * Enforces [THREAD-VIEW] and [THREAD-HANDLE] hard errors on Thread, Future, and
+ * Discrete task spawn calls.
+ * @param mc enclosing method doctor context
+ * @param st current dataflow state
+ * @param e  task spawn call expression
+ */
+static fn VexDoctor_checkThreadBoundaryArgs(VexDocMethodCtx *mc, readonly VexDocState *st,
+                                            readonly VexExpr *e)
+{
+    if (!mc || !e || VexDoctor_isStdlibPath((*(*mc).file).filename)) {
+        return;
+    }
+    for (bytes ai = 0u; ai < (*e).as.call.argCount; ai++) {
+        readonly VexExpr *arg = (*e).as.call.args[ai];
+        if (VexDoctor_exprHasLocalView(mc, st, arg)) {
+            vex_err_thread_view_view_escapes_task((*(*mc).file).filename, (u32)((*e).line), (u32)((*e).col));
+            (*mc).hadError = true;
+        }
+        VexStr badName;
+        VexStr badType;
+        memset(&badName, 0, sizeof(VexStr));
+        memset(&badType, 0, sizeof(VexStr));
+        if (VexDoctor_exprHasMutableHandle(mc, arg, &badName, &badType)) {
+            vex_err_thread_handle_mutable_handle_crosses_thread(
+                (*(*mc).file).filename, (u32)((*e).line), (u32)((*e).col),
+                VexStr_fromParts(badName.data, (bytes)((i32) badName.len)),
+                VexStr_fromParts(badType.data, (bytes)((i32) badType.len)));
+            (*mc).hadError = true;
+        }
+    }
+}
+
 fn VexDoctor_checkExprUse(VexDocMethodCtx *mc, readonly VexDocState *st,
                                  readonly VexExpr *e, bool emitDiag)
 {
@@ -1670,14 +2268,17 @@ fn VexDoctor_checkExprUse(VexDocMethodCtx *mc, readonly VexDocState *st,
                             vex_warn_w_mem_004_maybe_unchecked_read((*(*mc).file).filename, (u32)((*e).line), (u32)((*e).col));
                         }
                     }
-                    if (VexStr_equalsC(objName, "Thread") || VexStr_equalsC(objName, "Future")) {
-                        for (bytes ai = 0u; ai < (*e).as.call.argCount; ai++) {
-                            if (VexDoctor_exprHasLocalView(mc, st, (*e).as.call.args[ai])) {
-                                vex_warn_w_thread_005_view_escapes_task((*(*mc).file).filename, (u32)((*e).line), (u32)((*e).col));
-                                break;
-                            }
+                    if (objIdx != (bytes) -1 && (*mc).slots[objIdx].isTry &&
+                        (VexStr_equalsC(mName, "get") || VexStr_equalsC(mName, "value") ||
+                         VexStr_equalsC(mName, "unwrap") || VexStr_equalsC(mName, "read"))) {
+                        if ((*st).nullSt[objIdx] != VEX_NULL_NON_NULL) {
+                            vex_err_try_unchecked_unchecked_read((*(*mc).file).filename, (u32)((*e).line), (u32)((*e).col), objName);
+                            (*mc).hadError = true;
                         }
                     }
+                }
+                if (VexDoctor_isTaskSpawnCall(e)) {
+                    VexDoctor_checkThreadBoundaryArgs(mc, st, e);
                 }
             }
             VexDoctor_checkExprUse(mc, st, (*e).as.call.callee, emitDiag);
@@ -1880,6 +2481,8 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                 } else {
                     (*st).nullSt[idx] = VEX_NULL_NON_NULL;
                 }
+            } else if ((*mc).slots[idx].isTry) {
+                (*st).nullSt[idx] = VEX_NULL_MAYBE_NULL;
             } else {
                 bool isPagedDecl = !(*mc).slots[idx].isSlice &&
                                    (VexStr_equalsC((*mc).slots[idx].typeName, "paged") ||
@@ -2594,7 +3197,13 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
         case VEX_STMT_RETURN:
             if (emitDiag && (*s).as.ret.value) {
                 VexDoctor_checkSyncReentrantExpr(mc, (*s).as.ret.value);
-                if ((*(*mc).method).returnIsSlice && VexDoctor_exprBorrowsLocal(mc, st, (*s).as.ret.value)) {
+                VexStr retTy = (*(*mc).method).returnType;
+                readonly VexFile *retCls = (!VexStr_equalsC(retTy, "array") && (*mc).ov)
+                                               ? vex_overseer_find_class((*mc).ov, retTy)
+                                               : nullptr;
+                bool retIsClassBorrow = retCls && !(*retCls).isPrimitive && !(*retCls).isScalar;
+                if (((*(*mc).method).returnIsSlice || retIsClassBorrow) &&
+                    VexDoctor_exprBorrowsLocal(mc, st, (*s).as.ret.value)) {
                     vex_err_life_escape_borrowed_view_escapes((*(*mc).file).filename, (u32)((*s).line), (u32)((*s).col));
                     (*mc).hadError = true;
                 }
@@ -2778,6 +3387,12 @@ fn VexDoctor_refineNullBranch(readonly VexDocMethodCtx *mc, VexDocState *st,
             } else if (VexStr_equalsC(mname, "isEmpty")) {
                 (*st).nullSt[midx] = isTrueBranch ? VEX_NULL_DEFINITELY_NULL : VEX_NULL_NON_NULL;
             }
+        } else if (midx != (bytes) -1 && (*mc).slots[midx].isTry) {
+            if (VexStr_equalsC(mname, "isOk")) {
+                (*st).nullSt[midx] = isTrueBranch ? VEX_NULL_NON_NULL : VEX_NULL_DEFINITELY_NULL;
+            } else if (VexStr_equalsC(mname, "isErr")) {
+                (*st).nullSt[midx] = isTrueBranch ? VEX_NULL_DEFINITELY_NULL : VEX_NULL_NON_NULL;
+            }
         }
         return;
     }
@@ -2785,7 +3400,7 @@ fn VexDoctor_refineNullBranch(readonly VexDocMethodCtx *mc, VexDocState *st,
         bytes idx = VexDoctor_findSlot(mc, (*cond).as.lit, false);
         if (idx != (bytes) -1) {
             readonly VexDocSlot *sl = &(*mc).slots[idx];
-            if ((*sl).isHandle || (*sl).isFnVar || (*sl).isMaybe ||
+            if ((*sl).isHandle || (*sl).isFnVar || (*sl).isMaybe || (*sl).isTry ||
                 (!(*sl).isSlice && VexStr_equalsC((*sl).typeName, "any"))) {
                 (*st).nullSt[idx] = isTrueBranch ? VEX_NULL_NON_NULL : VEX_NULL_DEFINITELY_NULL;
             } else if (((*sl).isSlice || (*sl).isString) && isTrueBranch) {
@@ -2799,7 +3414,7 @@ fn VexDoctor_refineNullBranch(readonly VexDocMethodCtx *mc, VexDocState *st,
         bytes idx = VexDoctor_findSlot(mc, (*cond).as.member.field, true);
         if (idx != (bytes) -1) {
             readonly VexDocSlot *sl = &(*mc).slots[idx];
-            if ((*sl).isHandle || (*sl).isFnVar || (*sl).isMaybe ||
+            if ((*sl).isHandle || (*sl).isFnVar || (*sl).isMaybe || (*sl).isTry ||
                 (!(*sl).isSlice && VexStr_equalsC((*sl).typeName, "any"))) {
                 (*st).nullSt[idx] = isTrueBranch ? VEX_NULL_NON_NULL : VEX_NULL_DEFINITELY_NULL;
             } else if (((*sl).isSlice || (*sl).isString) && isTrueBranch) {
