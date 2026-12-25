@@ -34,7 +34,6 @@ class EsotericArraysAndMatrices {
 
         u32 diag = grid[0][0] + grid[1][1] + grid[2][2];
         u32 corner = grid[2][0];
-        deconstruct(grid);
         if (diag != 66 || corner != 31) return 1;
 
         array<array<array<u32>>> cube = Array(2, 2, 2);
@@ -46,7 +45,6 @@ class EsotericArraysAndMatrices {
             }
         }
         u32 cubeSum = cube[0][0][0] + cube[1][1][1];
-        deconstruct(cube);
         if (cubeSum != 333) return 2;
 
         f64 hyp = (3.0d * 3.0d + 4.0d * 4.0d) ** 0.5d;
