@@ -99,6 +99,9 @@ typedef struct VexMachoStubs {
     u32 classIsInstOff;
     u32 classFieldsOff;
     u32 classStrSliceOff;
+    u32 soaAllocOff;
+    u32 soaFindColOff;
+    u32 soaCopyOff;
     u32 entryOff;
 } VexMachoStubs;
 
