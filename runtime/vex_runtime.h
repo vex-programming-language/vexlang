@@ -826,7 +826,8 @@ static inline bool vex_soa_is_slab(const void *ptr)
 
 static inline bool vex_soa_is_handle(u64 id)
 {
-    return (id & VEX_SOA_HANDLE_TAG) != 0u;
+    return (id & VEX_SOA_HANDLE_TAG) != 0u &&
+           (id & VEX_MEMORY_SUGAR_MASK) != VEX_MEMORY_SUGAR_VALUE;
 }
 
 static inline u64 vex_soa_make_handle_id(u32 colBase, u64 elemIndex)
@@ -3003,6 +3004,86 @@ bool vex_virtual_readback(u64 device, u64 gpuBuf, bytes byteOffset, void *dstDat
  * @param gpuBuf buffer handle returned by vex_virtual_alloc
  */
 fn vex_virtual_free(u64 device, u64 gpuBuf);
+
+/**
+ * One active call frame stored on the thread-local Vex trace stack.
+ *
+ * VexString file       - source file path
+ * VexString className  - enclosing class name
+ * VexString methodName - enclosing method name
+ * u32 line             - 1-based source line
+ * u32 col              - 1-based source column
+ */
+typedef struct VexTraceFrame {
+    VexString file;
+    VexString className;
+    VexString methodName;
+    u32       line;
+    u32       col;
+} VexTraceFrame;
+
+/**
+ * Pushes a structured Vex call frame onto the thread-local trace stack.
+ * @param file       source file path
+ * @param className  enclosing class name
+ * @param methodName enclosing method name
+ * @param line       1-based source line
+ * @param col        1-based source column
+ */
+fn vex_trace_push(VexString file, VexString className, VexString methodName, u32 line, u32 col);
+
+/**
+ * Updates the active top trace frame's source line and column.
+ * @param line 1-based source line
+ * @param col  1-based source column
+ */
+fn vex_trace_set_loc(u32 line, u32 col);
+
+/**
+ * Pops the top call frame from the thread-local trace stack.
+ */
+fn vex_trace_pop(void);
+
+/**
+ * Returns the number of active call frames on the thread-local trace stack.
+ * @return frame count (0..64)
+ */
+u32 vex_trace_depth(void);
+
+/**
+ * Returns the source file string for frame idx (0 = innermost/top frame).
+ * @param idx 0-based frame index from top of stack
+ * @return source file path string, or empty string if out of range
+ */
+VexString vex_trace_frame_file(u32 idx);
+
+/**
+ * Returns the class name string for frame idx (0 = innermost/top frame).
+ * @param idx 0-based frame index from top of stack
+ * @return class name string, or empty string if out of range
+ */
+VexString vex_trace_frame_class(u32 idx);
+
+/**
+ * Returns the method name string for frame idx (0 = innermost/top frame).
+ * @param idx 0-based frame index from top of stack
+ * @return method name string, or empty string if out of range
+ */
+VexString vex_trace_frame_method(u32 idx);
+
+/**
+ * Returns the 1-based source line for frame idx (0 = innermost/top frame).
+ * @param idx 0-based frame index from top of stack
+ * @return line number, or 0 if out of range
+ */
+u32 vex_trace_frame_line(u32 idx);
+
+/**
+ * Returns the 1-based source column for frame idx (0 = innermost/top frame).
+ * @param idx 0-based frame index from top of stack
+ * @return column number, or 0 if out of range
+ */
+u32 vex_trace_frame_col(u32 idx);
 
 #include "vex_relational.h"
 
