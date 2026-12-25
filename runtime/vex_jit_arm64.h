@@ -203,4 +203,16 @@ fn vex_jit_analyze_stack_slices_raw(const VexVmUnit *unit, const VexVmMethod *m,
  */
 i32 vex_jit_run_main(VexJitContext *ctx, VexVmThread *t, i32 argc, char **argv);
 
+/**
+ * Runs a named static entry method through the ARM64 JIT context.
+ * @param ctx        compiled JIT context
+ * @param t          VM thread state
+ * @param methodName exact method symbol name (nullptr defaults to "main")
+ * @param argc       application argument count
+ * @param argv       application argument vector
+ * @return exit code returned by the entry method
+ */
+i32 vex_jit_run_entry(VexJitContext *ctx, VexVmThread *t, const char *methodName,
+                      i32 argc, char **argv);
+
 #endif
