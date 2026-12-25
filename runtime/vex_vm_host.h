@@ -44,6 +44,23 @@ int32_t vex_vm_run_file_opts(const char *vexcPath, uint64_t enabledCaps,
                              int32_t argc, char **argv);
 
 /**
+ * Loads and executes a specific named static method from a .vexc file (used by `vexc test`).
+ * @param vexcPath       path to the entry .vexc file
+ * @param methodName     exact method symbol name to execute (e.g. "__vex_test_0")
+ * @param enabledCaps    host-granted VEX_CAP_* bitmask
+ * @param useJit         true to run under ARM64 JIT when supported
+ * @param extraVexcPaths optional array of extra .vexc files to pre-load
+ * @param extraCount     number of entries in extraVexcPaths
+ * @param searchDirs     optional array of directories searched for .vexc deps
+ * @param searchDirCount number of entries in searchDirs
+ * @return exit code returned by the method
+ */
+int32_t vex_vm_run_method_opts(const char *vexcPath, const char *methodName,
+                               uint64_t enabledCaps, bool useJit,
+                               const char *const *extraVexcPaths, uint32_t extraCount,
+                               const char *const *searchDirs, uint32_t searchDirCount);
+
+/**
  * Loads and executes a .vexc file with explicit Ed25519 signing and trust policy options.
  * @param vexcPath       path to the entry .vexc file
  * @param enabledCaps    host-granted VEX_CAP_* bitmask
