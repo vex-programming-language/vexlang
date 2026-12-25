@@ -1836,8 +1836,27 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                 return t;
             }
             return VexCheck_inferType(sc, (*e).as.unary.operand);
-        case VEX_EXPR_POSTFIX:
+        case VEX_EXPR_POSTFIX: {
+            if ((*e).as.postfix.op == VEX_TOK_QUESTION) {
+                const VexStr *gargs = nullptr;
+                bytes gcount = 0u;
+                if (VexCheck_resolveExprGenericArgs(sc, (*e).as.postfix.operand, &gargs, &gcount) &&
+                    gargs && gcount >= 1u) {
+                    VexStr inner = gargs[0];
+                    bool innerSlice = false;
+                    if (inner.len >= 2u && inner.data[inner.len - 2u] == '[' && inner.data[inner.len - 1u] == ']') {
+                        inner.len = inner.len - 2u;
+                        innerSlice = true;
+                    }
+                    t.name = inner;
+                    t.isSlice = innerSlice;
+                    t.isKnown = true;
+                    return t;
+                }
+                return t;
+            }
             return VexCheck_inferType(sc, (*e).as.postfix.operand);
+        }
         case VEX_EXPR_TERNARY: {
             VexInferredType tt = VexCheck_inferType(sc, (*e).as.ternary.thenExpr);
             if (tt.isKnown && !VexStr_equalsC(tt.name, "null")) {
@@ -2768,6 +2787,39 @@ bool VexCheck_coexistAccepts(readonly VexScope *sc, const VexStr *arms, bytes ar
     return false;
 }
 
+bool VexCheck_isTryType(VexStr ty)
+{
+    return VexStr_equalsC(ty, "try") || VexStr_equalsC(ty, "Try");
+}
+
+bool VexCheck_tryAccepts(readonly VexScope *sc, const VexStr *gargs, bytes gcount, VexInferredType src)
+{
+    if (!src.isKnown) {
+        return true;
+    }
+    if (!src.isSlice && VexCheck_isTryType(src.name)) {
+        return true;
+    }
+    if (gargs && gcount >= 1u) {
+        VexStr okBase = gargs[0];
+        bool okSlice = false;
+        if (okBase.len >= 2u && okBase.data[okBase.len - 2u] == '[' && okBase.data[okBase.len - 1u] == ']') {
+            okBase.len = okBase.len - 2u;
+            okSlice = true;
+        }
+        if (VexCheck_typesCompatible(sc, okBase, okSlice, src) ||
+            (!okSlice && !src.isSlice && VexCheck_isSubclassOf(sc, src.name, okBase))) {
+            return true;
+        }
+    }
+    VexStr errBase = VexStr_fromC("Error");
+    if (VexCheck_typesCompatible(sc, errBase, false, src) ||
+        (!src.isSlice && VexCheck_isSubclassOf(sc, src.name, errBase))) {
+        return true;
+    }
+    return false;
+}
+
 bool VexCheck_resolveExprGenericArgs(VexScope *sc, readonly VexExpr *e, const VexStr **outArgs, bytes *outCount)
 {
     if (outArgs) {
@@ -3005,6 +3057,9 @@ static u32 VexCheck_wrapperKind(VexStr name)
     if (VexStr_equalsC(name, "array") || VexStr_equalsC(name, "Array")) {
         return 14u;
     }
+    if (VexStr_equalsC(name, "try") || VexStr_equalsC(name, "Try")) {
+        return 15u;
+    }
     return 0u;
 }
 
@@ -3074,7 +3129,7 @@ static string VexCheck_wrapperPairReason(u32 outerKind, u32 innerKind)
         return nullptr;
     }
     if (outerKind == 2u) {
-        if (innerKind == 11u || innerKind == 12u || innerKind == 13u || innerKind == 14u) {
+        if (innerKind == 11u || innerKind == 12u || innerKind == 13u || innerKind == 14u || innerKind == 15u) {
             return nullptr;
         }
         return "transient<T> is scope-bound scratch memory and cannot own locks, async handles, or GPU/disk resources";
@@ -3099,60 +3154,66 @@ static string VexCheck_wrapperPairReason(u32 outerKind, u32 innerKind)
     }
     if (outerKind == 5u) {
         if (innerKind == 7u || innerKind == 11u || innerKind == 12u || innerKind == 13u ||
-            innerKind == 3u || innerKind == 4u || innerKind == 14u) {
+            innerKind == 15u || innerKind == 3u || innerKind == 4u || innerKind == 14u) {
             return nullptr;
         }
         return "sync<T> cannot wrap lock-free, reactive, or async wrappers";
     }
     if (outerKind == 6u) {
-        if (innerKind == 11u || innerKind == 12u || innerKind == 13u || innerKind == 14u) {
+        if (innerKind == 11u || innerKind == 12u || innerKind == 13u || innerKind == 14u || innerKind == 15u) {
             return nullptr;
         }
         return "mail<T> triple-buffers value snapshots and cannot wrap locks, async handles, or GPU/disk resources";
     }
     if (outerKind == 9u) {
-        if (innerKind == 11u || innerKind == 12u || innerKind == 13u || innerKind == 14u) {
+        if (innerKind == 11u || innerKind == 12u || innerKind == 13u || innerKind == 14u || innerKind == 15u) {
             return nullptr;
         }
         return "reactive<T> is already atomic with callbacks and cannot wrap other concurrent, async, or GPU/disk wrappers";
     }
     if (outerKind == 7u) {
-        if (innerKind == 11u || innerKind == 12u || innerKind == 13u ||
+        if (innerKind == 11u || innerKind == 12u || innerKind == 13u || innerKind == 15u ||
             innerKind == 3u || innerKind == 4u || innerKind == 14u) {
             return nullptr;
         }
         return "lazy<T> cannot wrap concurrent or async wrappers (use sync<lazy<T>> for thread-safe lazy init)";
     }
     if (outerKind == 10u) {
-        if (innerKind == 11u || innerKind == 12u || innerKind == 13u ||
+        if (innerKind == 11u || innerKind == 12u || innerKind == 13u || innerKind == 15u ||
             innerKind == 3u || innerKind == 4u || innerKind == 14u) {
             return nullptr;
         }
         return "future<T> cannot wrap concurrent wrappers; place concurrency outside or return a value";
     }
     if (outerKind == 11u) {
-        if (innerKind == 12u || innerKind == 13u || innerKind == 3u || innerKind == 4u || innerKind == 14u) {
+        if (innerKind == 12u || innerKind == 13u || innerKind == 15u || innerKind == 3u || innerKind == 4u || innerKind == 14u) {
             return nullptr;
         }
         return "maybe<T> cannot wrap concurrent or future wrappers (prefer future<maybe<T>> or sync<maybe<T>>)";
     }
     if (outerKind == 12u) {
-        if (innerKind == 13u || innerKind == 14u) {
+        if (innerKind == 13u || innerKind == 14u || innerKind == 15u) {
             return nullptr;
         }
         return "probable<T> carries confidence on values only (prefer maybe<probable<T>> or future<probable<T>>)";
     }
     if (outerKind == 13u) {
-        if (innerKind == 11u || innerKind == 12u || innerKind == 3u || innerKind == 4u || innerKind == 14u) {
+        if (innerKind == 11u || innerKind == 12u || innerKind == 15u || innerKind == 3u || innerKind == 4u || innerKind == 14u) {
             return nullptr;
         }
         return "coexist<T...> arms cannot be concurrent or future wrappers (prefer future<coexist<...>>)";
     }
     if (outerKind == 14u) {
-        if (innerKind == 14u || innerKind == 8u || innerKind == 11u || innerKind == 12u || innerKind == 13u) {
+        if (innerKind == 14u || innerKind == 8u || innerKind == 11u || innerKind == 12u || innerKind == 13u || innerKind == 15u) {
             return nullptr;
         }
         return "array<T> cannot hold OS, GPU, disk, lock, or async wrappers directly";
+    }
+    if (outerKind == 15u) {
+        if (innerKind == 11u || innerKind == 12u || innerKind == 13u || innerKind == 3u || innerKind == 4u || innerKind == 14u) {
+            return nullptr;
+        }
+        return "try<T> cannot wrap concurrent, async, or nested try<T> wrappers (prefer future<try<T>> or sync<try<T>>)";
     }
     return nullptr;
 }
@@ -3293,6 +3354,14 @@ fn VexCheck_checkGenericBounds(VexScope *sc, VexStr typeName, const VexStr *gene
             vex_err_generic_any_opaque_pointer_not_concrete((*sc).filename, (u32)(line), (u32)(col), VexStr_fromParts(typeName.data, (bytes)((i32) typeName.len)));
             (*sc).hadError = true;
             return;
+        }
+    }
+    if (VexCheck_isTryType(typeName)) {
+        if (genericArgCount != 1u) {
+            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)(line), (u32)(col),
+                    "%s:%u:%u: error: [WRAPPER-INVALID]: try<T> requires exactly 1 type argument (got %zu)\n",
+                    (*sc).filename, (u32)(line), (u32)(col), genericArgCount);
+            (*sc).hadError = true;
         }
     }
     if (VexCheck_isCoexistType(typeName)) {
