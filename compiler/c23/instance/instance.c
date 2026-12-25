@@ -326,6 +326,15 @@ readonly AnnotationRule ANNOTATION_TABLE[] = {
         0u,
         0u,
         ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK
+    },
+    {
+        "test",
+        "#test",
+        ANNOT_TEST,
+        ANNOT_TARGET_METHOD,
+        0u,
+        1u,
+        ANNOT_ROLE_PARSE | ANNOT_ROLE_CHECK | ANNOT_ROLE_EMIT
     }
 };
 
