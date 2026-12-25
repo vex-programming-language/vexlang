@@ -548,7 +548,8 @@ static bool VexDoctor_analyzeMethod(readonly VexOverseer *ov, readonly VexFile *
     for (bytes s = 0u; s < mc.slotCount; s++) {
         if (mc.slots[s].isParam || mc.slots[s].isSelfField) {
             inStates[cfg.entryBlock].live[s] = VEX_LIVENESS_ALIVE;
-            inStates[cfg.entryBlock].nullSt[s] = mc.slots[s].isMaybe ? VEX_NULL_MAYBE_NULL : VEX_NULL_NON_NULL;
+            inStates[cfg.entryBlock].nullSt[s] =
+                (mc.slots[s].isMaybe || mc.slots[s].isTry) ? VEX_NULL_MAYBE_NULL : VEX_NULL_NON_NULL;
             if (mc.slots[s].isInt) {
                 if (mc.slots[s].isNonZero) {
                     inStates[cfg.entryBlock].nonZero[s] = 1u;
