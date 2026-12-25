@@ -2930,3 +2930,144 @@ fn vex_paged_clear_cache(void)
         vex_paged_destroy_box(box);
     }
 }
+
+#define VEX_TRACE_STACK_MAX 64u
+
+static _Thread_local VexTraceFrame s_traceStack[VEX_TRACE_STACK_MAX];
+static _Thread_local u32 s_traceDepth = 0u;
+
+/**
+ * Pushes a structured call frame onto the thread-local trace stack.
+ * @param file       source file path
+ * @param className  enclosing class name
+ * @param methodName enclosing method name
+ * @param line       1-based source line
+ * @param col        1-based source column
+ */
+fn vex_trace_push(VexString file, VexString className, VexString methodName, u32 line, u32 col)
+{
+    if (s_traceDepth < VEX_TRACE_STACK_MAX) {
+        s_traceStack[s_traceDepth].file = file;
+        s_traceStack[s_traceDepth].className = className;
+        s_traceStack[s_traceDepth].methodName = methodName;
+        s_traceStack[s_traceDepth].line = line;
+        s_traceStack[s_traceDepth].col = col;
+    }
+    s_traceDepth = s_traceDepth + 1u;
+}
+
+/**
+ * Updates the active top trace frame's source line and column.
+ * @param line 1-based source line
+ * @param col  1-based source column
+ */
+fn vex_trace_set_loc(u32 line, u32 col)
+{
+    if (s_traceDepth > 0u && s_traceDepth <= VEX_TRACE_STACK_MAX) {
+        u32 top = s_traceDepth - 1u;
+        s_traceStack[top].line = line;
+        s_traceStack[top].col = col;
+    }
+}
+
+/**
+ * Pops the top call frame from the thread-local trace stack.
+ */
+fn vex_trace_pop(void)
+{
+    if (s_traceDepth > 0u) {
+        s_traceDepth = s_traceDepth - 1u;
+    }
+}
+
+/**
+ * Returns the number of captured frames currently available on the trace stack.
+ * @return frame count clamped to VEX_TRACE_STACK_MAX
+ */
+u32 vex_trace_depth(void)
+{
+    if (s_traceDepth > VEX_TRACE_STACK_MAX) {
+        return VEX_TRACE_STACK_MAX;
+    }
+    return s_traceDepth;
+}
+
+static const VexTraceFrame *vex_trace_get_top_down(u32 idx)
+{
+    u32 avail = vex_trace_depth();
+    if (idx >= avail) {
+        return nullptr;
+    }
+    u32 pos = avail - 1u - idx;
+    return &s_traceStack[pos];
+}
+
+/**
+ * Returns the source file string for frame idx (0 = innermost/top frame).
+ * @param idx 0-based frame index from top of stack
+ * @return source file string, or empty string if out of range
+ */
+VexString vex_trace_frame_file(u32 idx)
+{
+    const VexTraceFrame *f = vex_trace_get_top_down(idx);
+    if (!f) {
+        return vex_str_from_parts("", 0u);
+    }
+    return (*f).file;
+}
+
+/**
+ * Returns the class name string for frame idx (0 = innermost/top frame).
+ * @param idx 0-based frame index from top of stack
+ * @return class name string, or empty string if out of range
+ */
+VexString vex_trace_frame_class(u32 idx)
+{
+    const VexTraceFrame *f = vex_trace_get_top_down(idx);
+    if (!f) {
+        return vex_str_from_parts("", 0u);
+    }
+    return (*f).className;
+}
+
+/**
+ * Returns the method name string for frame idx (0 = innermost/top frame).
+ * @param idx 0-based frame index from top of stack
+ * @return method name string, or empty string if out of range
+ */
+VexString vex_trace_frame_method(u32 idx)
+{
+    const VexTraceFrame *f = vex_trace_get_top_down(idx);
+    if (!f) {
+        return vex_str_from_parts("", 0u);
+    }
+    return (*f).methodName;
+}
+
+/**
+ * Returns the 1-based source line for frame idx (0 = innermost/top frame).
+ * @param idx 0-based frame index from top of stack
+ * @return line number, or 0 if out of range
+ */
+u32 vex_trace_frame_line(u32 idx)
+{
+    const VexTraceFrame *f = vex_trace_get_top_down(idx);
+    if (!f) {
+        return 0u;
+    }
+    return (*f).line;
+}
+
+/**
+ * Returns the 1-based source column for frame idx (0 = innermost/top frame).
+ * @param idx 0-based frame index from top of stack
+ * @return column number, or 0 if out of range
+ */
+u32 vex_trace_frame_col(u32 idx)
+{
+    const VexTraceFrame *f = vex_trace_get_top_down(idx);
+    if (!f) {
+        return 0u;
+    }
+    return (*f).col;
+}
