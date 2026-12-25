@@ -1738,7 +1738,7 @@ i32 VexCli_run(int argc, char **argv)
     if (ok) {
         static readonly string preludeNames[] = {
             "Primitive", "AnnotationTarget", "AnnotationRetention", "AnnotationCategory", "Annotation", "Array", "Atomic", "Coexist", "Final", "Future",
-            "Lazy", "Mail", "Maybe", "Paged", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual",
+            "Lazy", "Mail", "Maybe", "Paged", "Probable", "Reactive", "Secure", "Sync", "Transient", "Try", "Virtual",
             "Vec2", "Vec3", "Vec4", "Mat2", "Mat3", "Mat4", "Rect",
         };
         bytes preludeCount = sizeof(preludeNames) / sizeof(preludeNames[0]);
@@ -1822,6 +1822,36 @@ i32 VexCli_run(int argc, char **argv)
                     }
                     files[fileCount] = files[parsedIdx].nestedClasses[nIdx];
                     fileCount = fileCount + 1u;
+                }
+            }
+            bool errorLoaded = false;
+            for (bytes k = 0u; k < fileCount; k++) {
+                if (VexStr_equalsC(files[k].className, "Error")) {
+                    errorLoaded = true;
+                    break;
+                }
+            }
+            if (!errorLoaded && ok) {
+                bytes eplen = dlen + 24u;
+                char *epath = (char*) VexCompilerArena_alloc(&arena, eplen);
+                snprintf(epath, eplen, "%s/../error/Error.vex", primDir);
+                if (VexCli_fileExists(epath)) {
+                    bytes esrcLen = 0u;
+                    char *esrc = VexCli_readFile(&arena, epath, &esrcLen);
+                    if (esrc) {
+                        VexTokenList etoks;
+                        if (vex_lex_all(&arena, esrc, esrcLen, epath, &etoks)) {
+                            if (fileCount == fileCap) {
+                                bytes next = fileCap > 0u ? fileCap * 2u : 32u;
+                                files = (VexFile*) VexCompilerArena_grow(
+                                    &arena, files, fileCap * sizeof(VexFile), next * sizeof(VexFile));
+                                fileCap = next;
+                            }
+                            if (vex_parse_file(&arena, &etoks, epath, esrc, &files[fileCount])) {
+                                fileCount = fileCount + 1u;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1945,7 +1975,7 @@ i32 VexCli_run(int argc, char **argv)
                 bool isMathPrim = VexStr_equalsC(cn, "Vec2") || VexStr_equalsC(cn, "Vec3") ||
                                   VexStr_equalsC(cn, "Vec4") || VexStr_equalsC(cn, "Mat2") ||
                                   VexStr_equalsC(cn, "Mat3") || VexStr_equalsC(cn, "Mat4") ||
-                                  VexStr_equalsC(cn, "Rect");
+                                  VexStr_equalsC(cn, "Rect") || VexStr_equalsC(cn, "Error");
                 if (!isMathPrim) {
                     continue;
                 }
