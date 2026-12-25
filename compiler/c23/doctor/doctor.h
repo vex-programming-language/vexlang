@@ -305,6 +305,11 @@ VexLiveness VexDoctor_joinLiveness(VexLiveness a, VexLiveness b);
 VexNullState VexDoctor_joinNull(VexNullState a, VexNullState b);
 fn VexDoctor_refineNullBranch(readonly VexDocMethodCtx *mc, VexDocState *st,
                                      readonly VexExpr *cond, bool isTrueBranch);
+readonly VexMethod *VexDoctor_resolveCallMethod(readonly VexOverseer *ov,
+                                                readonly VexFile *curFile,
+                                                readonly VexDocMethodCtx *mc,
+                                                readonly VexExpr *callExpr,
+                                                readonly VexFile **outCls);
 bytes VexDoctor_resolveLenTarget(readonly VexDocMethodCtx *mc, readonly VexExpr *e);
 bytes VexDoctor_resolveSliceSlot(readonly VexDocMethodCtx *mc, readonly VexExpr *e);
 bytes VexDoctor_strLitByteLen(VexStr raw);
