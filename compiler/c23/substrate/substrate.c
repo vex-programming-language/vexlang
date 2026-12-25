@@ -595,6 +595,9 @@ static fn substrate_evalStmts(SubstrateReport *rep, readonly VexOverseer *ov,
                     if ((*s).as.switchStmt.cases[c].isDefault) {
                         hasDefault = true;
                     }
+                    if ((*s).as.switchStmt.cases[c].guard) {
+                        substrate_evalExpr(rep, ov, curFile, (*s).as.switchStmt.cases[c].guard, out);
+                    }
                     SubstrateBounds cB;
                     memset(&cB, 0, sizeof(SubstrateBounds));
                     substrate_evalStmts(rep, ov, curFile, (*s).as.switchStmt.cases[c].body,
