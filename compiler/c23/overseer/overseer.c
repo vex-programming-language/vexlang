@@ -1412,6 +1412,9 @@ static fn VexOverseerReach_scanStmts(VexOverseerReach *rt, bytes curFi,
                     for (bytes vi = 0u; vi < (*s).as.switchStmt.cases[c].valueCount; vi++) {
                         VexOverseerReach_scanExpr(rt, curFi, (*s).as.switchStmt.cases[c].values[vi]);
                     }
+                    if ((*s).as.switchStmt.cases[c].guard) {
+                        VexOverseerReach_scanExpr(rt, curFi, (*s).as.switchStmt.cases[c].guard);
+                    }
                     VexOverseerReach_scanStmts(rt, curFi, (*s).as.switchStmt.cases[c].body,
                                                (*s).as.switchStmt.cases[c].bodyCount);
                 }
@@ -1482,7 +1485,8 @@ static fn VexOverseer_computeReachability(VexOverseer *ov)
     if (hasEntryMain) {
         for (bytes m = 0u; m < (*ov).files[0].methodCount; m++) {
             if (!(*ov).files[0].methods[m].hasSelf &&
-                VexStr_equalsC((*ov).files[0].methods[m].name, "main")) {
+                (VexStr_equalsC((*ov).files[0].methods[m].name, "main") ||
+                 (*ov).files[0].methods[m].isTest)) {
                 VexOverseerReach_mark(&rt, 0u, m);
             }
         }
@@ -2042,12 +2046,39 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
                                                      (*meth).returnGenericArgCount,
                                                      (*meth).line, &ok);
             }
-            if (!(*meth).isConstruct && !(*meth).isDeconstruct && !(*meth).isExtern && (*meth).name.len > 0u) {
+            if ((*meth).isTest) {
+                bool validTestSig = !(*meth).hasSelf && !(*meth).isAbstract && !(*meth).isIntrinsic &&
+                                    !(*meth).isExtern && VexStr_equalsC((*meth).name, "main") &&
+                                    VexStr_equalsC((*meth).returnType, "i32") && !(*meth).returnIsSlice &&
+                                    (*meth).paramCount == 0u;
+                if (!validTestSig) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32) (*meth).line, 1u,
+                                      "%s:%u:1: error [TEST]: #test method must be declared as 'i32 main()' with zero parameters\n",
+                                      (*f).filename, (u32) (*meth).line);
+                    ok = false;
+                }
+            } else if (!(*meth).hasSelf && !(*meth).isExtern && !(*meth).isIntrinsic &&
+                       !(*meth).isAbstract && VexStr_equalsC((*meth).name, "main")) {
+                bool validRet = VexStr_equalsC((*meth).returnType, "i32") && !(*meth).returnIsSlice;
+                bool validNoArgs = ((*meth).paramCount == 0u);
+                bool validVarArgs = ((*meth).paramCount == 1u &&
+                                     !(*meth).params[0].isSelf &&
+                                     VexStr_equalsC((*meth).params[0].typeName, "string") &&
+                                     (*meth).params[0].isVariadic &&
+                                     !(*meth).params[0].isSlice);
+                if (!validRet || (!validNoArgs && !validVarArgs)) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (u32) (*meth).line, 1u,
+                                      "%s:%u:1: error [MAIN]: entry point 'main' must be 'i32 main()' or 'i32 main(string... args)' (use 'string... args', not 'string[]')\n",
+                                      (*f).filename, (u32) (*meth).line);
+                    ok = false;
+                }
+            }
+            if (!(*meth).isConstruct && !(*meth).isDeconstruct && !(*meth).isExtern && !(*meth).isTest && (*meth).name.len > 0u) {
                 bytes sameNameCount = 0u;
                 for (bytes k = 0u; k < (*f).methodCount; k++) {
                     readonly VexMethod *other = &(*f).methods[k];
                     if (!(*other).isConstruct && !(*other).isDeconstruct && !(*other).isExtern &&
-                        VexStr_equals((*other).name, (*meth).name)) {
+                        !(*other).isTest && VexStr_equals((*other).name, (*meth).name)) {
                         sameNameCount = sameNameCount + 1u;
                     }
                 }
@@ -2070,20 +2101,39 @@ bool vex_overseer_run(VexOverseer *ov, VexCompilerArena *arena,
                 for (bytes k = m + 1u; k < (*f).methodCount; k++) {
                     readonly VexMethod *other = &(*f).methods[k];
                     if (!(*other).isConstruct && !(*other).isDeconstruct && !(*other).isExtern &&
-                        VexStr_equals((*other).name, (*meth).name) &&
+                        !(*other).isTest && VexStr_equals((*other).name, (*meth).name) &&
                         (*other).paramCount == (*meth).paramCount &&
                         (*other).isVariadic == (*meth).isVariadic) {
                         bool sameSig = true;
                         for (bytes p = 0u; p < (*meth).paramCount; p++) {
                             if (!VexStr_equals((*meth).params[p].typeName, (*other).params[p].typeName) ||
                                 !VexStr_equals((*meth).params[p].paramVariantName, (*other).params[p].paramVariantName) ||
-                                (*meth).params[p].isSlice != (*other).params[p].isSlice) {
+                                (*meth).params[p].isSlice != (*other).params[p].isSlice ||
+                                (*meth).params[p].genericArgCount != (*other).params[p].genericArgCount) {
                                 sameSig = false;
+                                break;
+                            }
+                            for (bytes g = 0u; g < (*meth).params[p].genericArgCount; g++) {
+                                if (!VexStr_equals((*meth).params[p].genericArgs[g], (*other).params[p].genericArgs[g])) {
+                                    sameSig = false;
+                                    break;
+                                }
+                            }
+                            if (!sameSig) {
                                 break;
                             }
                         }
                         bool sameRet = VexStr_equals((*meth).returnType, (*other).returnType) &&
-                                       (*meth).returnIsSlice == (*other).returnIsSlice;
+                                       (*meth).returnIsSlice == (*other).returnIsSlice &&
+                                       (*meth).returnGenericArgCount == (*other).returnGenericArgCount;
+                        if (sameRet) {
+                            for (bytes g = 0u; g < (*meth).returnGenericArgCount; g++) {
+                                if (!VexStr_equals((*meth).returnGenericArgs[g], (*other).returnGenericArgs[g])) {
+                                    sameRet = false;
+                                    break;
+                                }
+                            }
+                        }
                         if (sameSig && sameRet) {
                             vex_err_overload_duplicate_method_identical_parameter_signature((*f).filename, (u32)((*other).line), VexStr_fromParts((*f).className.data, (bytes)((i32) (*f).className.len)), VexStr_fromParts((*other).name.data, (bytes)((i32) (*other).name.len)));
                             ok = false;
