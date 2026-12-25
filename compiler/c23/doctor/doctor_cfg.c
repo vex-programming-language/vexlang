@@ -450,6 +450,8 @@ bytes VexDoctor_addSlot(VexDocMethodCtx *mc, VexStr name, VexStr typeName,
                          (VexStr_equalsC(typeName, "array") || VexStr_equalsC(typeName, "Array"));
     (*sl).isMaybe = !isSlice &&
                     (VexStr_equalsC(typeName, "maybe") || VexStr_equalsC(typeName, "Maybe"));
+    (*sl).isTry = !isSlice &&
+                  (VexStr_equalsC(typeName, "try") || VexStr_equalsC(typeName, "Try"));
     (*sl).isSync = !isSlice &&
                    (VexStr_equalsC(typeName, "sync") || VexStr_equalsC(typeName, "Sync"));
     (*sl).isSecure = !isSlice &&
