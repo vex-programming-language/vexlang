@@ -539,7 +539,8 @@ static VexExpr *VexParser_unaryImpl(VexParser *p)
             return c;
         }
         bool allowCast = t1.kind == VEX_TOK_IDENT && t2.kind == VEX_TOK_RPAREN && VexParser_isExprStart(t3.kind);
-        if (allowCast && (t3.kind == VEX_TOK_MINUS || t3.kind == VEX_TOK_PLUS_PLUS || t3.kind == VEX_TOK_MINUS_MINUS)) {
+        if (allowCast && (t3.kind == VEX_TOK_MINUS || t3.kind == VEX_TOK_PLUS_PLUS ||
+                          t3.kind == VEX_TOK_MINUS_MINUS || t3.kind == VEX_TOK_AMP)) {
             allowCast = VexParser_isPrimitiveTypeTok(VexParser_tokStr(t1));
         }
         if (allowCast) {
@@ -553,7 +554,7 @@ static VexExpr *VexParser_unaryImpl(VexParser *p)
         }
     }
     if (t.kind == VEX_TOK_MINUS || t.kind == VEX_TOK_BANG || t.kind == VEX_TOK_TILDE ||
-        t.kind == VEX_TOK_PLUS_PLUS || t.kind == VEX_TOK_MINUS_MINUS) {
+        t.kind == VEX_TOK_AMP || t.kind == VEX_TOK_PLUS_PLUS || t.kind == VEX_TOK_MINUS_MINUS) {
         (discard) VexParser_advance(p);
         VexExpr *u = VexParser_allocExpr(p, VEX_EXPR_UNARY, t);
         (*u).as.unary.op = t.kind;
