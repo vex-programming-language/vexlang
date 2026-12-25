@@ -4826,6 +4826,35 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                         offset = metaOff;
                         fsz = metaSz;
                     }
+                    if (vex_soa_is_handle(regs[a].handle.id)) {
+                        u32 colBase = vex_soa_handle_col_base(regs[a].handle.id);
+                        u64 elemIdx = vex_soa_handle_index(regs[a].handle.id);
+                        const VexSoaColDesc *col = vex_soa_find_col(regs[a].handle.ptr, colBase, offset);
+                        if (col && (*col).stride == 0u) {
+                            memset(&regs[dst], 0, sizeof(VexVmVal));
+                            regs[dst].handle.id = vex_soa_make_handle_id((*col).childColBase, elemIdx);
+                            regs[dst].handle.ptr = regs[a].handle.ptr;
+                        } else if (col) {
+                            void *cp = vex_soa_col_ptr(regs[a].handle.ptr, col, elemIdx);
+                            const char * dstTn = vex_vm_reg_type_name(unit, method, dst);
+                            if ((*col).stride == 4u && (vex_cstr_eq(dstTn, "f32") || vex_cstr_eq(dstTn, "float"))) {
+                                f32 fv = 0.0f;
+                                memcpy(&fv, cp, 4u);
+                                memset(&regs[dst], 0, sizeof(VexVmVal));
+                                regs[dst].f = (f64) fv;
+                            } else {
+                                bool isUnsigned = vex_cstr_eq(dstTn, "u8") || vex_cstr_eq(dstTn, "u16") ||
+                                                  vex_cstr_eq(dstTn, "u32") || vex_cstr_eq(dstTn, "u64") ||
+                                                  vex_cstr_eq(dstTn, "utf8") || vex_cstr_eq(dstTn, "bool") ||
+                                                  vex_cstr_eq(dstTn, "bit1") || vex_cstr_eq(dstTn, "bit2") ||
+                                                  vex_cstr_eq(dstTn, "bit4") || vex_cstr_eq(dstTn, "bit8") ||
+                                                  vex_cstr_eq(dstTn, "bit16") || vex_cstr_eq(dstTn, "bit32") ||
+                                                  vex_cstr_eq(dstTn, "rgba8");
+                                vex_vm_read_field(cp, 0u, (*col).stride, !isUnsigned, &regs[dst]);
+                            }
+                        }
+                        break;
+                    }
                     if (d == 1u && (fl & VEX_CIFLAG_PROVED_LIVE) == 0u) {
                         const char * locFile = (*t).sourceTag;
                         u32 locLine = pc + 1u;
@@ -4862,6 +4891,25 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                     if (imm == 0u && vex_vm_find_field_meta(unit, a, &metaOff, &metaSz)) {
                         offset = metaOff;
                         fsz = metaSz;
+                    }
+                    if (vex_soa_is_handle(regs[dst].handle.id)) {
+                        u32 colBase = vex_soa_handle_col_base(regs[dst].handle.id);
+                        u64 elemIdx = vex_soa_handle_index(regs[dst].handle.id);
+                        const VexSoaColDesc *col = vex_soa_find_col(regs[dst].handle.ptr, colBase, offset);
+                        if (col && (*col).stride == 0u) {
+                            vex_soa_copy_from_handle(regs[dst].handle.ptr, (*col).childColBase, elemIdx,
+                                                     regs[b].handle.id, regs[b].handle.ptr);
+                        } else if (col) {
+                            void *cp = vex_soa_col_ptr(regs[dst].handle.ptr, col, elemIdx);
+                            const char * srcTn = vex_vm_reg_type_name(unit, method, b);
+                            if ((*col).stride == 4u && (vex_cstr_eq(srcTn, "f32") || vex_cstr_eq(srcTn, "float"))) {
+                                f32 fv = (f32) regs[b].f;
+                                memcpy(cp, &fv, 4u);
+                            } else {
+                                vex_vm_write_field(cp, 0u, (*col).stride, &regs[b]);
+                            }
+                        }
+                        break;
                     }
                     if (d == 1u && (fl & VEX_CIFLAG_PROVED_LIVE) == 0u) {
                         const char * locFile = (*t).sourceTag;
@@ -4918,9 +4966,15 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                     const char * locFile = (*t).sourceTag;
                     u32 locLine = pc + 1u;
                     vex_vm_method_loc(unit, method, pc, (*t).sourceTag, &locFile, &locLine, nullptr);
-                    bytes elemSize = vex_vm_elem_size_for_reg(unit, method, dst, c);
                     bytes count = vex_checked_alloc_len(regs[b].i, locFile, locLine);
-                    void *ptr = vex_slice_alloc_raw((*t).arena, elemSize, count);
+                    void *ptr = nullptr;
+                    if (d == 1u) {
+                        const char *schema = vex_vm_name_str(unit, (u32) imm);
+                        ptr = vex_soa_alloc((*t).arena, count, schema);
+                    } else {
+                        bytes elemSize = vex_vm_elem_size_for_reg(unit, method, dst, c);
+                        ptr = vex_slice_alloc_raw((*t).arena, elemSize, count);
+                    }
                     regs[dst].slice.ptr = ptr;
                     regs[dst].slice.len = count;
                 }
@@ -4943,6 +4997,13 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                                         : (bytes) regs[b].i;
                         memset(&regs[dst], 0, sizeof(VexVmVal));
                         regs[dst].u = (u64) (u8) s[idx];
+                    } else if (vex_soa_is_slab(regs[a].slice.ptr)) {
+                        bytes idx = ((fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u)
+                                        ? vex_checked_idx(regs[b].i, regs[a].slice.len, locFile, locLine)
+                                        : (bytes) regs[b].i;
+                        memset(&regs[dst], 0, sizeof(VexVmVal));
+                        regs[dst].handle.id = vex_soa_make_handle_id(0u, (u64) idx);
+                        regs[dst].handle.ptr = regs[a].slice.ptr;
                     } else {
                         bytes elemSize = vex_vm_elem_size_for_reg(unit, method, a, c);
                         bytes idx = ((fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u)
@@ -4963,7 +5024,6 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
 
             case VEX_OP_INDEX_SET_VAL:
                 if (dst < regCount && a < regCount && b < regCount) {
-                    bytes elemSize = vex_vm_elem_size_for_reg(unit, method, dst, c);
                     const char * locFile = (*t).sourceTag;
                     u32 locLine = pc + 1u;
                     if ((fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u) {
@@ -4972,7 +5032,13 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                     bytes idx = ((fl & VEX_CIFLAG_PROVED_BOUNDS) == 0u)
                                     ? vex_checked_idx(regs[a].i, regs[dst].slice.len, locFile, locLine)
                                     : (bytes) regs[a].i;
-                    vex_vm_write_elem(regs[dst].slice.ptr, idx, elemSize, &regs[b]);
+                    if (vex_soa_is_slab(regs[dst].slice.ptr)) {
+                        vex_soa_copy_from_handle(regs[dst].slice.ptr, 0u, (u64) idx,
+                                                 regs[b].handle.id, regs[b].handle.ptr);
+                    } else {
+                        bytes elemSize = vex_vm_elem_size_for_reg(unit, method, dst, c);
+                        vex_vm_write_elem(regs[dst].slice.ptr, idx, elemSize, &regs[b]);
+                    }
                 }
                 break;
 
@@ -5155,7 +5221,8 @@ bool vex_vm_call_method(VexVmThread *t, const VexVmMethod *method,
                 VexVmUnit *targetUnit = (*t).unit;
                 const VexVmMethod *callee = nullptr;
                 if (d >= 1u && callArgCount >= 1u && objName && objName[0] != '\0' &&
-                    !vex_cstr_eq(methName, "construct") && callArgs[0].handle.ptr != nullptr) {
+                    !vex_cstr_eq(methName, "construct") && callArgs[0].handle.ptr != nullptr &&
+                    !vex_soa_is_handle(callArgs[0].handle.id)) {
                     u16 rtag = (u16) (callArgs[0].handle.id & 0xFFFFu);
                     VexVmUnit *dynUnit = vex_vm_find_unit_by_tag(t, rtag, objName);
                     for (u32 hop = 0u; dynUnit && hop < 16u && !callee; hop++) {
