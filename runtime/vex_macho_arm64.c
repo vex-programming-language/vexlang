@@ -1073,7 +1073,7 @@ static u64 vex_m_coexist_type_tag(const char *name)
             h = h * 1099511628211ULL;
         }
     }
-    return h | 1ULL;
+    return (h & 0x7FFFFFFFFFFFFFFFULL) | 1ULL;
 }
 
 static u32 vex_m_intern_bytes(VexMachoCtx *mc, const char * s, u32 slen)
@@ -2408,6 +2408,285 @@ static fn vex_m_emit_stubs(VexMachoCtx *mc, VexArm64Buf *b)
         vex_a64_ldp_post(b, 29u, 30u, 31u, 64);
         vex_a64_ret(b);
     }
+
+    (*mc).stubs.soaAllocOff = vex_a64_pos(b);
+    {
+        vex_a64_stp_pre(b, 29u, 30u, 31u, -64);
+        vex_a64_mov_sp(b, 29u, 31u);
+        vex_a64_stp_off(b, 19u, 20u, 31u, 16);
+        vex_a64_stp_off(b, 21u, 22u, 31u, 32);
+        vex_a64_stp_off(b, 23u, 24u, 31u, 48);
+        vex_a64_mov_reg(b, 19u, 0u);
+        vex_a64_mov_reg(b, 20u, 1u);
+        u32 zCountBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 19u, 0);
+        vex_a64_ldr_x(b, 21u, 20u, 0u);
+        u32 zColBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 21u, 0);
+        vex_a64_movz(b, 9u, 24u, 0u);
+        vex_a64_mul(b, 22u, 21u, 9u);
+        vex_a64_add_imm(b, 22u, 22u, 63u);
+        vex_a64_mov_imm64(b, 10u, ~(u64) 31u);
+        vex_a64_and_reg(b, 22u, 22u, 10u);
+        vex_a64_mov_reg(b, 24u, 22u);
+        vex_a64_movz(b, 9u, 0u, 0u);
+        vex_a64_add_imm(b, 11u, 20u, 8u);
+        u32 p1Loop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 9u, 21u);
+        u32 p1Done = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_ldr_w(b, 12u, 11u, 8u);
+        u32 p1Skip = vex_a64_pos(b);
+        vex_a64_cbz(b, 12u, 0);
+        vex_a64_mul(b, 13u, 19u, 12u);
+        vex_a64_add_reg(b, 22u, 22u, 13u);
+        vex_a64_add_imm(b, 22u, 22u, 31u);
+        vex_a64_and_reg(b, 22u, 22u, 10u);
+        vex_a64_patch_cbz(b, p1Skip, vex_a64_pos(b));
+        vex_a64_add_imm(b, 11u, 11u, 24u);
+        vex_a64_add_imm(b, 9u, 9u, 1u);
+        vex_a64_b(b, (i32) p1Loop - (i32) vex_a64_pos(b));
+        vex_a64_patch_bcond(b, p1Done, vex_a64_pos(b));
+        vex_a64_mov_reg(b, 0u, 22u);
+        vex_m_emit_bl_stub(mc, b, 2u);
+        vex_a64_mov_reg(b, 23u, 0u);
+        u32 nullSlabBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 23u, 0);
+        vex_a64_mov_imm64(b, 9u, VEX_SOA_MAGIC);
+        vex_a64_str_x(b, 9u, 23u, 0u);
+        vex_a64_str_x(b, 19u, 23u, 8u);
+        vex_a64_str_x(b, 21u, 23u, 16u);
+        vex_a64_str_x(b, 22u, 23u, 24u);
+        vex_a64_mov_imm64(b, 10u, ~(u64) 31u);
+        vex_a64_movz(b, 9u, 0u, 0u);
+        vex_a64_add_imm(b, 11u, 20u, 8u);
+        vex_a64_add_imm(b, 12u, 23u, 32u);
+        u32 p2Loop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 9u, 21u);
+        u32 p2Done = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_ldr_x(b, 13u, 11u, 0u);
+        vex_a64_str_x(b, 13u, 12u, 0u);
+        vex_a64_ldr_x(b, 13u, 11u, 8u);
+        vex_a64_str_x(b, 13u, 12u, 8u);
+        vex_a64_ldr_w(b, 14u, 11u, 8u);
+        u32 p2Zero = vex_a64_pos(b);
+        vex_a64_cbz(b, 14u, 0);
+        vex_a64_str_x(b, 24u, 12u, 16u);
+        vex_a64_mul(b, 15u, 19u, 14u);
+        vex_a64_add_reg(b, 24u, 24u, 15u);
+        vex_a64_add_imm(b, 24u, 24u, 31u);
+        vex_a64_and_reg(b, 24u, 24u, 10u);
+        u32 p2NextBr = vex_a64_pos(b);
+        vex_a64_b(b, 0);
+        vex_a64_patch_cbz(b, p2Zero, vex_a64_pos(b));
+        vex_a64_str_x(b, 31u, 12u, 16u);
+        vex_a64_patch_b(b, p2NextBr, vex_a64_pos(b));
+        vex_a64_add_imm(b, 11u, 11u, 24u);
+        vex_a64_add_imm(b, 12u, 12u, 24u);
+        vex_a64_add_imm(b, 9u, 9u, 1u);
+        vex_a64_b(b, (i32) p2Loop - (i32) vex_a64_pos(b));
+        vex_a64_patch_bcond(b, p2Done, vex_a64_pos(b));
+        vex_a64_mov_reg(b, 0u, 23u);
+        u32 allocExitBr = vex_a64_pos(b);
+        vex_a64_b(b, 0);
+        vex_a64_patch_cbz(b, zCountBr, vex_a64_pos(b));
+        vex_a64_patch_cbz(b, zColBr, vex_a64_pos(b));
+        vex_a64_patch_cbz(b, nullSlabBr, vex_a64_pos(b));
+        vex_a64_movz(b, 0u, 0u, 0u);
+        vex_a64_patch_b(b, allocExitBr, vex_a64_pos(b));
+        vex_a64_ldp_off(b, 19u, 20u, 31u, 16);
+        vex_a64_ldp_off(b, 21u, 22u, 31u, 32);
+        vex_a64_ldp_off(b, 23u, 24u, 31u, 48);
+        vex_a64_ldp_post(b, 29u, 30u, 31u, 64);
+        vex_a64_ret(b);
+    }
+
+    (*mc).stubs.soaFindColOff = vex_a64_pos(b);
+    {
+        u32 nullBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 0u, 0);
+        vex_a64_ldr_x(b, 9u, 0u, 0u);
+        vex_a64_mov_imm64(b, 10u, VEX_SOA_MAGIC);
+        vex_a64_cmp_reg(b, 9u, 10u);
+        u32 badMagicBr = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_NE, 0);
+        vex_a64_lsr_imm(b, 9u, 1u, 48u);
+        vex_a64_movz(b, 10u, 0x7FFFu, 0u);
+        vex_a64_and_reg(b, 9u, 9u, 10u);
+        vex_a64_mov_imm64(b, 10u, 0x0000FFFFFFFFFFFFULL);
+        vex_a64_and_reg(b, 10u, 1u, 10u);
+        vex_a64_ldr_x(b, 11u, 0u, 16u);
+        vex_a64_add_imm(b, 12u, 0u, 32u);
+        vex_a64_movz(b, 13u, 0u, 0u);
+        u32 fLoop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 13u, 11u);
+        u32 fMiss = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_ldr_w(b, 14u, 12u, 0u);
+        vex_a64_cmp_reg(b, 14u, 9u);
+        u32 fNext1 = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_NE, 0);
+        vex_a64_ldr_w(b, 14u, 12u, 4u);
+        vex_a64_cmp_reg(b, 14u, 2u);
+        u32 fNext2 = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_NE, 0);
+        vex_a64_ldr_w(b, 1u, 12u, 8u);
+        u32 leafBr = vex_a64_pos(b);
+        vex_a64_cbnz(b, 1u, 0);
+        vex_a64_ldr_w(b, 2u, 12u, 12u);
+        vex_a64_mov_imm64(b, 14u, VEX_SOA_HANDLE_TAG);
+        vex_a64_lsl_imm(b, 15u, 2u, 48u);
+        vex_a64_orr_reg(b, 0u, 14u, 15u);
+        vex_a64_orr_reg(b, 0u, 0u, 10u);
+        vex_a64_ret(b);
+        vex_a64_patch_cbz(b, leafBr, vex_a64_pos(b));
+        vex_a64_ldr_x(b, 14u, 12u, 16u);
+        vex_a64_mul(b, 15u, 10u, 1u);
+        vex_a64_add_reg(b, 14u, 14u, 15u);
+        vex_a64_add_reg(b, 0u, 0u, 14u);
+        vex_a64_movz(b, 2u, 0u, 0u);
+        vex_a64_ret(b);
+        u32 fNextLbl = vex_a64_pos(b);
+        vex_a64_patch_bcond(b, fNext1, fNextLbl);
+        vex_a64_patch_bcond(b, fNext2, fNextLbl);
+        vex_a64_add_imm(b, 12u, 12u, 24u);
+        vex_a64_add_imm(b, 13u, 13u, 1u);
+        vex_a64_b(b, (i32) fLoop - (i32) vex_a64_pos(b));
+        u32 missLbl = vex_a64_pos(b);
+        vex_a64_patch_cbz(b, nullBr, missLbl);
+        vex_a64_patch_bcond(b, badMagicBr, missLbl);
+        vex_a64_patch_bcond(b, fMiss, missLbl);
+        vex_a64_movz(b, 0u, 0u, 0u);
+        vex_a64_movz(b, 1u, 0u, 0u);
+        vex_a64_movz(b, 2u, 0u, 0u);
+        vex_a64_ret(b);
+    }
+
+    (*mc).stubs.soaCopyOff = vex_a64_pos(b);
+    {
+        vex_a64_stp_pre(b, 29u, 30u, 31u, -80);
+        vex_a64_mov_sp(b, 29u, 31u);
+        vex_a64_stp_off(b, 19u, 20u, 31u, 16);
+        vex_a64_stp_off(b, 21u, 22u, 31u, 32);
+        vex_a64_stp_off(b, 23u, 24u, 31u, 48);
+        vex_a64_stp_off(b, 25u, 26u, 31u, 64);
+        vex_a64_mov_reg(b, 19u, 0u);
+        vex_a64_mov_reg(b, 20u, 1u);
+        vex_a64_mov_reg(b, 21u, 2u);
+        vex_a64_mov_reg(b, 22u, 3u);
+        vex_a64_mov_reg(b, 23u, 4u);
+        u32 nDstBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 19u, 0);
+        u32 nSrcBr = vex_a64_pos(b);
+        vex_a64_cbz(b, 23u, 0);
+        vex_a64_ldr_x(b, 9u, 19u, 0u);
+        vex_a64_mov_imm64(b, 10u, VEX_SOA_MAGIC);
+        vex_a64_cmp_reg(b, 9u, 10u);
+        u32 badMagicBr = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_NE, 0);
+        vex_a64_ldr_x(b, 24u, 19u, 16u);
+        vex_a64_movz(b, 25u, 0u, 0u);
+        vex_a64_add_imm(b, 26u, 19u, 32u);
+        u32 cLoop = vex_a64_pos(b);
+        vex_a64_cmp_reg(b, 25u, 24u);
+        u32 cDone = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_HS, 0);
+        vex_a64_ldr_w(b, 9u, 26u, 0u);
+        vex_a64_cmp_reg(b, 9u, 20u);
+        u32 cSkipOwner = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_NE, 0);
+        vex_a64_ldr_w(b, 10u, 26u, 8u);
+        u32 cLeafBr = vex_a64_pos(b);
+        vex_a64_cbnz(b, 10u, 0);
+        vex_a64_cmp_imm(b, 22u, 0u);
+        u32 nestedBoxedBr = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_GE, 0);
+        vex_a64_mov_reg(b, 0u, 23u);
+        vex_a64_mov_reg(b, 1u, 22u);
+        vex_a64_ldr_w(b, 2u, 26u, 4u);
+        vex_m_emit_bl_stub(mc, b, 25u);
+        u32 nestedSoaMiss1 = vex_a64_pos(b);
+        vex_a64_cbz(b, 0u, 0);
+        u32 nestedSoaMiss2 = vex_a64_pos(b);
+        vex_a64_cbnz(b, 1u, 0);
+        vex_a64_mov_reg(b, 3u, 0u);
+        vex_a64_mov_reg(b, 0u, 19u);
+        vex_a64_ldr_w(b, 1u, 26u, 12u);
+        vex_a64_mov_reg(b, 2u, 21u);
+        vex_a64_mov_reg(b, 4u, 23u);
+        vex_m_emit_bl_stub(mc, b, 26u);
+        u32 nestedSoaDone = vex_a64_pos(b);
+        vex_a64_b(b, 0);
+        vex_a64_patch_bcond(b, nestedBoxedBr, vex_a64_pos(b));
+        vex_a64_ldr_w(b, 11u, 26u, 4u);
+        vex_a64_add_reg(b, 12u, 23u, 11u);
+        vex_a64_ldr_x(b, 3u, 12u, 0u);
+        vex_a64_ldr_x(b, 4u, 12u, 8u);
+        u32 nestedBoxNull = vex_a64_pos(b);
+        vex_a64_cbz(b, 4u, 0);
+        vex_a64_mov_reg(b, 0u, 19u);
+        vex_a64_ldr_w(b, 1u, 26u, 12u);
+        vex_a64_mov_reg(b, 2u, 21u);
+        vex_m_emit_bl_stub(mc, b, 26u);
+        u32 nestedBoxDone = vex_a64_pos(b);
+        vex_a64_b(b, 0);
+        vex_a64_patch_cbz(b, cLeafBr, vex_a64_pos(b));
+        vex_a64_cmp_imm(b, 22u, 0u);
+        u32 leafBoxedBr = vex_a64_pos(b);
+        vex_a64_b_cond(b, VEX_A64_GE, 0);
+        vex_a64_mov_reg(b, 0u, 23u);
+        vex_a64_mov_reg(b, 1u, 22u);
+        vex_a64_ldr_w(b, 2u, 26u, 4u);
+        vex_m_emit_bl_stub(mc, b, 25u);
+        u32 leafSoaMiss1 = vex_a64_pos(b);
+        vex_a64_cbz(b, 0u, 0);
+        u32 leafSoaMiss2 = vex_a64_pos(b);
+        vex_a64_cbz(b, 1u, 0);
+        vex_a64_mov_reg(b, 14u, 0u);
+        vex_a64_ldr_w(b, 10u, 26u, 8u);
+        u32 leafHaveSrc = vex_a64_pos(b);
+        vex_a64_b(b, 0);
+        vex_a64_patch_bcond(b, leafBoxedBr, vex_a64_pos(b));
+        vex_a64_ldr_w(b, 11u, 26u, 4u);
+        vex_a64_add_reg(b, 14u, 23u, 11u);
+        vex_a64_patch_b(b, leafHaveSrc, vex_a64_pos(b));
+        vex_a64_ldr_x(b, 12u, 26u, 16u);
+        vex_a64_mul(b, 13u, 21u, 10u);
+        vex_a64_add_reg(b, 12u, 12u, 13u);
+        vex_a64_add_reg(b, 13u, 19u, 12u);
+        vex_a64_mov_reg(b, 15u, 10u);
+        u32 cpLoop = vex_a64_pos(b);
+        vex_a64_ldrb(b, 9u, 14u, 0u);
+        vex_a64_strb(b, 9u, 13u, 0u);
+        vex_a64_add_imm(b, 14u, 14u, 1u);
+        vex_a64_add_imm(b, 13u, 13u, 1u);
+        vex_a64_sub_imm(b, 15u, 15u, 1u);
+        vex_a64_cbnz(b, 15u, (i32) cpLoop - (i32) vex_a64_pos(b));
+        u32 cNextLbl = vex_a64_pos(b);
+        vex_a64_patch_bcond(b, cSkipOwner, cNextLbl);
+        vex_a64_patch_cbz(b, nestedSoaMiss1, cNextLbl);
+        vex_a64_patch_cbz(b, nestedSoaMiss2, cNextLbl);
+        vex_a64_patch_b(b, nestedSoaDone, cNextLbl);
+        vex_a64_patch_cbz(b, nestedBoxNull, cNextLbl);
+        vex_a64_patch_b(b, nestedBoxDone, cNextLbl);
+        vex_a64_patch_cbz(b, leafSoaMiss1, cNextLbl);
+        vex_a64_patch_cbz(b, leafSoaMiss2, cNextLbl);
+        vex_a64_add_imm(b, 26u, 26u, 24u);
+        vex_a64_add_imm(b, 25u, 25u, 1u);
+        vex_a64_b(b, (i32) cLoop - (i32) vex_a64_pos(b));
+        u32 cDoneLbl = vex_a64_pos(b);
+        vex_a64_patch_cbz(b, nDstBr, cDoneLbl);
+        vex_a64_patch_cbz(b, nSrcBr, cDoneLbl);
+        vex_a64_patch_bcond(b, badMagicBr, cDoneLbl);
+        vex_a64_patch_bcond(b, cDone, cDoneLbl);
+        vex_a64_ldp_off(b, 19u, 20u, 31u, 16);
+        vex_a64_ldp_off(b, 21u, 22u, 31u, 32);
+        vex_a64_ldp_off(b, 23u, 24u, 31u, 48);
+        vex_a64_ldp_off(b, 25u, 26u, 31u, 64);
+        vex_a64_ldp_post(b, 29u, 30u, 31u, 80);
+        vex_a64_ret(b);
+    }
 }
 
 static fn vex_m_emit_paged_ensure(VexMachoCtx *mc, VexArm64Buf *b)
@@ -3553,7 +3832,8 @@ static bool vex_m_instr_calls(const VexVmUnit *u, const VexVmMethod *m, const Ve
         op == VEX_OP_CALL_CLASS_VAL || op == VEX_OP_CALL_BUILTIN_VAL ||
         op == VEX_OP_CALL_EXTERN_VAL || op == VEX_OP_CALL_INDIRECT_VAL ||
         op == VEX_OP_CALL_CAP_VAL || op == VEX_OP_GPU_FROM_DISCRETE_VAL ||
-        op == VEX_OP_TRAP_VAL) {
+        op == VEX_OP_TRAP_VAL || op == VEX_OP_GET_FIELD_VAL ||
+        op == VEX_OP_SET_FIELD_VAL || op == VEX_OP_INDEX_SET_VAL) {
         return true;
     }
     if (op == VEX_OP_DIV_VAL &&
@@ -5995,7 +6275,70 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
 
             case VEX_OP_ALLOC_SLICE_VAL:
                 if (dst < rc && bOp < rc) {
-                    if (st.stackSlice[dst]) {
+                    if (d == 1u) {
+                        const char *schema = vex_m_name(unit, (u32) imm);
+                        VexSoaColDesc cols[256];
+                        u64 colCount = 0u;
+                        const char *sp = schema ? schema : "";
+                        while (*sp != '\0' && colCount < 256u) {
+                            u32 owner = 0u;
+                            u32 off = 0u;
+                            u32 stride = 0u;
+                            u32 child = 0u;
+                            while (*sp >= '0' && *sp <= '9') {
+                                owner = owner * 10u + (u32) (*sp - '0');
+                                sp = sp + 1;
+                            }
+                            if (*sp == ':') {
+                                sp = sp + 1;
+                            }
+                            while (*sp >= '0' && *sp <= '9') {
+                                off = off * 10u + (u32) (*sp - '0');
+                                sp = sp + 1;
+                            }
+                            if (*sp == ':') {
+                                sp = sp + 1;
+                            }
+                            while (*sp >= '0' && *sp <= '9') {
+                                stride = stride * 10u + (u32) (*sp - '0');
+                                sp = sp + 1;
+                            }
+                            if (*sp == ':') {
+                                sp = sp + 1;
+                            }
+                            while (*sp >= '0' && *sp <= '9') {
+                                child = child * 10u + (u32) (*sp - '0');
+                                sp = sp + 1;
+                            }
+                            if (*sp == ';') {
+                                sp = sp + 1;
+                            }
+                            cols[colCount].ownerColBase = owner;
+                            cols[colCount].fieldOffset = off;
+                            cols[colCount].stride = stride;
+                            cols[colCount].childColBase = child;
+                            cols[colCount].byteOffset = 0u;
+                            colCount = colCount + 1u;
+                        }
+                        u32 blobBytes = (u32) (8u + (bytes) colCount * sizeof(VexSoaColDesc));
+                        u8 *blob = (u8 *) malloc(blobBytes);
+                        if (blob) {
+                            memcpy(blob, &colCount, 8u);
+                            memcpy(blob + 8u, cols, (bytes) colCount * sizeof(VexSoaColDesc));
+                        }
+                        u32 blobStrIdx = vex_m_intern_bytes(mc, (const char *) (blob ? blob : (const u8 *) ""), blob ? blobBytes : 0u);
+                        vex_m_load_vreg_into(b, &st, bOp, 0u);
+                        vex_a64_cmp_imm(b, 0u, 0u);
+                        u32 lenOkBr = vex_a64_pos(b);
+                        vex_a64_b_cond(b, VEX_A64_GE, 0);
+                        vex_m_emit_bl_stub(mc, b, 10u);
+                        vex_a64_patch_bcond(b, lenOkBr, vex_a64_pos(b));
+                        vex_m_emit_adrp_str(mc, b, 1u, blobStrIdx);
+                        vex_m_emit_bl_stub(mc, b, 24u);
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                        vex_m_load_vreg_into(b, &st, bOp, 9u);
+                        vex_m_store_sv(b, &st, st.vregToSvHi[dst], 9u);
+                    } else if (st.stackSlice[dst]) {
                         u32 sOff = st.stackSliceOff[dst];
                         if (sOff <= 4095u) {
                             vex_a64_add_imm(b, 16u, 31u, sOff);
@@ -6325,6 +6668,20 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                             vex_a64_patch_bcond(b, okBr, vex_a64_pos(b));
                         }
                         if (esz == 16u) {
+                            vex_a64_ldr_x(b, 16u, base, 0u);
+                            vex_a64_mov_imm64(b, 17u, VEX_SOA_MAGIC);
+                            vex_a64_cmp_reg(b, 16u, 17u);
+                            u32 notSoaBr = vex_a64_pos(b);
+                            vex_a64_b_cond(b, VEX_A64_NE, 0);
+                            vex_a64_mov_imm64(b, 16u, VEX_SOA_HANDLE_TAG);
+                            vex_a64_orr_reg(b, 9u, 16u, idxR);
+                            vex_m_store_sv(b, &st, st.vregToSvLo[dst], 9u);
+                            if (st.vregToSvHi[dst] != 0xFFFFFFFFu) {
+                                vex_m_store_sv(b, &st, st.vregToSvHi[dst], base);
+                            }
+                            u32 soaDoneBr = vex_a64_pos(b);
+                            vex_a64_b(b, 0);
+                            vex_a64_patch_bcond(b, notSoaBr, vex_a64_pos(b));
                             vex_a64_lsl_imm(b, 16u, idxR, 4u);
                             vex_a64_add_reg(b, 16u, base, 16u);
                             vex_a64_ldr_x(b, 9u, 16u, 0u);
@@ -6333,6 +6690,7 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                             if (st.vregToSvHi[dst] != 0xFFFFFFFFu) {
                                 vex_m_store_sv(b, &st, st.vregToSvHi[dst], 10u);
                             }
+                            vex_a64_patch_b(b, soaDoneBr, vex_a64_pos(b));
                         } else {
                             u32 dr = vex_m_dst_sv(&st, st.vregToSvLo[dst], 9u);
                             if (esz == 1u) {
@@ -6394,6 +6752,30 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         vex_a64_patch_bcond(b, okBr, vex_a64_pos(b));
                     }
                     if (esz == 16u) {
+                        vex_a64_ldr_x(b, 16u, base, 0u);
+                        vex_a64_mov_imm64(b, 17u, VEX_SOA_MAGIC);
+                        vex_a64_cmp_reg(b, 16u, 17u);
+                        u32 notSoaBr = vex_a64_pos(b);
+                        vex_a64_b_cond(b, VEX_A64_NE, 0);
+                        vex_a64_mov_reg(b, 0u, base);
+                        vex_a64_movz(b, 1u, 0u, 0u);
+                        vex_a64_mov_reg(b, 2u, idxR);
+                        u32 srcLo = vex_m_load_sv(b, &st, st.vregToSvLo[bOp], 3u);
+                        if (srcLo != 3u) {
+                            vex_a64_mov_reg(b, 3u, srcLo);
+                        }
+                        if (st.vregToSvHi[bOp] != 0xFFFFFFFFu) {
+                            u32 srcHi = vex_m_load_sv(b, &st, st.vregToSvHi[bOp], 4u);
+                            if (srcHi != 4u) {
+                                vex_a64_mov_reg(b, 4u, srcHi);
+                            }
+                        } else {
+                            vex_a64_movz(b, 4u, 0u, 0u);
+                        }
+                        vex_m_emit_bl_stub(mc, b, 26u);
+                        u32 soaDoneBr = vex_a64_pos(b);
+                        vex_a64_b(b, 0);
+                        vex_a64_patch_bcond(b, notSoaBr, vex_a64_pos(b));
                         vex_a64_lsl_imm(b, 16u, idxR, 4u);
                         vex_a64_add_reg(b, 16u, base, 16u);
                         u32 loR = vex_m_load_sv(b, &st, st.vregToSvLo[bOp], 9u);
@@ -6404,6 +6786,7 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         } else {
                             vex_a64_str_x(b, 31u, 16u, 8u);
                         }
+                        vex_a64_patch_b(b, soaDoneBr, vex_a64_pos(b));
                     } else {
                         u32 valR = vex_m_load_vreg(b, &st, bOp, 16u);
                         if (esz == 1u) {
@@ -6570,12 +6953,56 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         offset = mo;
                         fsz = ms;
                     }
-                    u32 base = vex_m_load_sv(b, &st, st.vregToSvHi[a], 16u);
-                    if (offset > 0u) {
-                        vex_a64_mov_imm64(b, 17u, (u64) offset);
-                        vex_a64_add_reg(b, 16u, base, 17u);
-                        base = 16u;
+                    u32 soaNestedDoneBr = 0u;
+                    bool hasSoaCheck = (vLanes < 2u && st.vregToSvHi[a] != 0xFFFFFFFFu);
+                    if (hasSoaCheck) {
+                        u32 hidR = vex_m_load_sv(b, &st, st.vregToSvLo[a], 9u);
+                        vex_a64_cmp_imm(b, hidR, 0u);
+                        u32 notSoaGetBr = vex_a64_pos(b);
+                        vex_a64_b_cond(b, VEX_A64_GE, 0);
+                        u32 slabR = vex_m_load_sv(b, &st, st.vregToSvHi[a], 0u);
+                        if (slabR != 0u) {
+                            vex_a64_mov_reg(b, 0u, slabR);
+                        }
+                        if (hidR != 1u) {
+                            vex_a64_mov_reg(b, 1u, hidR);
+                        }
+                        vex_a64_mov_imm64(b, 2u, (u64) offset);
+                        vex_m_emit_bl_stub(mc, b, 25u);
+                        u32 soaLeafGetBr = vex_a64_pos(b);
+                        vex_a64_cbnz(b, 1u, 0);
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                        if (st.vregToSvHi[dst] != 0xFFFFFFFFu) {
+                            u32 sPtrR = vex_m_load_sv(b, &st, st.vregToSvHi[a], 10u);
+                            vex_m_store_sv(b, &st, st.vregToSvHi[dst], sPtrR);
+                        }
+                        soaNestedDoneBr = vex_a64_pos(b);
+                        vex_a64_b(b, 0);
+                        vex_a64_patch_cbz(b, soaLeafGetBr, vex_a64_pos(b));
+                        vex_a64_mov_reg(b, 16u, 0u);
+                        u32 soaHaveBaseBr = vex_a64_pos(b);
+                        vex_a64_b(b, 0);
+                        vex_a64_patch_bcond(b, notSoaGetBr, vex_a64_pos(b));
+                        u32 normBase = vex_m_load_sv(b, &st, st.vregToSvHi[a], 16u);
+                        if (normBase != 16u) {
+                            vex_a64_mov_reg(b, 16u, normBase);
+                        }
+                        if (offset > 0u) {
+                            vex_a64_mov_imm64(b, 17u, (u64) offset);
+                            vex_a64_add_reg(b, 16u, 16u, 17u);
+                        }
+                        vex_a64_patch_b(b, soaHaveBaseBr, vex_a64_pos(b));
+                    } else {
+                        u32 normBase = vex_m_load_sv(b, &st, st.vregToSvHi[a], 16u);
+                        if (normBase != 16u) {
+                            vex_a64_mov_reg(b, 16u, normBase);
+                        }
+                        if (offset > 0u) {
+                            vex_a64_mov_imm64(b, 17u, (u64) offset);
+                            vex_a64_add_reg(b, 16u, 16u, 17u);
+                        }
                     }
+                    u32 base = 16u;
                     if ((vex_m_is_pair_kind(st.kinds[dst]) || fsz == 16u) &&
                         st.vregToSvHi[dst] != 0xFFFFFFFFu) {
                         vex_a64_ldr_x(b, 9u, base, 0u);
@@ -6611,6 +7038,9 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         }
                         vex_m_store_sv(b, &st, st.vregToSvLo[dst], dr);
                     }
+                    if (hasSoaCheck) {
+                        vex_a64_patch_b(b, soaNestedDoneBr, vex_a64_pos(b));
+                    }
                 }
                 break;
 
@@ -6637,12 +7067,72 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         offset = mo;
                         fsz = ms;
                     }
-                    u32 base = vex_m_load_sv(b, &st, st.vregToSvHi[dst], 10u);
-                    if (offset > 0u) {
-                        vex_a64_mov_imm64(b, 16u, (u64) offset);
-                        vex_a64_add_reg(b, 16u, base, 16u);
-                        base = 16u;
+                    u32 soaNestedSetDoneBr = 0u;
+                    bool hasSoaSetCheck = (vLanes < 2u && st.vregToSvHi[dst] != 0xFFFFFFFFu);
+                    if (hasSoaSetCheck) {
+                        u32 hidR = vex_m_load_sv(b, &st, st.vregToSvLo[dst], 9u);
+                        vex_a64_cmp_imm(b, hidR, 0u);
+                        u32 notSoaSetBr = vex_a64_pos(b);
+                        vex_a64_b_cond(b, VEX_A64_GE, 0);
+                        u32 slabR = vex_m_load_sv(b, &st, st.vregToSvHi[dst], 0u);
+                        if (slabR != 0u) {
+                            vex_a64_mov_reg(b, 0u, slabR);
+                        }
+                        if (hidR != 1u) {
+                            vex_a64_mov_reg(b, 1u, hidR);
+                        }
+                        vex_a64_mov_imm64(b, 2u, (u64) offset);
+                        vex_m_emit_bl_stub(mc, b, 25u);
+                        u32 soaLeafSetBr = vex_a64_pos(b);
+                        vex_a64_cbnz(b, 1u, 0);
+                        vex_a64_mov_reg(b, 1u, 2u);
+                        u32 sPtrR = vex_m_load_sv(b, &st, st.vregToSvHi[dst], 0u);
+                        if (sPtrR != 0u) {
+                            vex_a64_mov_reg(b, 0u, sPtrR);
+                        }
+                        u32 sIdR = vex_m_load_sv(b, &st, st.vregToSvLo[dst], 2u);
+                        vex_a64_mov_imm64(b, 16u, 0x0000FFFFFFFFFFFFULL);
+                        vex_a64_and_reg(b, 2u, sIdR, 16u);
+                        u32 srcLoR = vex_m_load_sv(b, &st, st.vregToSvLo[bOp], 3u);
+                        if (srcLoR != 3u) {
+                            vex_a64_mov_reg(b, 3u, srcLoR);
+                        }
+                        if (st.vregToSvHi[bOp] != 0xFFFFFFFFu) {
+                            u32 srcHiR = vex_m_load_sv(b, &st, st.vregToSvHi[bOp], 4u);
+                            if (srcHiR != 4u) {
+                                vex_a64_mov_reg(b, 4u, srcHiR);
+                            }
+                        } else {
+                            vex_a64_movz(b, 4u, 0u, 0u);
+                        }
+                        vex_m_emit_bl_stub(mc, b, 26u);
+                        soaNestedSetDoneBr = vex_a64_pos(b);
+                        vex_a64_b(b, 0);
+                        vex_a64_patch_cbz(b, soaLeafSetBr, vex_a64_pos(b));
+                        vex_a64_mov_reg(b, 16u, 0u);
+                        u32 soaSetHaveBaseBr = vex_a64_pos(b);
+                        vex_a64_b(b, 0);
+                        vex_a64_patch_bcond(b, notSoaSetBr, vex_a64_pos(b));
+                        u32 normBase = vex_m_load_sv(b, &st, st.vregToSvHi[dst], 16u);
+                        if (normBase != 16u) {
+                            vex_a64_mov_reg(b, 16u, normBase);
+                        }
+                        if (offset > 0u) {
+                            vex_a64_mov_imm64(b, 17u, (u64) offset);
+                            vex_a64_add_reg(b, 16u, 16u, 17u);
+                        }
+                        vex_a64_patch_b(b, soaSetHaveBaseBr, vex_a64_pos(b));
+                    } else {
+                        u32 normBase = vex_m_load_sv(b, &st, st.vregToSvHi[dst], 16u);
+                        if (normBase != 16u) {
+                            vex_a64_mov_reg(b, 16u, normBase);
+                        }
+                        if (offset > 0u) {
+                            vex_a64_mov_imm64(b, 17u, (u64) offset);
+                            vex_a64_add_reg(b, 16u, 16u, 17u);
+                        }
                     }
+                    u32 base = 16u;
                     if ((vex_m_is_pair_kind(st.kinds[bOp]) || fsz == 16u) &&
                         st.vregToSvHi[bOp] != 0xFFFFFFFFu) {
                         u32 loR = vex_m_load_sv(b, &st, st.vregToSvLo[bOp], 9u);
@@ -6667,6 +7157,9 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                         } else {
                             vex_a64_str_x(b, valR, base, 0u);
                         }
+                    }
+                    if (hasSoaSetCheck) {
+                        vex_a64_patch_b(b, soaNestedSetDoneBr, vex_a64_pos(b));
                     }
                 }
                 break;
@@ -7752,7 +8245,31 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                     if (dst < rc) {
                         vex_m_store_pair_x0_x1(b, &st, dst);
                     }
-                } else if (vex_cstr_eq(objN, "UTF8") && (vex_cstr_eq(mN, "toString") || vex_cstr_eq(mN, "fromString")) && nArgs >= 1u) {
+                } else if (vex_cstr_eq(objN, "UTF8") && vex_cstr_eq(mN, "toString") && nArgs >= 1u) {
+                    if (dst < rc) {
+                        vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff + 8u, 17u);
+                        vex_a64_add_imm(b, 0u, 0u, 17u);
+                        vex_m_emit_bl_stub(mc, b, 2u);
+                        vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                        vex_a64_ldr_x_off(b, 1u, 31u, st.argSlotsOff + 8u, 17u);
+                        vex_a64_mov_imm64(b, 11u, VEX_STR_BUF_MAGIC);
+                        vex_a64_str_x(b, 11u, 0u, 0u);
+                        vex_a64_str_x(b, 1u, 0u, 8u);
+                        vex_a64_add_imm(b, 0u, 0u, 16u);
+                        vex_a64_movz(b, 10u, 0u, 0u);
+                        u32 cpLoop = vex_a64_pos(b);
+                        vex_a64_cmp_reg(b, 10u, 1u);
+                        u32 cpDone = vex_a64_pos(b);
+                        vex_a64_b_cond(b, VEX_A64_HS, 0);
+                        vex_a64_ldrb_reg(b, 11u, 9u, 10u);
+                        vex_a64_strb_reg(b, 11u, 0u, 10u);
+                        vex_a64_add_imm(b, 10u, 10u, 1u);
+                        vex_a64_b(b, (i32) cpLoop - (i32) vex_a64_pos(b));
+                        vex_a64_patch_bcond(b, cpDone, vex_a64_pos(b));
+                        vex_a64_strb_reg(b, 31u, 0u, 1u);
+                        vex_m_store_pair_x0_x1(b, &st, dst);
+                    }
+                } else if (vex_cstr_eq(objN, "UTF8") && vex_cstr_eq(mN, "fromString") && nArgs >= 1u) {
                     if (dst < rc) {
                         vex_a64_ldr_x_off(b, 0u, 31u, st.argSlotsOff + 8u, 17u);
                         vex_a64_add_imm(b, 0u, 0u, 1u);
@@ -9030,6 +9547,9 @@ static u32 vex_m_stub_off(const VexMachoStubs *s, u32 id)
         case 21u: return (*s).classIsInstOff;
         case 22u: return (*s).classFieldsOff;
         case 23u: return (*s).classStrSliceOff;
+        case 24u: return (*s).soaAllocOff;
+        case 25u: return (*s).soaFindColOff;
+        case 26u: return (*s).soaCopyOff;
         default: return (*s).trapOff;
     }
 }
