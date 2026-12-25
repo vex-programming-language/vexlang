@@ -496,8 +496,9 @@ static bool VexParser_looksLikeTypeCase(readonly VexParser *p)
         VexParser_peekAt(p, off + 1u).kind == VEX_TOK_RBRACKET) {
         off = off + 2u;
     }
+    VexTokenKind afterVar = VexParser_peekAt(p, off + 1u).kind;
     return VexParser_peekAt(p, off).kind == VEX_TOK_IDENT &&
-           VexParser_peekAt(p, off + 1u).kind == VEX_TOK_COLON;
+           (afterVar == VEX_TOK_COLON || afterVar == VEX_TOK_KW_IF);
 }
 
 static VexStmt *VexParser_switchStmt(VexParser *p, VexToken kw)
@@ -524,6 +525,9 @@ static VexStmt *VexParser_switchStmt(VexParser *p, VexToken kw)
                 arm.caseIsSlice = VexParser_parsePostfixBlock(p);
                 VexToken varTok = VexParser_expect(p, VEX_TOK_IDENT, "expected binding variable name in typed case arm");
                 arm.caseVarName = VexParser_tokStr(varTok);
+                if (VexParser_match(p, VEX_TOK_KW_IF)) {
+                    arm.guard = VexParser_expr(p);
+                }
                 (discard) VexParser_expect(p, VEX_TOK_COLON, "expected ':' after typed case arm");
             } else {
                 bytes valCap = 2u;
@@ -542,6 +546,9 @@ static VexStmt *VexParser_switchStmt(VexParser *p, VexToken kw)
                     }
                     arm.values[arm.valueCount] = VexParser_expr(p);
                     arm.valueCount = arm.valueCount + 1u;
+                }
+                if (VexParser_match(p, VEX_TOK_KW_IF)) {
+                    arm.guard = VexParser_expr(p);
                 }
                 (discard) VexParser_expect(p, VEX_TOK_COLON, "expected ':' after case label");
             }
