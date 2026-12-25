@@ -967,6 +967,114 @@ static u32 vex_jit_next_non_nop(const VexVmInstr *instrs, u32 n, u32 start)
     return i;
 }
 
+/**
+ * Remaps all source register operands of a bytecode instruction using a 1-based substitution map.
+ * @param ins      instruction to update in place
+ * @param regCount virtual register count
+ * @param regMap   1-based map (0 = unmapped, v > 0 = replace with v - 1)
+ */
+static fn vex_jit_remap_src(VexVmInstr *ins, u16 regCount, const u16 *regMap)
+{
+    u8 op = (*ins).op;
+    switch (op) {
+        case VEX_OP_NOP_VAL:
+        case VEX_OP_LABEL_VAL:
+        case VEX_OP_JMP_VAL:
+        case VEX_OP_RET_VOID_VAL:
+        case VEX_OP_TRAP_VAL:
+        case VEX_OP_CONST_I64_VAL:
+        case VEX_OP_CONST_F64_VAL:
+        case VEX_OP_CONST_STR_VAL:
+        case VEX_OP_CONST_BOOL_VAL:
+        case VEX_OP_CONST_NULL_VAL:
+        case VEX_OP_CONST_FN_VAL:
+        case VEX_OP_ALLOC_OBJ_VAL:
+        case VEX_OP_SECURE_ALLOC_VAL:
+        case VEX_OP_GET_MODVAR_VAL:
+        case VEX_OP_CALL_LOCAL_VAL:
+        case VEX_OP_CALL_CLASS_VAL:
+        case VEX_OP_CALL_BUILTIN_VAL:
+        case VEX_OP_CALL_EXTERN_VAL:
+        case VEX_OP_CALL_CAP_VAL:
+            break;
+        case VEX_OP_BR_IF_FALSE_VAL:
+        case VEX_OP_RET_VAL:
+        case VEX_OP_ARG_VAL:
+        case VEX_OP_DECONSTRUCT_VAL:
+        case VEX_OP_SECURE_WIPE_VAL:
+        case VEX_OP_SET_MODVAR_VAL:
+        case VEX_OP_MOV_VAL:
+        case VEX_OP_NEG_VAL:
+        case VEX_OP_NOT_VAL:
+        case VEX_OP_BNOT_VAL:
+        case VEX_OP_CAST_VAL:
+        case VEX_OP_BITCAST_VAL:
+        case VEX_OP_SECURE_READ_VAL:
+        case VEX_OP_SLICE_LEN_VAL:
+        case VEX_OP_RANGE_START_VAL:
+        case VEX_OP_RANGE_END_VAL:
+        case VEX_OP_GET_FIELD_VAL:
+        case VEX_OP_GPU_FROM_DISCRETE_VAL:
+        case VEX_OP_CALL_INDIRECT_VAL:
+            if ((*ins).a < regCount && regMap[(*ins).a] != 0u) {
+                (*ins).a = regMap[(*ins).a] - 1u;
+            }
+            break;
+        case VEX_OP_SECURE_WRITE_VAL:
+            if ((*ins).dst < regCount && regMap[(*ins).dst] != 0u) {
+                (*ins).dst = regMap[(*ins).dst] - 1u;
+            }
+            if ((*ins).a < regCount && regMap[(*ins).a] != 0u) {
+                (*ins).a = regMap[(*ins).a] - 1u;
+            }
+            break;
+        case VEX_OP_SET_FIELD_VAL:
+            if ((*ins).dst < regCount && regMap[(*ins).dst] != 0u) {
+                (*ins).dst = regMap[(*ins).dst] - 1u;
+            }
+            if ((*ins).b < regCount && regMap[(*ins).b] != 0u) {
+                (*ins).b = regMap[(*ins).b] - 1u;
+            }
+            break;
+        case VEX_OP_INDEX_SET_VAL:
+            if ((*ins).dst < regCount && regMap[(*ins).dst] != 0u) {
+                (*ins).dst = regMap[(*ins).dst] - 1u;
+            }
+            if ((*ins).a < regCount && regMap[(*ins).a] != 0u) {
+                (*ins).a = regMap[(*ins).a] - 1u;
+            }
+            if ((*ins).b < regCount && regMap[(*ins).b] != 0u) {
+                (*ins).b = regMap[(*ins).b] - 1u;
+            }
+            break;
+        case VEX_OP_ALLOC_SLICE_VAL:
+            if ((*ins).b < regCount && regMap[(*ins).b] != 0u) {
+                (*ins).b = regMap[(*ins).b] - 1u;
+            }
+            break;
+        case VEX_OP_SLICE_SUB_VAL:
+        case VEX_OP_BIT_WINDOW_VAL:
+            if ((*ins).a < regCount && regMap[(*ins).a] != 0u) {
+                (*ins).a = regMap[(*ins).a] - 1u;
+            }
+            if ((*ins).b < regCount && regMap[(*ins).b] != 0u) {
+                (*ins).b = regMap[(*ins).b] - 1u;
+            }
+            if ((*ins).c < regCount && regMap[(*ins).c] != 0u) {
+                (*ins).c = regMap[(*ins).c] - 1u;
+            }
+            break;
+        default:
+            if ((*ins).a < regCount && regMap[(*ins).a] != 0u) {
+                (*ins).a = regMap[(*ins).a] - 1u;
+            }
+            if ((*ins).b < regCount && regMap[(*ins).b] != 0u) {
+                (*ins).b = regMap[(*ins).b] - 1u;
+            }
+            break;
+    }
+}
+
 static fn vex_jit_rebuild_label_pcs(const VexVmInstr *instrs, u32 n, u32 *labelPcs, u32 labelCount)
 {
     if (!labelPcs) {
@@ -1307,25 +1415,21 @@ fn vex_jit_opt_instrs(VexVmInstr *instrs, u32 n, const u8 *kinds,
                     op == VEX_OP_CALL_LOCAL_VAL || op == VEX_OP_CALL_CLASS_VAL ||
                     op == VEX_OP_CALL_BUILTIN_VAL || op == VEX_OP_CALL_CAP_VAL ||
                     op == VEX_OP_CALL_EXTERN_VAL || op == VEX_OP_CALL_INDIRECT_VAL) {
+                    vex_jit_remap_src(ins, regCount, constRegMap);
                     memset(cse, 0, sizeof(cse));
                     continue;
                 }
-                if (op == VEX_OP_INDEX_GET_VAL && (*ins).b < regCount && constRegMap[(*ins).b] != 0u) {
-                    (*ins).b = constRegMap[(*ins).b] - 1u;
-                } else if (op == VEX_OP_INDEX_SET_VAL && (*ins).a < regCount && constRegMap[(*ins).a] != 0u) {
-                    (*ins).a = constRegMap[(*ins).a] - 1u;
-                } else if (op == VEX_OP_MOV_VAL && (*ins).a < regCount && constRegMap[(*ins).a] != 0u) {
-                    (*ins).a = constRegMap[(*ins).a] - 1u;
-                } else if ((op == VEX_OP_ADD_VAL || op == VEX_OP_SUB_VAL) &&
-                           (*ins).dst < regCount && (*ins).a < regCount && (*ins).b < regCount &&
-                           (*ins).dst != (*ins).a && hasConstImm[(*ins).b]) {
+                vex_jit_remap_src(ins, regCount, constRegMap);
+                if ((op == VEX_OP_ADD_VAL || op == VEX_OP_SUB_VAL) &&
+                    (*ins).dst < regCount && (*ins).a < regCount && (*ins).b < regCount &&
+                    (*ins).dst != (*ins).a && hasConstImm[(*ins).b]) {
                     u16 s = (*ins).a;
                     u64 iv = constImmVal[(*ins).b];
                     u16 d = (*ins).dst;
                     bool matched = false;
                     for (u32 ci = 0u; ci < 16u; ci++) {
                         if (cse[ci].valid && cse[ci].op == op && cse[ci].src == s && cse[ci].imm == iv) {
-                            if (defs[d] == 1u && kinds[d] == kinds[cse[ci].dst]) {
+                            if (defs[d] == 1u && defs[cse[ci].dst] == 1u && kinds[d] == kinds[cse[ci].dst]) {
                                 constRegMap[d] = cse[ci].dst + 1u;
                                 (*ins).op = VEX_OP_NOP_VAL;
                                 matched = true;
@@ -1354,6 +1458,11 @@ fn vex_jit_opt_instrs(VexVmInstr *instrs, u32 n, const u8 *kinds,
                             cse[ci].valid = false;
                         }
                     }
+                }
+            }
+            for (u32 pc = 0u; pc < n; pc++) {
+                if (instrs[pc].op != VEX_OP_NOP_VAL) {
+                    vex_jit_remap_src(&instrs[pc], regCount, constRegMap);
                 }
             }
         }
@@ -4981,8 +5090,30 @@ bool vex_jit_load_unit_file(VexJitContext *ctx, VexArena *arena, const char * pa
         return false;
     }
     memset(unit, 0, sizeof(VexVmUnit));
-    if (!vex_vm_load_file(arena, path, unit)) {
+    bytes pLen = (bytes) strlen(path);
+    bool isVexSrc = (pLen >= 4u && strcmp(path + pLen - 4u, ".vex") == 0);
+    bool loadOk = false;
+    if (isVexSrc) {
+        u8 *rawBytes = nullptr;
+        bytes rawLen = 0u;
+        if (vex_vm_compile_vex_file(path, &rawBytes, &rawLen)) {
+            loadOk = vex_vm_load_bytes(arena, rawBytes, rawLen, path, unit);
+            vex_vm_free_compiled_bytes(rawBytes);
+        }
+    } else {
+        loadOk = vex_vm_load_file(arena, path, unit);
+    }
+    if (!loadOk) {
         return false;
+    }
+    for (u32 ui = 0u; ui < (*ctx).unitCount; ui++) {
+        if ((*ctx).units[ui] && (*(*ctx).units[ui]).className && (*unit).className &&
+            strcmp((*(*ctx).units[ui]).className, (*unit).className) == 0) {
+            if (outMain) {
+                *outMain = (*ctx).units[ui];
+            }
+            return true;
+        }
     }
     if (!vex_jit_add_unit(ctx, unit)) {
         return false;
@@ -4993,6 +5124,19 @@ bool vex_jit_load_unit_file(VexJitContext *ctx, VexArena *arena, const char * pa
     for (u32 di = 0u; di < (*unit).depCount; di++) {
         const VexVmDep *dep = &(*unit).deps[di];
         if ((*dep).kind != 0u || !(*dep).path || (*dep).path[0] == '\0') {
+            continue;
+        }
+        bool dup = false;
+        if ((*dep).alias) {
+            for (u32 ui = 0u; ui < (*ctx).unitCount; ui++) {
+                if ((*ctx).units[ui] && (*(*ctx).units[ui]).className &&
+                    strcmp((*(*ctx).units[ui]).className, (*dep).alias) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+        }
+        if (dup) {
             continue;
         }
         char resolved[1024];
@@ -5154,19 +5298,21 @@ bool vex_jit_call_method(VexJitContext *ctx, VexVmThread *t, const VexJitMethod 
     return ok && !(*t).denied && !(*t).trapped;
 }
 
-i32 vex_jit_run_main(VexJitContext *ctx, VexVmThread *t, i32 argc, char **argv)
+i32 vex_jit_run_entry(VexJitContext *ctx, VexVmThread *t, const char *methodName,
+                      i32 argc, char **argv)
 {
     if (!ctx || !t || !(*t).unit) {
         return 1;
     }
+    const char * targetName = (methodName && methodName[0] != '\0') ? methodName : "main";
     const VexVmUnit *unit = (*t).unit;
     const char * unitName = (*unit).className ? (*unit).className : (*t).sourceTag;
     if (!vex_vm_check_cap_gate(t, (*unit).requiredCaps, unitName)) {
         return 77;
     }
-    u32 mainIdx = vex_jit_find_method_idx(ctx, unit, nullptr, "main");
+    u32 mainIdx = vex_jit_find_method_idx(ctx, unit, nullptr, targetName);
     if (mainIdx == 0xFFFFFFFFu) {
-        fprintf(stderr, "error: [VEX-JIT]: no 'main' method found in '%s'\n", (*t).sourceTag);
+        fprintf(stderr, "error: [VEX-JIT]: no '%s' method found in '%s'\n", targetName, (*t).sourceTag);
         return 1;
     }
     const VexJitMethod *mainJm = &(*ctx).methods[mainIdx];
@@ -5189,4 +5335,9 @@ i32 vex_jit_run_main(VexJitContext *ctx, VexVmThread *t, i32 argc, char **argv)
         return 0;
     }
     return (i32) ret.i;
+}
+
+i32 vex_jit_run_main(VexJitContext *ctx, VexVmThread *t, i32 argc, char **argv)
+{
+    return vex_jit_run_entry(ctx, t, "main", argc, argv);
 }
