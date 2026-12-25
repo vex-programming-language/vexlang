@@ -780,6 +780,77 @@ VexSlice_string vex_args_from_argv(VexArena *arena, i32 argc, char **argv);
 void *vex_slice_alloc_raw(VexArena *arena, bytes elemSize, bytes count);
 void *vex_block_copy_raw(VexArena *arena, const void *srcPtr, bytes elemSize, bytes count);
 
+#define VEX_SOA_MAGIC      0x534F413156455800ULL
+#define VEX_SOA_HANDLE_TAG 0x8000000000000000ULL
+
+/**
+ * Column descriptor inside a contiguous recursive SoA allocation.
+ *
+ * u32 ownerColBase - column base index of owning struct (0 for root element)
+ * u32 fieldOffset  - byte offset matching Substrate_computeClassLayout
+ * u32 stride       - leaf byte stride (1..16), or 0 for nested sealed-class column
+ * u32 childColBase - child ownerColBase when stride == 0
+ * u64 byteOffset   - byte offset from slab base to contiguous column data
+ */
+typedef struct VexSoaColDesc {
+    u32 ownerColBase;
+    u32 fieldOffset;
+    u32 stride;
+    u32 childColBase;
+    u64 byteOffset;
+} VexSoaColDesc;
+
+/**
+ * Header at offset 0 of a contiguous recursive SoA slab.
+ *
+ * u64 magic      - VEX_SOA_MAGIC identifying a recursive SoA slab
+ * u64 count      - logical element count N
+ * u64 colCount   - number of VexSoaColDesc entries immediately following
+ * u64 totalBytes - total slab allocation size in bytes
+ */
+typedef struct VexSoaHeader {
+    u64 magic;
+    u64 count;
+    u64 colCount;
+    u64 totalBytes;
+} VexSoaHeader;
+
+static inline bool vex_soa_is_slab(const void *ptr)
+{
+    if (!ptr) {
+        return false;
+    }
+    const VexSoaHeader *hdr = (const VexSoaHeader *) ptr;
+    return (*hdr).magic == VEX_SOA_MAGIC;
+}
+
+static inline bool vex_soa_is_handle(u64 id)
+{
+    return (id & VEX_SOA_HANDLE_TAG) != 0u;
+}
+
+static inline u64 vex_soa_make_handle_id(u32 colBase, u64 elemIndex)
+{
+    return VEX_SOA_HANDLE_TAG |
+           (((u64) (colBase & 0x7FFFu)) << 48) |
+           (elemIndex & 0x0000FFFFFFFFFFFFULL);
+}
+
+static inline u32 vex_soa_handle_col_base(u64 id)
+{
+    return (u32) ((id >> 48) & 0x7FFFu);
+}
+
+static inline u64 vex_soa_handle_index(u64 id)
+{
+    return id & 0x0000FFFFFFFFFFFFULL;
+}
+
+void *vex_soa_alloc(VexArena *arena, bytes count, const char *schema);
+const VexSoaColDesc *vex_soa_find_col(const void *slab, u32 ownerColBase, u32 fieldOffset);
+void *vex_soa_col_ptr(void *slab, const VexSoaColDesc *col, u64 elemIndex);
+void vex_soa_copy_from_handle(void *dstSlab, u32 dstColBase, u64 dstIdx, u64 srcId, const void *srcPtr);
+
 VexSlice_utf8 vex_os_file_separator(void);
 VexSlice_utf8 vex_os_path_separator(void);
 string vex_os_line_separator(void);
@@ -875,7 +946,11 @@ static inline string vex_utf8_to_string(VexArena *arena, VexSlice_utf8 s)
     if (s.len == SIZE_MAX) {
         vex_trap_emit(VEX_TRAP_ALLOC_OVERFLOW_UTF8_STRING_LENGTH_OVERFLOW, "vex_runtime.h", (u32)((u32) __LINE__), nullptr, nullptr);
     }
-    utf8 *buf = (utf8*) vex_slice_alloc_raw(arena, 1u, s.len + 1u);
+    VexString owned = vex_str_buf_alloc(arena, s.len);
+    if (!owned.ptr) {
+        return VEX_STR_EMPTY;
+    }
+    utf8 *buf = (utf8*) (uintptr_t) owned.ptr;
     memcpy(buf, s.ptr, s.len);
     buf[s.len] = '\0';
     return vex_str_from_parts((const char*) buf, s.len);
