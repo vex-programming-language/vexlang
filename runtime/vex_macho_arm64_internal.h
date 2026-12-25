@@ -209,6 +209,8 @@ typedef struct VexMachoCtx {
     u8                 *reflectBlob;
     u32                 reflectBytes;
     bool                isObj;
+    bool                usesSoa;
+    bool                usesTrace;
     bool                failed;
 } VexMachoCtx;
 
@@ -222,6 +224,7 @@ typedef struct VexMachoCtx {
  * u32  endPc       - last bytecode PC touching this sub-value
  * u64  weight      - loop-weighted spill priority
  * bool crossesCall - true when live across a call or stub
+ * bool addrTaken   - true when scalar address is taken (must reside in stack slot)
  * i8   physReg     - assigned ARM64 GPR or -1 when spilled
  * i32  spillOff    - stack frame offset when physReg < 0
  */
@@ -233,6 +236,7 @@ typedef struct VexMachoSv {
     u32  endPc;
     u64  weight;
     bool crossesCall;
+    bool addrTaken;
     i8   physReg;
     i32  spillOff;
 } VexMachoSv;
@@ -260,6 +264,8 @@ typedef struct VexMachoSv {
  * u32                patchCount    - number of pending patches
  * u32                patchCap      - allocated capacity of patches
  * u32                epilogueLabel - synthetic epilogue label index
+ * u32                coldTrapLabel - synthetic cold trap stub label index
+ * bool               hasColdTrap   - true when any guard jumps to coldTrapLabel
  * u32                frameBytes    - 16-byte aligned stack frame size
  * u32                argSlotsOff   - frame offset of outgoing arg slots
  * u32                argHintsOff   - frame offset of outgoing arg hints
@@ -271,7 +277,7 @@ typedef struct VexMachoSv {
  * bool              *stackSlice    - per-vreg stack-allocated slice flags
  * u32               *stackSliceOff - per-vreg stack slice frame byte offsets
  * u32               *stackSliceBytes - per-vreg stack slice byte sizes
- * u32                vecScratchOff - frame offset of 48-byte NEON loop scratch save area
+ * u32                vecScratchOff - frame offset of 176-byte NEON loop scratch save area
  */
 typedef struct VexMachoMState {
     VexMachoCtx       *mc;
@@ -294,6 +300,8 @@ typedef struct VexMachoMState {
     u32                patchCount;
     u32                patchCap;
     u32                epilogueLabel;
+    u32                coldTrapLabel;
+    bool               hasColdTrap;
     u32                frameBytes;
     u32                argSlotsOff;
     u32                argHintsOff;
@@ -302,9 +310,16 @@ typedef struct VexMachoMState {
     bool               usedCalleeGpr[10];
     u8                 savedGprList[10];
     u32                savedGprCount;
+    bool               usedCalleeFpr[8];
+    u8                 savedFprList[8];
+    u32                savedFprCount;
+    bool               framelessLeaf;
     bool              *stackSlice;
     u32               *stackSliceOff;
     u32               *stackSliceBytes;
+    bool              *stackObj;
+    u32               *stackObjOff;
+    u32               *stackObjBytes;
     u32                vecScratchOff;
 } VexMachoMState;
 
