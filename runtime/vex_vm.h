@@ -231,6 +231,9 @@ typedef struct VexVmInstr {
  * @field params          parameter descriptor array
  * @field paramCount      number of parameters
  * @field regTypes        virtual register type descriptor array
+ * @field regKinds        precomputed per-register fast type flag bitmask
+ * @field regCastKinds    precomputed per-register fast cast kind tag
+ * @field regElemSizes    precomputed per-register default slice element size (bit 15 = force override)
  * @field regCount        number of virtual registers
  * @field instrs          bytecode instruction array
  * @field instrCount      number of instructions
@@ -249,6 +252,9 @@ typedef struct VexVmMethod {
     VexVmParam   *params;
     u16           paramCount;
     VexVmRegType *regTypes;
+    u8           *regKinds;
+    u8           *regCastKinds;
+    u16          *regElemSizes;
     u16           regCount;
     VexVmInstr   *instrs;
     u32           instrCount;
@@ -541,6 +547,16 @@ bool vex_vm_call_guarded(VexVmThread *t, u32 methodIdx, const VexVmVal *args, u1
 i32 vex_vm_run_main(VexVmThread *t, i32 argc, char **argv);
 
 /**
+ * Invokes an explicit named static entry method on the loaded unit.
+ * @param t          VM thread state
+ * @param methodName exact method name (nullptr defaults to "main")
+ * @param argc       application argument count
+ * @param argv       application argument vector
+ * @return exit code returned by the entry method
+ */
+i32 vex_vm_run_entry(VexVmThread *t, const char *methodName, i32 argc, char **argv);
+
+/**
  * Callback invoked after capability context initialization and before executing
  * a guest program so host binaries can register optional capability packs.
  * @param caps     initialized capability context
@@ -568,6 +584,7 @@ typedef struct VexVmRunOptions {
     u32           extraCount;
     const char *const *searchDirs;
     u32           searchDirCount;
+    const char   *entryMethod;
 } VexVmRunOptions;
 
 /**
@@ -747,5 +764,21 @@ i32 vex_vm_run_file_ex(const char * vexcPath, u64 enabledCaps, VexVmCapSetupFn s
  */
 i32 vex_vm_run_file_with_setup(const char * vexcPath, u64 enabledCaps, VexVmCapSetupFn setupFn,
                                void *userData, i32 argc, char **argv);
+
+/**
+ * Compiles a .vex source file into an in-memory .vexc byte buffer using the
+ * registered frontend compiler adapter.
+ * @param path     filesystem path to the .vex file
+ * @param outBytes receives allocated .vexc byte buffer (free via vex_vm_free_compiled_bytes)
+ * @param outLen   receives byte length of the compiled buffer
+ * @return true on success
+ */
+bool vex_vm_compile_vex_file(const char *path, u8 **outBytes, bytes *outLen);
+
+/**
+ * Releases a buffer returned by vex_vm_compile_vex_file.
+ * @param buf buffer pointer returned by vex_vm_compile_vex_file
+ */
+fn vex_vm_free_compiled_bytes(u8 *buf);
 
 #endif
