@@ -858,6 +858,69 @@ u32 VexCheck_bitLaneWidth(VexStr ty)
     return 0u;
 }
 
+/**
+ * Maps a concrete target primitive type (`u8`..`u64`, `i8`..`i64`, `f16`..`f64`,
+ * `bool`, or `bit1`..`bit64`) to its matching bit-lane type when its width
+ * evenly divides `baseBits`. Returns an empty string when incompatible.
+ *
+ * @param expTy    target primitive type name
+ * @param baseBits bit width of the indexed scalar operand
+ * @return matching bit-lane primitive name or empty string
+ */
+VexStr VexCheck_bitLaneTypeForTarget(VexStr expTy, u32 baseBits)
+{
+    if (expTy.len == 0u || baseBits == 0u) {
+        return VexStr_fromC("");
+    }
+    if (vex_prim_is_bits(expTy)) {
+        u32 bw = VexCheck_bitLaneWidth(expTy);
+        if (bw > 0u && bw <= baseBits && (baseBits % bw) == 0u) {
+            return expTy;
+        }
+        return VexStr_fromC("");
+    }
+    if (VexStr_equalsC(expTy, "bool")) {
+        return VexStr_fromC("bit1");
+    }
+    u32 sw = VexCheck_scalarBitLaneBits(expTy);
+    if (sw > 0u && sw <= baseBits && (baseBits % sw) == 0u) {
+        if (sw == 8u) {
+            return VexStr_fromC("bit8");
+        }
+        if (sw == 16u) {
+            return VexStr_fromC("bit16");
+        }
+        if (sw == 32u) {
+            return VexStr_fromC("bit32");
+        }
+        if (sw == 64u) {
+            return VexStr_fromC("bit64");
+        }
+    }
+    return VexStr_fromC("");
+}
+
+/**
+ * Infers the scalar bit-lane type (`bit1`..`bit64`) for indexing a `baseBits`
+ * scalar primitive from the enclosing target/expected type when it divides
+ * `baseBits` evenly; otherwise defaults to `bit1`.
+ *
+ * @param sc       active type-check scope carrying expected target type
+ * @param baseBits bit width of the indexed scalar operand
+ * @return inferred bit-lane primitive name
+ */
+VexStr VexCheck_inferredBitLaneType(readonly VexScope *sc, u32 baseBits)
+{
+    if (sc && (*sc).hasExpectedRet && !(*sc).expectedRetIsSlice &&
+        (*sc).expectedRetType.len > 0u && baseBits > 0u) {
+        VexStr mapped = VexCheck_bitLaneTypeForTarget((*sc).expectedRetType, baseBits);
+        if (mapped.len > 0u) {
+            return mapped;
+        }
+    }
+    return VexStr_fromC("bit1");
+}
+
 bool VexCheck_evalConstIntWithLast(readonly VexExpr *e, i64 lastVal, i64 *outVal)
 {
     if (!e || !outVal) {
@@ -1243,7 +1306,25 @@ readonly VexMethod *VexCheck_findMethodOverloadEx(VexScope *sc, readonly VexFile
                     }
                 }
                 if (VexStr_equals(pTy, at.name) && (*m).params[a].isSlice == at.isSlice) {
-                    score = score + 10;
+                    if ((*m).params[a].genericArgCount > 0u) {
+                        const VexStr *argG = nullptr;
+                        bytes argGC = 0u;
+                        VexStr argElem = at.genericArg;
+                        if (VexCheck_resolveExprGenericArgs(sc, args[a], &argG, &argGC) && argGC > 0u) {
+                            argElem = argG[0];
+                        }
+                        if (argElem.len > 0u) {
+                            if (VexStr_equals((*m).params[a].genericArgs[0], argElem)) {
+                                score = score + 14;
+                            } else {
+                                score = score - 20;
+                            }
+                        } else {
+                            score = score + 10;
+                        }
+                    } else {
+                        score = score + 10;
+                    }
                 } else if (VexCheck_typesCompatible(sc, pTy, (*m).params[a].isSlice, at)) {
                     score = score + 4;
                 } else {
@@ -1334,7 +1415,26 @@ readonly VexMethod *VexCheck_findInstanceMethodOverload(VexScope *sc, readonly V
                 VexStr pty = (*m).params[a + 1u].typeName;
                 bool pSlice = (*m).params[a + 1u].isSlice;
                 if (VexStr_equals(pty, at.name) && pSlice == at.isSlice) {
-                    score = score + 10;
+                    if ((*m).params[a + 1u].genericArgCount > 0u) {
+                        const VexStr *argG = nullptr;
+                        bytes argGC = 0u;
+                        VexStr argElem = at.genericArg;
+                        if (VexCheck_resolveExprGenericArgs(sc, args[a], &argG, &argGC) && argGC > 0u) {
+                            argElem = argG[0];
+                        }
+                        if (argElem.len > 0u) {
+                            if (VexStr_equals((*m).params[a + 1u].genericArgs[0], argElem)) {
+                                score = score + 14;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            score = score + 10;
+                        }
+                    } else {
+                        score = score + 10;
+                    }
                 } else if (VexCheck_typesCompatible(sc, pty, pSlice, at)) {
                     score = score + 2;
                 } else if (VexCheck_isClassGenericParam(cur, pty) && pSlice == at.isSlice) {
@@ -1533,8 +1633,15 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                 return t;
             }
             {
+                bool prevIdxHasExp = (*sc).hasExpectedRet;
+                VexStr prevIdxExpTy = (*sc).expectedRetType;
+                bool prevIdxExpSl = (*sc).expectedRetIsSlice;
+                (*sc).hasExpectedRet = false;
                 VexInferredType ot = VexCheck_inferType(sc, (*e).as.index.object);
                 VexInferredType it = VexCheck_inferType(sc, (*e).as.index.index);
+                (*sc).hasExpectedRet = prevIdxHasExp;
+                (*sc).expectedRetType = prevIdxExpTy;
+                (*sc).expectedRetIsSlice = prevIdxExpSl;
                 bool idxIsRangeLit = (*e).as.index.index &&
                                      (*(*e).as.index.index).kind == VEX_EXPR_VIEW_LIT &&
                                      (*(*e).as.index.index).as.viewLit.itemCount == 2u &&
@@ -1606,7 +1713,8 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                         t.isKnown = true;
                     }
                 } else if (ot.isKnown && !ot.isSlice && VexCheck_scalarBitLaneBits(ot.name) > 0u) {
-                    t.name = VexStr_fromC("bit1");
+                    u32 baseBits = VexCheck_scalarBitLaneBits(ot.name);
+                    t.name = VexCheck_inferredBitLaneType(sc, baseBits);
                     t.isSlice = false;
                     t.isKnown = true;
                 }
@@ -1714,6 +1822,14 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                         t.isKnown = true;
                         return t;
                     }
+                    if (VexStr_equalsC(fld, "range") &&
+                        ((*v).isSlice || VexStr_equalsC((*v).typeName, "string") ||
+                         vex_prim_is_varutf8((*v).typeName, nullptr) ||
+                         VexStr_equalsC((*v).typeName, "Array") || VexStr_equalsC((*v).typeName, "array"))) {
+                        t.name = VexStr_fromC("range");
+                        t.isKnown = true;
+                        return t;
+                    }
                     if (!(*v).isSlice && VexStr_equalsC((*v).typeName, "range") &&
                         (VexStr_equalsC(fld, "start") || VexStr_equalsC(fld, "end"))) {
                         t.name = VexStr_fromC("i64");
@@ -1741,6 +1857,16 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
                                    VexStr_equalsC(ot.name, "range") ||
                                    VexStr_equalsC(ot.name, "Array") || VexStr_equalsC(ot.name, "array"))) {
                     t.name = VexStr_fromC("bytes");
+                    t.isKnown = true;
+                    return t;
+                }
+            }
+            if (VexStr_equalsC(fld, "range")) {
+                VexInferredType ot = VexCheck_inferType(sc, obj);
+                if (ot.isKnown && (ot.isSlice || VexStr_equalsC(ot.name, "string") ||
+                                   vex_prim_is_varutf8(ot.name, nullptr) ||
+                                   VexStr_equalsC(ot.name, "Array") || VexStr_equalsC(ot.name, "array"))) {
+                    t.name = VexStr_fromC("range");
                     t.isKnown = true;
                     return t;
                 }
@@ -1832,6 +1958,12 @@ VexInferredType VexCheck_inferType(VexScope *sc, readonly VexExpr *e)
         case VEX_EXPR_UNARY:
             if ((*e).as.unary.op == VEX_TOK_BANG) {
                 t.name = VexStr_fromC("bool");
+                t.isKnown = true;
+                return t;
+            }
+            if ((*e).as.unary.op == VEX_TOK_AMP) {
+                t.name = VexStr_fromC("u64");
+                t.isSlice = false;
                 t.isKnown = true;
                 return t;
             }
@@ -4051,6 +4183,10 @@ bool VexCheck_stmtsAllocate(readonly VexFile *files, bytes fileCount,
                 break;
             case VEX_STMT_SWITCH:
                 for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
+                    if ((*s).as.switchStmt.cases[c].guard &&
+                        VexCheck_exprAllocates(files, fileCount, cls, (*s).as.switchStmt.cases[c].guard, depth)) {
+                        return true;
+                    }
                     if (VexCheck_stmtsAllocate(files, fileCount, cls, (*s).as.switchStmt.cases[c].body,
                                                (*s).as.switchStmt.cases[c].bodyCount, depth)) {
                         return true;
@@ -4199,6 +4335,10 @@ bool VexCheck_stmtsCallCold(readonly VexFile *files, bytes fileCount,
                 break;
             case VEX_STMT_SWITCH:
                 for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
+                    if ((*s).as.switchStmt.cases[c].guard &&
+                        VexCheck_exprCallsCold(files, fileCount, cls, (*s).as.switchStmt.cases[c].guard, depth)) {
+                        return true;
+                    }
                     if (VexCheck_stmtsCallCold(files, fileCount, cls, (*s).as.switchStmt.cases[c].body,
                                                (*s).as.switchStmt.cases[c].bodyCount, depth)) {
                         return true;
