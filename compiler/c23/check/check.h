@@ -161,6 +161,8 @@ bool VexCheck_evalConstIntWithInits(readonly VexExpr *e, readonly VexForInitVar 
 bool VexCheck_evalConstIntWithLast(readonly VexExpr *e, i64 lastVal, i64 *outVal);
 u32 VexCheck_scalarBitLaneBits(VexStr ty);
 u32 VexCheck_bitLaneWidth(VexStr ty);
+VexStr VexCheck_bitLaneTypeForTarget(VexStr expTy, u32 baseBits);
+VexStr VexCheck_inferredBitLaneType(readonly VexScope *sc, u32 baseBits);
 bool VexCheck_exprHasSideEffect(readonly VexExpr *e);
 bool VexCheck_exprIsAtomic(readonly VexExpr *e);
 fn VexCheck_exprLiveness(VexScope *sc, readonly VexExpr *e);
