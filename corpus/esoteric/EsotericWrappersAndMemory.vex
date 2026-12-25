@@ -54,15 +54,12 @@ class EsotericWrappersAndMemory {
 
         u32[] slice = buf[2, 6];
         if (slice.len != 4 || slice[0] != 20 || slice[3] != 50) {
-            deconstruct(buf);
             return 1;
         }
-        deconstruct(buf);
 
-        buf = Array(4);
+        deconstruct(buf ? Array(4));
         buf[0] = 99;
         u32 first = buf[0];
-        deconstruct(buf);
         if (first != 99) return 2;
 
         EsotericWrappersAndMemory m = EsotericWrappersAndMemory();
