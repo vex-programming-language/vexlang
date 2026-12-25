@@ -5010,6 +5010,17 @@ bool vex_jit_compile_all(VexJitContext *ctx)
     if (!ctx || (*ctx).unitCount == 0u) {
         return false;
     }
+    for (u32 ui = 0u; ui < (*ctx).unitCount; ui++) {
+        const VexVmUnit *u = (*ctx).units[ui];
+        for (u32 mi = 0u; mi < (*u).methodCount; mi++) {
+            const VexVmMethod *m = &(*u).methods[mi];
+            for (u32 pc = 0u; pc < (*m).instrCount; pc++) {
+                if ((*m).instrs[pc].op == VEX_OP_ALLOC_SLICE_VAL && (*m).instrs[pc].d == 1u) {
+                    return false;
+                }
+            }
+        }
+    }
     i64 t0 = vex_sys_time_nanos();
     u32 totalMethods = 0u;
     for (u32 ui = 0u; ui < (*ctx).unitCount; ui++) {
