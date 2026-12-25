@@ -227,6 +227,45 @@ fn vex_a64_neg(VexArm64Buf *b, u32 rd, u32 rm);
 fn vex_a64_mul(VexArm64Buf *b, u32 rd, u32 rn, u32 rm);
 
 /**
+ * Emits ADD xd, xn, xm, lsl #shift.
+ * @param b     destination buffer
+ * @param rd    destination register
+ * @param rn    unshifted operand
+ * @param rm    shifted operand
+ * @param shift left shift count in 0..63
+ */
+fn vex_a64_add_lsl(VexArm64Buf *b, u32 rd, u32 rn, u32 rm, u32 shift);
+
+/**
+ * Emits SUB xd, xn, xm, lsl #shift.
+ * @param b     destination buffer
+ * @param rd    destination register
+ * @param rn    unshifted minuend
+ * @param rm    shifted subtrahend
+ * @param shift left shift count in 0..63
+ */
+fn vex_a64_sub_lsl(VexArm64Buf *b, u32 rd, u32 rn, u32 rm, u32 shift);
+
+/**
+ * Emits UBFX xd, xn, #0, #width (zero-extending low width bits, equivalent to xn & ((1<<width)-1)).
+ * @param b     destination buffer
+ * @param rd    destination register
+ * @param rn    source register
+ * @param width bit width in 1..63
+ */
+fn vex_a64_ubfx_low(VexArm64Buf *b, u32 rd, u32 rn, u32 width);
+
+/**
+ * Emits MADD xd, xn, xm, xa (xa + xn * xm).
+ * @param b  destination buffer
+ * @param rd destination register
+ * @param rn multiplicand
+ * @param rm multiplier
+ * @param ra addend
+ */
+fn vex_a64_madd(VexArm64Buf *b, u32 rd, u32 rn, u32 rm, u32 ra);
+
+/**
  * Emits MSUB xd, xn, xm, xa (xa - xn * xm).
  * @param b  destination buffer
  * @param rd destination register
@@ -235,6 +274,15 @@ fn vex_a64_mul(VexArm64Buf *b, u32 rd, u32 rn, u32 rm);
  * @param ra minuend
  */
 fn vex_a64_msub(VexArm64Buf *b, u32 rd, u32 rn, u32 rm, u32 ra);
+
+/**
+ * Emits UMULH xd, xn, xm (unsigned high 64 bits of 64x64 multiply).
+ * @param b  destination buffer
+ * @param rd destination register
+ * @param rn first operand
+ * @param rm second operand
+ */
+fn vex_a64_umulh(VexArm64Buf *b, u32 rd, u32 rn, u32 rm);
 
 /**
  * Emits SDIV xd, xn, xm.
@@ -1270,5 +1318,250 @@ fn vex_a64_scvtf_d_x_fbits(VexArm64Buf *b, u32 dd, u32 rn, u32 fbits);
  * @param fbits fractional bit count (1..64)
  */
 fn vex_a64_fcvtzs_x_d_fbits(VexArm64Buf *b, u32 rd, u32 dn, u32 fbits);
+
+/**
+ * Emits FMADD dd, dn, dm, da (da + dn * dm).
+ * @param b  destination buffer
+ * @param dd destination FP register
+ * @param dn multiplicand
+ * @param dm multiplier
+ * @param da addend
+ */
+fn vex_a64_fmadd_d(VexArm64Buf *b, u32 dd, u32 dn, u32 dm, u32 da);
+
+/**
+ * Emits FMSUB dd, dn, dm, da (da - dn * dm).
+ * @param b  destination buffer
+ * @param dd destination FP register
+ * @param dn multiplicand
+ * @param dm multiplier
+ * @param da minuend
+ */
+fn vex_a64_fmsub_d(VexArm64Buf *b, u32 dd, u32 dn, u32 dm, u32 da);
+
+/**
+ * Emits FNMSUB dd, dn, dm, da (dn * dm - da).
+ * @param b  destination buffer
+ * @param dd destination FP register
+ * @param dn multiplicand
+ * @param dm multiplier
+ * @param da subtrahend
+ */
+fn vex_a64_fnmsub_d(VexArm64Buf *b, u32 dd, u32 dn, u32 dm, u32 da);
+
+/**
+ * Emits FCSEL dd, dn, dm, cond.
+ * @param b    destination buffer
+ * @param dd   destination FP register
+ * @param dn   value when cond is true
+ * @param dm   value when cond is false
+ * @param cond condition code
+ */
+fn vex_a64_fcsel_d(VexArm64Buf *b, u32 dd, u32 dn, u32 dm, VexArm64Cond cond);
+
+/**
+ * Emits MOVI dd, #0 (zeroes scalar/vector D register without a GPR).
+ * @param b  destination buffer
+ * @param dd destination FP register
+ */
+fn vex_a64_movi_d_zero(VexArm64Buf *b, u32 dd);
+
+/**
+ * Encodes an IEEE-754 f64 bit-pattern as an ARM64 8-bit FMOV immediate when possible.
+ * @param bits    IEEE-754 binary64 bit pattern
+ * @param outImm8 receives encoded 8-bit immediate on success
+ * @return true when representable as FMOV dd, #imm8
+ */
+bool vex_a64_encode_fmov_d_imm8(u64 bits, u8 *outImm8);
+
+/**
+ * Emits FMOV dd, #imm8.
+ * @param b    destination buffer
+ * @param dd   destination FP register
+ * @param imm8 encoded 8-bit floating-point immediate
+ */
+fn vex_a64_fmov_d_imm8(VexArm64Buf *b, u32 dd, u8 imm8);
+
+/**
+ * Materializes an arbitrary f64 constant into dd using MOVI #0, FMOV #imm8, or scratch GPR.
+ * @param b       destination buffer
+ * @param dd      destination FP register
+ * @param bits    IEEE-754 binary64 bit pattern
+ * @param scratch scratch GPR used only when not representable as immediate
+ */
+fn vex_a64_mov_f64_imm(VexArm64Buf *b, u32 dd, u64 bits, u32 scratch);
+
+/**
+ * Emits STP dt1, dt2, [rn, #byteOff] (signed 8-byte scaled offset).
+ * @param b       destination buffer
+ * @param dt1     first FP register
+ * @param dt2     second FP register
+ * @param rn      base register (31=SP)
+ * @param byteOff signed 8-byte aligned offset in -512..504
+ */
+fn vex_a64_stp_d_off(VexArm64Buf *b, u32 dt1, u32 dt2, u32 rn, i32 byteOff);
+
+/**
+ * Emits LDP dt1, dt2, [rn, #byteOff] (signed 8-byte scaled offset).
+ * @param b       destination buffer
+ * @param dt1     first FP register
+ * @param dt2     second FP register
+ * @param rn      base register (31=SP)
+ * @param byteOff signed 8-byte aligned offset in -512..504
+ */
+fn vex_a64_ldp_d_off(VexArm64Buf *b, u32 dt1, u32 dt2, u32 rn, i32 byteOff);
+
+/**
+ * Emits LDR dt, [xn, xm, lsl #3].
+ * @param b  destination buffer
+ * @param dt destination FP register
+ * @param rn base register
+ * @param rm element index register
+ */
+fn vex_a64_ldr_d_reg_lsl3(VexArm64Buf *b, u32 dt, u32 rn, u32 rm);
+
+/**
+ * Emits STR dt, [xn, xm, lsl #3].
+ * @param b  destination buffer
+ * @param dt source FP register
+ * @param rn base register
+ * @param rm element index register
+ */
+fn vex_a64_str_d_reg_lsl3(VexArm64Buf *b, u32 dt, u32 rn, u32 rm);
+
+/**
+ * Emits LDR st, [xn, xm, lsl #2].
+ * @param b  destination buffer
+ * @param st destination 32-bit FP register
+ * @param rn base register
+ * @param rm element index register
+ */
+fn vex_a64_ldr_s_reg_lsl2(VexArm64Buf *b, u32 st, u32 rn, u32 rm);
+
+/**
+ * Emits STR st, [xn, xm, lsl #2].
+ * @param b  destination buffer
+ * @param st source 32-bit FP register
+ * @param rn base register
+ * @param rm element index register
+ */
+fn vex_a64_str_s_reg_lsl2(VexArm64Buf *b, u32 st, u32 rn, u32 rm);
+
+/**
+ * Emits LDR st, [xn, #byteOff] (4-byte scaled unsigned offset).
+ * @param b       destination buffer
+ * @param st      destination 32-bit FP register
+ * @param rn      base register
+ * @param byteOff 4-byte aligned offset in 0..16380
+ */
+fn vex_a64_ldr_s(VexArm64Buf *b, u32 st, u32 rn, u32 byteOff);
+
+/**
+ * Emits STR st, [xn, #byteOff] (4-byte scaled unsigned offset).
+ * @param b       destination buffer
+ * @param st      source 32-bit FP register
+ * @param rn      base register
+ * @param byteOff 4-byte aligned offset in 0..16380
+ */
+fn vex_a64_str_s(VexArm64Buf *b, u32 st, u32 rn, u32 byteOff);
+
+/**
+ * Emits LDP qt1, qt2, [rn], #byteOff (128-bit NEON post-indexed pair load).
+ * @param b       destination buffer
+ * @param qt1     first vector register
+ * @param qt2     second vector register
+ * @param rn      base register updated in place
+ * @param byteOff signed 16-byte aligned offset in -1024..1008
+ */
+fn vex_a64_ldp_q_post(VexArm64Buf *b, u32 qt1, u32 qt2, u32 rn, i32 byteOff);
+
+/**
+ * Emits STP qt1, qt2, [rn], #byteOff (128-bit NEON post-indexed pair store).
+ * @param b       destination buffer
+ * @param qt1     first vector register
+ * @param qt2     second vector register
+ * @param rn      base register updated in place
+ * @param byteOff signed 16-byte aligned offset in -1024..1008
+ */
+fn vex_a64_stp_q_post(VexArm64Buf *b, u32 qt1, u32 qt2, u32 rn, i32 byteOff);
+
+/**
+ * Emits FADD vd.4s, vn.4s, vm.4s (four f32 lanes).
+ * @param b  destination buffer
+ * @param vd destination vector register
+ * @param vn first source vector register
+ * @param vm second source vector register
+ */
+fn vex_a64_fadd_4s(VexArm64Buf *b, u32 vd, u32 vn, u32 vm);
+
+/**
+ * Emits FSUB vd.4s, vn.4s, vm.4s (four f32 lanes).
+ * @param b  destination buffer
+ * @param vd destination vector register
+ * @param vn first source vector register
+ * @param vm second source vector register
+ */
+fn vex_a64_fsub_4s(VexArm64Buf *b, u32 vd, u32 vn, u32 vm);
+
+/**
+ * Emits FMUL vd.4s, vn.4s, vm.4s (four f32 lanes).
+ * @param b  destination buffer
+ * @param vd destination vector register
+ * @param vn first source vector register
+ * @param vm second source vector register
+ */
+fn vex_a64_fmul_4s(VexArm64Buf *b, u32 vd, u32 vn, u32 vm);
+
+/**
+ * Emits FDIV vd.4s, vn.4s, vm.4s (four f32 lanes).
+ * @param b  destination buffer
+ * @param vd destination vector register
+ * @param vn first source vector register
+ * @param vm second source vector register
+ */
+fn vex_a64_fdiv_4s(VexArm64Buf *b, u32 vd, u32 vn, u32 vm);
+
+/**
+ * Emits FMLA vd.4s, vn.4s, vm.4s (fused multiply-accumulate, four f32 lanes).
+ * @param b  destination buffer
+ * @param vd accumulator and destination vector register
+ * @param vn first multiplicand vector register
+ * @param vm second multiplicand vector register
+ */
+fn vex_a64_fmla_4s(VexArm64Buf *b, u32 vd, u32 vn, u32 vm);
+
+/**
+ * Emits FADDP vd.4s, vn.4s, vm.4s (pairwise float32 sum).
+ * @param b  destination buffer
+ * @param vd destination vector register
+ * @param vn first source vector register
+ * @param vm second source vector register
+ */
+fn vex_a64_faddp_4s(VexArm64Buf *b, u32 vd, u32 vn, u32 vm);
+
+/**
+ * Emits FADDP sd, vn.2s (scalar pairwise float32 sum).
+ * @param b  destination buffer
+ * @param sd destination scalar S register
+ * @param vn source vector register
+ */
+fn vex_a64_faddp_2s(VexArm64Buf *b, u32 sd, u32 vn);
+
+/**
+ * Emits DUP vd.4s, vn.s[0] (broadcast low f32 lane into all four lanes).
+ * @param b  destination buffer
+ * @param vd destination vector register
+ * @param vn source vector register
+ */
+fn vex_a64_dup_4s_s0(VexArm64Buf *b, u32 vd, u32 vn);
+
+/**
+ * Emits MLA vd.4s, vn.4s, vm.4s (integer multiply-accumulate, four 32-bit lanes).
+ * @param b  destination buffer
+ * @param vd accumulator and destination vector register
+ * @param vn first multiplicand vector register
+ * @param vm second multiplicand vector register
+ */
+fn vex_a64_mla_4s(VexArm64Buf *b, u32 vd, u32 vn, u32 vm);
 
 #endif
