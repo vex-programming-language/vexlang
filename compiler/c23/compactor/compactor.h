@@ -352,6 +352,7 @@ typedef struct VexCompLowerer {
     bytes                   breakLocalDepth;
     bytes                   continueLocalDepth;
     bool                    methodTouchesSecure;
+    bool                    emitTrace;
     u64                     methodCaps;
     readonly VexExpr      **synthExprs;
     u32                    *synthMethIdx;
@@ -384,6 +385,14 @@ bool vex_compactor_pack_file(VexCompilerArena *arena,
  * @return previous setting
  */
 bool vex_compactor_set_allow_gpu_shell_out(bool allow);
+
+/**
+ * Controls whether `#test` method bodies are lowered into `.vexc` bytecode.
+ * Defaults to false so production binaries omit test bodies.
+ * @param include true to emit `#test` methods (`__vex_test_0`, ...), false to omit
+ * @return previous setting
+ */
+bool vex_compactor_set_include_tests(bool include);
 
 /**
  * Serializes a VexCompUnit into an arena-allocated binary .vexc byte buffer.
