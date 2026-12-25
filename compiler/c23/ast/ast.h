@@ -188,6 +188,7 @@ typedef struct VexSwitchCase {
     bytes     caseGenericArgCount;
     bool      caseIsSlice;
     VexStr    caseVarName;
+    VexExpr  *guard;
     VexStmt **body;
     bytes     bodyCount;
     u32       line;
@@ -530,7 +531,11 @@ typedef struct VexMethod {
     u32          discreteLocalY;
     u32          discreteLocalZ;
     bool         isNotNull;
+    bool         isNonZero;
+    bool         isAbsolute;
     bool         isExport;
+    bool         isTest;
+    VexStr       testLabel;
     bool         hasSelf;
     bool         isVariadic;
     VexParam    *params;
