@@ -700,7 +700,7 @@ bool vex_front_compile_source(const char *src, size_t srcLen, const char *virtua
         static readonly string preludeNames[] = {
             "Primitive", "AnnotationTarget", "AnnotationRetention", "AnnotationCategory", "Annotation",
             "Array", "Atomic", "Coexist", "Final", "Future", "Lazy", "Mail", "Maybe",
-            "Paged", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual",
+            "Paged", "Probable", "Reactive", "Secure", "Sync", "Transient", "Try", "Virtual",
             "Vec2", "Vec3", "Vec4", "Mat2", "Mat3", "Mat4", "Rect"
         };
         bytes preludeCount = sizeof(preludeNames) / sizeof(preludeNames[0]);
@@ -778,6 +778,30 @@ bool vex_front_compile_source(const char *src, size_t srcLen, const char *virtua
                                                  files[parsedIdx].nestedClasses[nIdx])) {
                         ok = false;
                         break;
+                    }
+                }
+            }
+            bool errorLoaded = false;
+            for (bytes k = 0u; k < fileCount; k++) {
+                if (VexStr_equalsC(files[k].className, "Error")) {
+                    errorLoaded = true;
+                    break;
+                }
+            }
+            if (!errorLoaded && ok) {
+                bytes eplen = dlen + 24u;
+                char *epath = (char *) VexCompilerArena_alloc(&arena, eplen);
+                snprintf(epath, eplen, "%s/../error/Error.vex", primDir);
+                if (VexFront_fileExists(epath)) {
+                    bytes eSrcLen = 0u;
+                    char *eSrc = VexFront_readFileArena(&arena, epath, &eSrcLen);
+                    if (eSrc) {
+                        VexTokenList etoks;
+                        VexFile eFile;
+                        if (vex_lex_all(&arena, eSrc, eSrcLen, epath, &etoks) &&
+                            vex_parse_file(&arena, &etoks, epath, eSrc, &eFile)) {
+                            (discard) VexFront_appendFileSlot(&arena, &files, &fileCount, &fileCap, eFile);
+                        }
                     }
                 }
             }
@@ -1528,7 +1552,7 @@ bool vex_front_analyze_source(const char *src, size_t srcLen, const char *virtua
         static readonly string preludeNames[] = {
             "Primitive", "AnnotationTarget", "AnnotationRetention", "AnnotationCategory", "Annotation",
             "Array", "Atomic", "Coexist", "Final", "Future", "Lazy", "Mail", "Maybe",
-            "Paged", "Probable", "Reactive", "Secure", "Sync", "Transient", "Virtual",
+            "Paged", "Probable", "Reactive", "Secure", "Sync", "Transient", "Try", "Virtual",
             "Vec2", "Vec3", "Vec4", "Mat2", "Mat3", "Mat4", "Rect"
         };
         bytes preludeCount = sizeof(preludeNames) / sizeof(preludeNames[0]);
@@ -1601,6 +1625,30 @@ bool vex_front_analyze_source(const char *src, size_t srcLen, const char *virtua
                 for (bytes nIdx = 0u; nIdx < files[parsedIdx].nestedClassCount; nIdx++) {
                     (discard) VexFront_appendFileSlot(&arena, &files, &fileCount, &fileCap,
                                                       files[parsedIdx].nestedClasses[nIdx]);
+                }
+            }
+            bool errorLoaded = false;
+            for (bytes k = 0u; k < fileCount; k++) {
+                if (VexStr_equalsC(files[k].className, "Error")) {
+                    errorLoaded = true;
+                    break;
+                }
+            }
+            if (!errorLoaded) {
+                bytes eplen = dlen + 24u;
+                char *epath = (char *) VexCompilerArena_alloc(&arena, eplen);
+                snprintf(epath, eplen, "%s/../error/Error.vex", primDir);
+                if (VexFront_fileExists(epath)) {
+                    bytes eSrcLen = 0u;
+                    char *eSrc = VexFront_readFileArena(&arena, epath, &eSrcLen);
+                    if (eSrc) {
+                        VexTokenList etoks;
+                        VexFile eFile;
+                        if (vex_lex_all(&arena, eSrc, eSrcLen, epath, &etoks) &&
+                            vex_parse_file(&arena, &etoks, epath, eSrc, &eFile)) {
+                            (discard) VexFront_appendFileSlot(&arena, &files, &fileCount, &fileCap, eFile);
+                        }
+                    }
                 }
             }
         }
