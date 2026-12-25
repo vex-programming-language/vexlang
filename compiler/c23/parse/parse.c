@@ -463,6 +463,7 @@ bool VexParser_isExprStart(VexTokenKind kind)
         case VEX_TOK_MINUS:
         case VEX_TOK_BANG:
         case VEX_TOK_TILDE:
+        case VEX_TOK_AMP:
         case VEX_TOK_PLUS_PLUS:
         case VEX_TOK_MINUS_MINUS:
             return true;
@@ -1714,7 +1715,12 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
         u32 discreteLocalY = 0u;
         u32 discreteLocalZ = 0u;
         bool isNotNull = false;
+        bool isNonZero = false;
+        bool isAbsolute = false;
         bool isExport = false;
+        bool isTest = false;
+        VexStr testLabel;
+        memset(&testLabel, 0, sizeof(VexStr));
         bool isPrimitive = false;
         bool isScalar = false;
         bool isCloseable = false;
@@ -1760,12 +1766,23 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
                             }
                             break;
                         case ANNOT_NOTNULL:   isNotNull = true; break;
+                        case ANNOT_NONZERO:   isNonZero = true; break;
+                        case ANNOT_ABSOLUTE:  isAbsolute = true; break;
                         case ANNOT_EXPORT:    isExport = true; break;
                         case ANNOT_FINAL:     isFinal = true; break;
                         case ANNOT_INTRINSIC: isIntrinsic = true; break;
                         case ANNOT_REFLECT: isInterface = true; break;
                         case ANNOT_GETTER:    isGetter = true; break;
                         case ANNOT_SETTER:    isSetter = true; break;
+                        case ANNOT_TEST:
+                            isTest = true;
+                            if (use.argCount >= 1u && use.args[0] &&
+                                (*use.args[0]).kind == VEX_EXPR_STRING) {
+                                testLabel = (*use.args[0]).as.lit;
+                            } else if (use.firstArg.len > 0u) {
+                                testLabel = use.firstArg;
+                            }
+                            break;
                         case ANNOT_PRIMITIVE: isPrimitive = true; break;
                         case ANNOT_SCALAR:    isScalar = true; break;
                         case ANNOT_CLOSEABLE: isCloseable = true; break;
@@ -1942,7 +1959,11 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
             m.discreteLocalY = discreteLocalY;
             m.discreteLocalZ = discreteLocalZ;
             m.isNotNull = isNotNull;
+            m.isNonZero = isNonZero;
+            m.isAbsolute = isAbsolute;
             m.isExport = isExport;
+            m.isTest = isTest;
+            m.testLabel = testLabel;
             m.annots = mAnnots;
             m.annotCount = mAnnotCount;
             m.line = nm.line;
@@ -2018,7 +2039,11 @@ static fn VexParser_parseClassBody(VexParser *p, VexFile *rootFile, VexFile *out
                 m.discreteLocalY = discreteLocalY;
                 m.discreteLocalZ = discreteLocalZ;
                 m.isNotNull = isNotNull;
+                m.isNonZero = isNonZero;
+                m.isAbsolute = isAbsolute;
                 m.isExport = isExport;
+                m.isTest = isTest;
+                m.testLabel = testLabel;
                 m.annots = mAnnots;
                 m.annotCount = mAnnotCount;
                 m.line = ty.line;
