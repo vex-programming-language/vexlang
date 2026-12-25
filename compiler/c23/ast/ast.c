@@ -183,6 +183,10 @@ bool vex_ast_walk_stmts(VexStmt *readonly *stmts,
                             return false;
                         }
                     }
+                    if ((*s).as.switchStmt.cases[c].guard &&
+                        !vex_ast_walk_expr((*s).as.switchStmt.cases[c].guard, onExpr, onStmt, ud)) {
+                        return false;
+                    }
                     if (!vex_ast_walk_stmts((*s).as.switchStmt.cases[c].body,
                                             (*s).as.switchStmt.cases[c].bodyCount, onExpr, onStmt, ud)) {
                         return false;
