@@ -30,6 +30,9 @@ static fn VexCheck_checkArrayCtorDims(VexScope *sc, VexStr dstType, const VexStr
         return;
     }
     bytes givenDims = (*rhs).as.call.argCount;
+    if (givenDims == 0u) {
+        return;
+    }
     if (givenDims != expectedDims) {
         vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, line, col,
                           "[ARRAY-DIM] Array(...) constructor requires %zu dimension argument(s) for %zuD array type, got %zu",
@@ -1173,7 +1176,14 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                     bool prevAssignHasExp = (*sc).hasExpectedRet;
                     VexStr prevAssignExpTy = (*sc).expectedRetType;
                     bool prevAssignExpSl = (*sc).expectedRetIsSlice;
-                    if ((*s).as.assign.op == VEX_TOK_ASSIGN && (*s).as.assign.target) {
+                    bool isBareScalarBitAssign = false;
+                    if ((*s).as.assign.target && (*(*s).as.assign.target).kind == VEX_EXPR_INDEX) {
+                        VexInferredType bOt = VexCheck_inferType(sc, (*(*s).as.assign.target).as.index.object);
+                        if (bOt.isKnown && !bOt.isSlice && VexCheck_scalarBitLaneBits(bOt.name) > 0u) {
+                            isBareScalarBitAssign = true;
+                        }
+                    }
+                    if ((*s).as.assign.op == VEX_TOK_ASSIGN && (*s).as.assign.target && !isBareScalarBitAssign) {
                         VexInferredType tgtExp = VexCheck_inferType(sc, (*s).as.assign.target);
                         if (tgtExp.isKnown && tgtExp.name.len > 0u) {
                             (*sc).expectedRetType = tgtExp.name;
@@ -1189,17 +1199,66 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                 }
                 {
                     readonly VexExpr *atgt = (*s).as.assign.target;
-                    if ((*atgt).kind == VEX_EXPR_CAST && !(*atgt).as.cast.isDiscard &&
+                    bool isExplicitBitViewAssign = (*atgt).kind == VEX_EXPR_CAST && !(*atgt).as.cast.isDiscard &&
                         !(*atgt).as.cast.isAtomicCast && !(*atgt).as.cast.isSlice &&
                         vex_prim_is_bits((*atgt).as.cast.typeName) &&
-                        (*atgt).as.cast.operand && (*(*atgt).as.cast.operand).kind == VEX_EXPR_INDEX) {
+                        (*atgt).as.cast.operand && (*(*atgt).as.cast.operand).kind == VEX_EXPR_INDEX;
+                    bool isBareBitViewAssign = false;
+                    VexInferredType bareBaseTy;
+                    memset(&bareBaseTy, 0, sizeof(bareBaseTy));
+                    if (!isExplicitBitViewAssign && (*atgt).kind == VEX_EXPR_INDEX) {
+                        bareBaseTy = VexCheck_inferType(sc, (*atgt).as.index.object);
+                        if (bareBaseTy.isKnown && !bareBaseTy.isSlice &&
+                            VexCheck_scalarBitLaneBits(bareBaseTy.name) > 0u) {
+                            isBareBitViewAssign = true;
+                        }
+                    }
+                    if (isExplicitBitViewAssign || isBareBitViewAssign) {
                         if ((*s).as.assign.op != VEX_TOK_ASSIGN) {
                             vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*s).line), (u32)((*s).col),
                                               "[BIT-VIEW] only plain '=' assignment is supported on bit-lane views");
                             (*sc).hadError = true;
                         }
-                        VexCheck_exprLiveness(sc, atgt);
-                        readonly VexExpr *base = (*(*atgt).as.cast.operand).as.index.object;
+                        readonly VexExpr *idxExpr = isExplicitBitViewAssign ? (*atgt).as.cast.operand : atgt;
+                        readonly VexExpr *base = (*idxExpr).as.index.object;
+                        VexStr laneTy = isExplicitBitViewAssign ? (*atgt).as.cast.typeName : VexStr_fromC("bit1");
+                        u32 baseBits = 0u;
+                        if (isExplicitBitViewAssign) {
+                            VexCheck_exprLiveness(sc, atgt);
+                            VexInferredType ebt = VexCheck_inferType(sc, base);
+                            baseBits = (ebt.isKnown && !ebt.isSlice) ? VexCheck_scalarBitLaneBits(ebt.name) : 0u;
+                        } else {
+                            baseBits = VexCheck_scalarBitLaneBits(bareBaseTy.name);
+                            VexCheck_exprLiveness(sc, base);
+                            bool prevInIdx = (*sc).inIndexExpr;
+                            (*sc).inIndexExpr = true;
+                            VexCheck_exprLiveness(sc, (*idxExpr).as.index.index);
+                            VexInferredType it = VexCheck_inferType(sc, (*idxExpr).as.index.index);
+                            (*sc).inIndexExpr = prevInIdx;
+                            if (it.isKnown && (it.isSlice || (!VexCheck_isIntType(it.name) &&
+                                                              !VexStr_equalsC(it.name, "int_lit") &&
+                                                              !VexStr_equalsC(it.name, "utf8")))) {
+                                vex_err_index_index_expression_must_integer_type((*sc).filename, (u32)((*s).line), (u32)((*s).col),
+                                                                                 VexStr_fromParts(it.name.data, (bytes)((i32) it.name.len)),
+                                                                                 it.isSlice ? "[]" : "");
+                                (*sc).hadError = true;
+                            }
+                            VexInferredType rt0 = VexCheck_inferType(sc, (*s).as.assign.value);
+                            if (rt0.isKnown && !rt0.isSlice &&
+                                !VexStr_equalsC(rt0.name, "int_lit") &&
+                                !VexStr_equalsC(rt0.name, "float_lit")) {
+                                VexStr mapped = VexCheck_bitLaneTypeForTarget(rt0.name, baseBits);
+                                if (mapped.len > 0u) {
+                                    laneTy = mapped;
+                                } else {
+                                    vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*s).line), (u32)((*s).col),
+                                                      "[BIT-VIEW] cannot assign %.*s to %u-bit scalar '%.*s' bit-lane",
+                                                      (int) rt0.name.len, rt0.name.data, baseBits,
+                                                      (int) bareBaseTy.name.len, bareBaseTy.name.data);
+                                    (*sc).hadError = true;
+                                }
+                            }
+                        }
                         if (base && (*base).kind == VEX_EXPR_IDENT) {
                             VexLocalVar *bv = VexScope_find(sc, (*base).as.lit);
                             if (bv) {
@@ -1223,7 +1282,26 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                                               "[BIT-VIEW] bit-lane assignment target must be a mutable variable or field");
                             (*sc).hadError = true;
                         }
-                        u32 laneW = VexCheck_bitLaneWidth((*atgt).as.cast.typeName);
+                        u32 laneW = VexCheck_bitLaneWidth(laneTy);
+                        if (isBareBitViewAssign && baseBits > 0u && laneW > 0u && (baseBits % laneW) == 0u) {
+                            u32 lanes = baseBits / laneW;
+                            i64 cIdx = 0;
+                            if (VexCheck_evalConstIntWithLast((*idxExpr).as.index.index, (i64)(lanes - 1u), &cIdx) &&
+                                (cIdx < 0 || cIdx >= (i64) lanes)) {
+                                vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*s).line), (u32)((*s).col),
+                                                  "[BIT-VIEW] bit-lane index %lld out of bounds for %u-bit scalar divided into %u %.*s lanes (0..%u)",
+                                                  (long long) cIdx, baseBits, lanes,
+                                                  (int) laneTy.len, laneTy.data,
+                                                  lanes - 1u);
+                                (*sc).hadError = true;
+                            } else if (lanes == 1u) {
+                                vex_diag_emit_raw(VEX_DIAG_WARN, (*sc).filename, (u32)((*s).line), (u32)((*s).col),
+                                                  "%s:%u:%u: warning [W-BIT-VIEW]: redundant single-lane index [0] on %u-bit scalar '%.*s' (%.*s already covers the full value)\n",
+                                                  (*sc).filename, (u32)((*s).line), (u32)((*s).col),
+                                                  baseBits, (int) bareBaseTy.name.len, bareBaseTy.name.data,
+                                                  (int) laneTy.len, laneTy.data);
+                            }
+                        }
                         i64 rhsConst = 0;
                         if (laneW > 0u && VexCheck_evalConstInt((*s).as.assign.value, &rhsConst)) {
                             if (rhsConst < 0 || (laneW < 64u && (u64) rhsConst >= (1ULL << laneW))) {
@@ -1231,21 +1309,23 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                                 vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*s).line), (u32)((*s).col),
                                                   "[BIT-VIEW] value %lld out of range for %.*s lane (0..%llu)",
                                                   (long long) rhsConst,
-                                                  (int)(*atgt).as.cast.typeName.len, (*atgt).as.cast.typeName.data,
+                                                  (int) laneTy.len, laneTy.data,
                                                   (unsigned long long) maxV);
                                 (*sc).hadError = true;
                             }
                         } else {
                             VexInferredType rt = VexCheck_inferType(sc, (*s).as.assign.value);
                             if (rt.isKnown && (rt.isSlice || (!VexCheck_isIntType(rt.name) &&
+                                                              !VexCheck_isFloatType(rt.name) &&
                                                               !vex_prim_is_bits(rt.name) &&
                                                               !VexStr_equalsC(rt.name, "bool") &&
                                                               !VexStr_equalsC(rt.name, "int_lit") &&
-                                                              !VexStr_equalsC(rt.name, "utf8")))) {
+                                                              !VexStr_equalsC(rt.name, "utf8") &&
+                                                              !VexStr_equalsC(rt.name, "rgba8")))) {
                                 vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*s).line), (u32)((*s).col),
                                                   "[BIT-VIEW] cannot assign %.*s%s to %.*s bit-lane",
                                                   (int)rt.name.len, rt.name.data, rt.isSlice ? "[]" : "",
-                                                  (int)(*atgt).as.cast.typeName.len, (*atgt).as.cast.typeName.data);
+                                                  (int) laneTy.len, laneTy.data);
                                 (*sc).hadError = true;
                             }
                         }
@@ -2114,12 +2194,47 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                                      !VexScope_find(sc, (*(*iterExpr).as.slice.object).as.lit) &&
                                      VexCheck_isTypeName(sc, (*(*iterExpr).as.slice.object).as.lit);
                 VexStr loopTy = (*s).as.forIn.typeName;
-                bool isBareRange = !isScalarRange && iterExpr &&
+                bool isSteppedRange = false;
+                if (!isScalarRange && iterExpr &&
+                    (*iterExpr).kind == VEX_EXPR_VIEW_LIT &&
+                    (*iterExpr).as.viewLit.itemCount == 2u &&
+                    !(*s).as.forIn.isSlice &&
+                    (loopTy.len == 0u || VexCheck_isIntType(loopTy))) {
+                    VexInferredType firstTy = VexCheck_inferType(sc, (*iterExpr).as.viewLit.items[0]);
+                    if (firstTy.isKnown && !firstTy.isSlice &&
+                        (VexStr_equalsC(firstTy.name, "range") || VexStr_equalsC(firstTy.name, "Range"))) {
+                        isSteppedRange = true;
+                    }
+                }
+                bool isBareRange = !isScalarRange && !isSteppedRange && iterExpr &&
                                    (*iterExpr).kind == VEX_EXPR_VIEW_LIT &&
                                    ((*iterExpr).as.viewLit.itemCount == 2u || (*iterExpr).as.viewLit.itemCount == 3u) &&
                                    !(*s).as.forIn.isSlice &&
                                    (loopTy.len == 0u || VexCheck_isIntType(loopTy));
-                if (isScalarRange || isBareRange) {
+                if (isSteppedRange) {
+                    readonly VexExpr *rBase = (*iterExpr).as.viewLit.items[0];
+                    readonly VexExpr *rStep = (*iterExpr).as.viewLit.items[1];
+                    VexCheck_exprLiveness(sc, rBase);
+                    VexCheck_exprLiveness(sc, rStep);
+                    if (rStep) {
+                        VexInferredType spt = VexCheck_inferType(sc, rStep);
+                        if (spt.isKnown && (spt.isSlice || (!VexCheck_isIntType(spt.name) && !VexStr_equalsC(spt.name, "int_lit")))) {
+                            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*rStep).line), (u32)((*rStep).col),
+                                              "[RANGE] scalar range step must be an integer, got '%.*s%s'",
+                                              (int) spt.name.len, spt.name.data, spt.isSlice ? "[]" : "");
+                            (*sc).hadError = true;
+                        }
+                        i64 stepConst = 1;
+                        if (VexCheck_evalConstIntWithInits(rStep, nullptr, 0u, &stepConst) && stepConst == 0) {
+                            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*iterExpr).line), (u32)((*iterExpr).col),
+                                              "[RANGE] scalar range step cannot be 0 (infinite loop)");
+                            (*sc).hadError = true;
+                        }
+                    }
+                    if (loopTy.len == 0u) {
+                        loopTy = VexStr_fromC("u64");
+                    }
+                } else if (isScalarRange || isBareRange) {
                     VexStr rangeTy = isScalarRange
                                          ? (*(*iterExpr).as.slice.object).as.lit
                                          : (loopTy.len > 0u ? loopTy : VexStr_fromC("i32"));
@@ -2371,6 +2486,18 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                         (*cv).genericArgs = (*s).as.switchStmt.cases[c].caseGenericArgs;
                         (*cv).genericArgCount = (*s).as.switchStmt.cases[c].caseGenericArgCount;
                         (*cv).wasRead = true;
+                    }
+                    if ((*s).as.switchStmt.cases[c].guard) {
+                        readonly VexExpr *gexpr = (*s).as.switchStmt.cases[c].guard;
+                        VexCheck_exprLiveness(sc, gexpr);
+                        VexInferredType gty = VexCheck_inferType(sc, gexpr);
+                        if (gty.isKnown && (gty.isSlice || !VexStr_equalsC(gty.name, "bool"))) {
+                            vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*gexpr).line), (u32)((*gexpr).col),
+                                              "%s:%u:%u: error: [SWITCH]: case guard expression must have type 'bool' (got '%.*s%s')\n",
+                                              (*sc).filename, (u32)((*gexpr).line), (u32)((*gexpr).col),
+                                              (i32) gty.name.len, gty.name.data, gty.isSlice ? "[]" : "");
+                            (*sc).hadError = true;
+                        }
                     }
                     (*sc).branchDepth = (*sc).branchDepth + 1u;
                     VexCheck_stmts(sc, (*s).as.switchStmt.cases[c].body, (*s).as.switchStmt.cases[c].bodyCount);
@@ -2994,6 +3121,9 @@ static fn VexPlanned_walkStmts(VexPlannedCtx *pc, VexStmt *readonly *stmts, byte
                         for (bytes g = 0u; g < (*s).as.switchStmt.cases[c].caseGenericArgCount; g++) {
                             VexPlanned_markImportType(pc, (*s).as.switchStmt.cases[c].caseGenericArgs[g]);
                         }
+                    }
+                    if ((*s).as.switchStmt.cases[c].guard) {
+                        VexPlanned_walkExpr(pc, (*s).as.switchStmt.cases[c].guard);
                     }
                     VexPlanned_walkStmts(pc, (*s).as.switchStmt.cases[c].body, (*s).as.switchStmt.cases[c].bodyCount);
                 }
