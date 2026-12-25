@@ -146,6 +146,7 @@ typedef struct VexDocSlot {
     bool   isUnsigned;
     bool   isLocalArray;
     bool   isMaybe;
+    bool   isTry;
     bool   isSync;
     bool   isOwnedAlloc;
     bool   isCloseable;
