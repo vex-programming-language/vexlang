@@ -388,6 +388,10 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                 VexCheck_checkGenericBounds(sc, allocName, (*e).as.index.genericArgs,
                                             (*e).as.index.genericArgCount, (*e).line, (*e).col);
             }
+            bool prevIdxObjHasExp = (*sc).hasExpectedRet;
+            VexStr prevIdxObjExpTy = (*sc).expectedRetType;
+            bool prevIdxObjExpSl = (*sc).expectedRetIsSlice;
+            (*sc).hasExpectedRet = false;
             VexCheck_exprLiveness(sc, (*e).as.index.object);
             bool prevInIdx = (*sc).inIndexExpr;
             if (!isBlockAlloc) {
@@ -396,6 +400,9 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
             VexCheck_exprLiveness(sc, (*e).as.index.index);
             VexInferredType it = VexCheck_inferType(sc, (*e).as.index.index);
             (*sc).inIndexExpr = prevInIdx;
+            (*sc).hasExpectedRet = prevIdxObjHasExp;
+            (*sc).expectedRetType = prevIdxObjExpTy;
+            (*sc).expectedRetIsSlice = prevIdxObjExpSl;
             if (!isBlockAlloc && (*e).as.index.index &&
                 (*(*e).as.index.index).kind == VEX_EXPR_VIEW_LIT &&
                 (*(*e).as.index.index).as.viewLit.itemCount == 3u) {
@@ -449,17 +456,35 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                     }
                 }
                 if (!isBlockAlloc) {
+                    bool prevBtHasExp = (*sc).hasExpectedRet;
+                    (*sc).hasExpectedRet = false;
                     VexInferredType ot = VexCheck_inferType(sc, (*e).as.index.object);
+                    (*sc).hasExpectedRet = prevBtHasExp;
                     if (ot.isKnown && !ot.isSlice) {
                         u32 baseBits = VexCheck_scalarBitLaneBits(ot.name);
                         if (baseBits > 0u) {
+                            VexStr laneTy = VexCheck_inferredBitLaneType(sc, baseBits);
+                            u32 laneW = VexCheck_bitLaneWidth(laneTy);
+                            if (laneW == 0u || laneW > baseBits || (baseBits % laneW) != 0u) {
+                                laneW = 1u;
+                                laneTy = VexStr_fromC("bit1");
+                            }
+                            u32 lanes = baseBits / laneW;
                             i64 cIdx = 0;
-                            if (VexCheck_evalConstIntWithLast((*e).as.index.index, (i64)(baseBits - 1u), &cIdx) &&
-                                (cIdx < 0 || cIdx >= (i64) baseBits)) {
+                            if (VexCheck_evalConstIntWithLast((*e).as.index.index, (i64)(lanes - 1u), &cIdx) &&
+                                (cIdx < 0 || cIdx >= (i64) lanes)) {
                                 vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
-                                                  "[BIT-VIEW] bit-lane index %lld out of bounds for %u-bit scalar divided into %u bit1 lanes (0..%u)",
-                                                  (long long) cIdx, baseBits, baseBits, baseBits - 1u);
+                                                  "[BIT-VIEW] bit-lane index %lld out of bounds for %u-bit scalar divided into %u %.*s lanes (0..%u)",
+                                                  (long long) cIdx, baseBits, lanes,
+                                                  (int) laneTy.len, laneTy.data,
+                                                  lanes - 1u);
                                 (*sc).hadError = true;
+                            } else if (lanes == 1u) {
+                                vex_diag_emit_raw(VEX_DIAG_WARN, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                                  "%s:%u:%u: warning [W-BIT-VIEW]: redundant single-lane index [0] on %u-bit scalar '%.*s' (%.*s already covers the full value)\n",
+                                                  (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                                  baseBits, (int) ot.name.len, ot.name.data,
+                                                  (int) laneTy.len, laneTy.data);
                             }
                         }
                     }
@@ -605,6 +630,12 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                                           (int)(*e).as.cast.typeName.len, (*e).as.cast.typeName.data,
                                           lanes - 1u);
                         (*sc).hadError = true;
+                    } else if (lanes == 1u) {
+                        vex_diag_emit_raw(VEX_DIAG_WARN, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                          "%s:%u:%u: warning [W-BIT-VIEW]: redundant single-lane index [0] on %u-bit scalar '%.*s' (%.*s already covers the full value)\n",
+                                          (*sc).filename, (u32)((*e).line), (u32)((*e).col),
+                                          baseBits, (int) bt.name.len, bt.name.data,
+                                          (int)(*e).as.cast.typeName.len, (*e).as.cast.typeName.data);
                     }
                 }
                 break;
@@ -1134,9 +1165,7 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                         }
                         if (VexStr_equalsC((*instCls).className, "Array")) {
                             if ((*e).as.call.argCount == 0u) {
-                                vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*e).line), (u32)((*e).col),
-                                                  "[ARRAY-DIM] Array(...) constructor requires at least 1 dimension argument");
-                                (*sc).hadError = true;
+                                vex_warn_w_mem_009_array_empty_allocates_zero_length((*sc).filename, (u32)((*e).line), (u32)((*e).col));
                             } else {
                                 for (bytes ai = 0u; ai < (*e).as.call.argCount; ai++) {
                                     VexInferredType at = VexCheck_inferType(sc, (*e).as.call.args[ai]);
@@ -1860,6 +1889,25 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
         }
 
         case VEX_EXPR_UNARY:
+            if ((*e).as.unary.op == VEX_TOK_AMP) {
+                bool prevAmpHasExp = (*sc).hasExpectedRet;
+                (*sc).hasExpectedRet = false;
+                VexCheck_exprLiveness(sc, (*e).as.unary.operand);
+                (*sc).hasExpectedRet = prevAmpHasExp;
+                readonly VexExpr *aop = (*e).as.unary.operand;
+                VexExprKind ak = aop ? (*aop).kind : VEX_EXPR_NULL;
+                bool isBareType = (ak == VEX_EXPR_IDENT &&
+                                   !VexScope_find(sc, (*aop).as.lit) &&
+                                   (!(*sc).currentFile || !VexCheck_findModVar((*sc).currentFile, (*aop).as.lit)) &&
+                                   VexCheck_isTypeName(sc, (*aop).as.lit));
+                if (!aop || isBareType ||
+                    (ak != VEX_EXPR_IDENT && ak != VEX_EXPR_MEMBER && ak != VEX_EXPR_INDEX &&
+                     ak != VEX_EXPR_STRING && ak != VEX_EXPR_SELF)) {
+                    vex_err_addr_object_address_requires_addressable_variable((*sc).filename, (u32)((*e).line), (u32)((*e).col));
+                    (*sc).hadError = true;
+                }
+                break;
+            }
             VexCheck_exprLiveness(sc, (*e).as.unary.operand);
             if ((*e).as.unary.op == VEX_TOK_BANG) {
                 readonly VexExpr *op = (*e).as.unary.operand;
@@ -2090,7 +2138,7 @@ fn VexCheck_switchExhaustive(VexScope *sc, readonly VexStmt *s)
                                           (i32) (*pdecl).name.len, (*pdecl).name.data,
                                           (i32) (*pdecl).name.len, (*pdecl).name.data);
                         (*sc).hadError = true;
-                    } else if (tagIdx < 64u) {
+                    } else if (tagIdx < 64u && !(*cs).guard) {
                         seen[tagIdx] = true;
                     }
                 }
@@ -2149,13 +2197,15 @@ fn VexCheck_switchExhaustive(VexScope *sc, readonly VexStmt *s)
                     (*sc).hadError = true;
                 }
             }
-            for (bytes k = c + 1u; k < (*s).as.switchStmt.caseCount; k++) {
-                readonly VexSwitchCase *other = &(*s).as.switchStmt.cases[k];
-                if ((*other).isTypeCase && (*other).caseIsSlice == (*cs).caseIsSlice &&
-                    (VexStr_equals((*other).caseTypeName, (*cs).caseTypeName) ||
-                     Primitive_areEquivalent((*other).caseTypeName, (*cs).caseTypeName))) {
-                    vex_err_dup_case_duplicate_case_label_switch((*sc).filename, (u32)((*other).line));
-                    (*sc).hadError = true;
+            if (!(*cs).guard) {
+                for (bytes k = c + 1u; k < (*s).as.switchStmt.caseCount; k++) {
+                    readonly VexSwitchCase *other = &(*s).as.switchStmt.cases[k];
+                    if ((*other).isTypeCase && (*other).caseIsSlice == (*cs).caseIsSlice &&
+                        (VexStr_equals((*other).caseTypeName, (*cs).caseTypeName) ||
+                         Primitive_areEquivalent((*other).caseTypeName, (*cs).caseTypeName))) {
+                        vex_err_dup_case_duplicate_case_label_switch((*sc).filename, (u32)((*other).line));
+                        (*sc).hadError = true;
+                    }
                 }
             }
         }
@@ -2164,6 +2214,7 @@ fn VexCheck_switchExhaustive(VexScope *sc, readonly VexStmt *s)
                 bool covered = false;
                 for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
                     if ((*s).as.switchStmt.cases[c].isTypeCase &&
+                        !(*s).as.switchStmt.cases[c].guard &&
                         VexCheck_coexistArmMatchesCase(arms[ai], &(*s).as.switchStmt.cases[c])) {
                         covered = true;
                         break;
@@ -2217,15 +2268,17 @@ fn VexCheck_switchExhaustive(VexScope *sc, readonly VexStmt *s)
                     (*sc).hadError = true;
                 }
             }
-            for (bytes k = c + 1u; k < (*s).as.switchStmt.caseCount; k++) {
-                if ((*s).as.switchStmt.cases[k].isDefault) {
-                    continue;
-                }
-                for (bytes vj = 0u; vj < (*s).as.switchStmt.cases[k].valueCount; vj++) {
-                    readonly VexExpr *v2 = (*s).as.switchStmt.cases[k].values[vj];
-                    if (VexCheck_caseValuesEqual(v1, v2)) {
-                        vex_err_dup_case_duplicate_case_label_switch((*sc).filename, (u32)((*s).as.switchStmt.cases[k].line));
-                        (*sc).hadError = true;
+            if (!(*s).as.switchStmt.cases[c].guard) {
+                for (bytes k = c + 1u; k < (*s).as.switchStmt.caseCount; k++) {
+                    if ((*s).as.switchStmt.cases[k].isDefault) {
+                        continue;
+                    }
+                    for (bytes vj = 0u; vj < (*s).as.switchStmt.cases[k].valueCount; vj++) {
+                        readonly VexExpr *v2 = (*s).as.switchStmt.cases[k].values[vj];
+                        if (VexCheck_caseValuesEqual(v1, v2)) {
+                            vex_err_dup_case_duplicate_case_label_switch((*sc).filename, (u32)((*s).as.switchStmt.cases[k].line));
+                            (*sc).hadError = true;
+                        }
                     }
                 }
             }
@@ -2242,6 +2295,9 @@ fn VexCheck_switchExhaustive(VexScope *sc, readonly VexStmt *s)
         VexStr vname = (*ed).variants[vi];
         bool covered = false;
         for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
+            if ((*s).as.switchStmt.cases[c].guard) {
+                continue;
+            }
             for (bytes k = 0u; k < (*s).as.switchStmt.cases[c].valueCount; k++) {
                 readonly VexExpr *val = (*s).as.switchStmt.cases[c].values[k];
                 if (VexCheck_caseMatchesEnumVariant(val, (*ed).name, vname)) {
@@ -2299,6 +2355,7 @@ static bool VexCheck_switchCoversAll(VexScope *sc, readonly VexStmt *s)
             bool covered = false;
             for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
                 if ((*s).as.switchStmt.cases[c].isTypeCase &&
+                    !(*s).as.switchStmt.cases[c].guard &&
                     VexCheck_coexistArmMatchesCase(arms[ai], &(*s).as.switchStmt.cases[c])) {
                     covered = true;
                     break;
@@ -2315,6 +2372,9 @@ static bool VexCheck_switchCoversAll(VexScope *sc, readonly VexStmt *s)
         for (bytes vi = 0u; vi < (*pdecl).variantCount; vi++) {
             bool covered = false;
             for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
+                if ((*s).as.switchStmt.cases[c].guard) {
+                    continue;
+                }
                 for (bytes k = 0u; k < (*s).as.switchStmt.cases[c].valueCount; k++) {
                     readonly VexExpr *val = (*s).as.switchStmt.cases[c].values[k];
                     if (VexCheck_caseMatchesEnumVariant(val, (*pdecl).name, (*pdecl).variants[vi].name)) {
@@ -2339,6 +2399,9 @@ static bool VexCheck_switchCoversAll(VexScope *sc, readonly VexStmt *s)
     for (bytes vi = 0u; vi < (*ed).variantCount; vi++) {
         bool covered = false;
         for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
+            if ((*s).as.switchStmt.cases[c].guard) {
+                continue;
+            }
             for (bytes k = 0u; k < (*s).as.switchStmt.cases[c].valueCount; k++) {
                 readonly VexExpr *val = (*s).as.switchStmt.cases[c].values[k];
                 if (VexCheck_caseMatchesEnumVariant(val, (*ed).name, (*ed).variants[vi])) {
