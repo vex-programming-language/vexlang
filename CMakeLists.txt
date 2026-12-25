@@ -14,10 +14,13 @@ add_library(vex_rt STATIC
     runtime/vex_arm64_enc.c
     runtime/vex_jit_arm64.c
     runtime/vex_macho_arm64.c
+    runtime/vex_x86_64_enc.c
+    runtime/vex_macho_x86_64.c
     runtime/vex_relational.c
 )
 target_include_directories(vex_rt PUBLIC runtime)
 target_compile_options(vex_rt PRIVATE -Os -Wall -Wextra -Wpedantic)
+set_source_files_properties(runtime/vex_vm.c PROPERTIES COMPILE_OPTIONS "-O2")
 if(UNIX AND NOT APPLE)
     target_link_libraries(vex_rt PUBLIC m pthread)
 else()
