@@ -3234,6 +3234,56 @@ const VexDiagMeta VEX_DIAG_TABLE[VEX_DIAG_COUNT] = {
         VEX_DIAG_LOC_FILE_LINE_COL
     },
     {
+        VEX_DIAG_COMPILER_ERR_THREAD_GLOBAL_UNPROTECTED_MODULE_VAR,
+        "compiler.err.thread_global.unprotected_module_var",
+        "THREAD-GLOBAL",
+        "concurrency error",
+        "vex_check.c",
+        "reading or mutating unprotected module variable '%.*s' from Thread, Future, or Discrete (wrap in atomic<T>, sync<T>, or #final)",
+        VEX_DIAG_ERR,
+        VEX_DIAG_LOC_FILE_LINE_COL
+    },
+    {
+        VEX_DIAG_COMPILER_ERR_THREAD_VIEW_VIEW_ESCAPES_TASK,
+        "compiler.err.thread_view.view_escapes_task",
+        "THREAD-VIEW",
+        "concurrency error",
+        "vex_doctor.c",
+        "passing non-owning T[] view into Thread, Future, or Discrete without lifetime proof",
+        VEX_DIAG_ERR,
+        VEX_DIAG_LOC_FILE_LINE_COL
+    },
+    {
+        VEX_DIAG_COMPILER_ERR_THREAD_HANDLE_MUTABLE_HANDLE_CROSSES_THREAD,
+        "compiler.err.thread_handle.mutable_handle_crosses_thread",
+        "THREAD-HANDLE",
+        "concurrency error",
+        "vex_doctor.c",
+        "raw mutable class handle '%.*s' of type '%.*s' cannot cross into Thread, Future, or Discrete (wrap in sync<T>, move via mail<T>, or mark class and fields #final)",
+        VEX_DIAG_ERR,
+        VEX_DIAG_LOC_FILE_LINE_COL
+    },
+    {
+        VEX_DIAG_COMPILER_ERR_TRY_UNCHECKED_UNCHECKED_READ,
+        "compiler.err.try_unchecked.unchecked_read",
+        "TRY-UNCHECKED",
+        "error handling",
+        "vex_doctor.c",
+        "unconditional read of try<T> '%.*s' without a dominating check ('if (...)' / '.isOk()') or '?' propagation",
+        VEX_DIAG_ERR,
+        VEX_DIAG_LOC_FILE_LINE_COL
+    },
+    {
+        VEX_DIAG_COMPILER_ERR_TRY_PROP_INVALID_PROPAGATION,
+        "compiler.err.try_prop.invalid_propagation",
+        "TRY-PROP",
+        "error handling",
+        "vex_check.c",
+        "postfix '?' propagation requires an enclosing function returning a compatible try<T> type",
+        VEX_DIAG_ERR,
+        VEX_DIAG_LOC_FILE_LINE_COL
+    },
+    {
         VEX_DIAG_COMPILER_ERR_ADDR_OBJECT_ADDRESS_REQUIRES_ADDRESSABLE_VARIABLE,
         "compiler.err.addr.object_address_requires_addressable_variable",
         "ADDR",
@@ -3934,32 +3984,12 @@ const VexDiagMeta VEX_DIAG_TABLE[VEX_DIAG_COUNT] = {
         VEX_DIAG_LOC_FILE_LINE_COL
     },
     {
-        VEX_DIAG_COMPILER_WARN_W_THREAD_003_UNPROTECTED_MODULE_VAR,
-        "compiler.warn.w_thread_003.unprotected_module_var",
-        "W-THREAD-003",
-        "warning",
-        "vex_check.c",
-        "reading or mutating non-atomic, non-sync module variable from Parallel, Thread, or Future",
-        VEX_DIAG_WARN,
-        VEX_DIAG_LOC_FILE_LINE_COL
-    },
-    {
         VEX_DIAG_COMPILER_WARN_W_THREAD_004_SYNC_IN_HOTCODE_LOOP,
         "compiler.warn.w_thread_004.sync_in_hotcode_loop",
         "W-THREAD-004",
         "warning",
         "vex_check.c",
         "accessing sync<T> inside a #hotcode loop",
-        VEX_DIAG_WARN,
-        VEX_DIAG_LOC_FILE_LINE_COL
-    },
-    {
-        VEX_DIAG_COMPILER_WARN_W_THREAD_005_VIEW_ESCAPES_TASK,
-        "compiler.warn.w_thread_005.view_escapes_task",
-        "W-THREAD-005",
-        "warning",
-        "vex_doctor.c",
-        "passing non-owning T[] view into Future or Thread without lifetime proof",
         VEX_DIAG_WARN,
         VEX_DIAG_LOC_FILE_LINE_COL
     },
@@ -5685,6 +5715,31 @@ fn vex_err_sync_deadlock_reentrant_access(string file, u32 line, u32 col)
     vex_diag_emit(VEX_DIAG_COMPILER_ERR_SYNC_DEADLOCK_REENTRANT_ACCESS, file, line, col);
 }
 
+fn vex_err_thread_global_unprotected_module_var(string file, u32 line, u32 col, VexStr a0)
+{
+    vex_diag_emit(VEX_DIAG_COMPILER_ERR_THREAD_GLOBAL_UNPROTECTED_MODULE_VAR, file, line, col, (int) a0.len, a0.data);
+}
+
+fn vex_err_thread_view_view_escapes_task(string file, u32 line, u32 col)
+{
+    vex_diag_emit(VEX_DIAG_COMPILER_ERR_THREAD_VIEW_VIEW_ESCAPES_TASK, file, line, col);
+}
+
+fn vex_err_thread_handle_mutable_handle_crosses_thread(string file, u32 line, u32 col, VexStr a0, VexStr a1)
+{
+    vex_diag_emit(VEX_DIAG_COMPILER_ERR_THREAD_HANDLE_MUTABLE_HANDLE_CROSSES_THREAD, file, line, col, (int) a0.len, a0.data, (int) a1.len, a1.data);
+}
+
+fn vex_err_try_unchecked_unchecked_read(string file, u32 line, u32 col, VexStr a0)
+{
+    vex_diag_emit(VEX_DIAG_COMPILER_ERR_TRY_UNCHECKED_UNCHECKED_READ, file, line, col, (int) a0.len, a0.data);
+}
+
+fn vex_err_try_prop_invalid_propagation(string file, u32 line, u32 col)
+{
+    vex_diag_emit(VEX_DIAG_COMPILER_ERR_TRY_PROP_INVALID_PROPAGATION, file, line, col);
+}
+
 fn vex_err_addr_object_address_requires_addressable_variable(string file, u32 line, u32 col)
 {
     vex_diag_emit(VEX_DIAG_COMPILER_ERR_ADDR_OBJECT_ADDRESS_REQUIRES_ADDRESSABLE_VARIABLE, file, line, col);
@@ -6035,19 +6090,9 @@ fn vex_warn_w_thread_002_non_atomic_read_modify_write(string file, u32 line, u32
     vex_diag_emit(VEX_DIAG_COMPILER_WARN_W_THREAD_002_NON_ATOMIC_READ_MODIFY_WRITE, file, line, col, (int) a0.len, a0.data);
 }
 
-fn vex_warn_w_thread_003_unprotected_module_var(string file, u32 line, u32 col)
-{
-    vex_diag_emit(VEX_DIAG_COMPILER_WARN_W_THREAD_003_UNPROTECTED_MODULE_VAR, file, line, col);
-}
-
 fn vex_warn_w_thread_004_sync_in_hotcode_loop(string file, u32 line, u32 col)
 {
     vex_diag_emit(VEX_DIAG_COMPILER_WARN_W_THREAD_004_SYNC_IN_HOTCODE_LOOP, file, line, col);
-}
-
-fn vex_warn_w_thread_005_view_escapes_task(string file, u32 line, u32 col)
-{
-    vex_diag_emit(VEX_DIAG_COMPILER_WARN_W_THREAD_005_VIEW_ESCAPES_TASK, file, line, col);
 }
 
 fn vex_hint_h_style_001_excessive_parentheses(string file, u32 line, u32 col)
