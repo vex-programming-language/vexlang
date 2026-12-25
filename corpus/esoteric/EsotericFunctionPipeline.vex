@@ -106,7 +106,6 @@ class EsotericFunctionPipeline {
             u32(u32) step = ops[i];
             acc = step(acc);
         }
-        deconstruct(ops);
         if (acc != 81) return 3;
 
         u32 varPipe = runAll(2, inc, tri, (n) { return n * n; });
