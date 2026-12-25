@@ -94,7 +94,6 @@ class EsotericContracts {
         buf[2] = 33;
         buf[3] = 44;
         u32 pair = headPairSum(buf[0, 4]);
-        deconstruct(buf);
         if (pair != 33) return 4;
 
         (fn) sideNote(99);
