@@ -104,17 +104,18 @@ typedef struct VexInferredType {
 } VexInferredType;
 
 typedef struct VexPlannedLocal {
-    VexStr name;
-    VexStr typeName;
-    u32    line;
-    u32    col;
-    bool   isReactive;
-    bool   reactiveMutated;
-    bool   reactiveHooked;
-    bool   isFuture;
-    bool   futureChecked;
-    bool   isVirtual;
-    bool   isSync;
+    VexStr           name;
+    VexStr           typeName;
+    readonly VexExpr *boundInit;
+    u32              line;
+    u32              col;
+    bool             isReactive;
+    bool             reactiveMutated;
+    bool             reactiveHooked;
+    bool             isFuture;
+    bool             futureChecked;
+    bool             isVirtual;
+    bool             isSync;
 } VexPlannedLocal;
 
 typedef struct VexPlannedCtx {
@@ -123,6 +124,7 @@ typedef struct VexPlannedCtx {
     bool                 *ok;
     bool                  inHotcode;
     bool                  inTaskLambda;
+    u32                   taskWalkDepth;
     u32                   loopDepth;
     VexPlannedLocal       locals[128];
     bytes                 localCount;
@@ -217,6 +219,8 @@ bool VexCheck_stmtsMutatesState(readonly VexFile *cls, VexStmt *readonly *stmts,
 fn VexCheck_switchExhaustive(VexScope *sc, readonly VexStmt *s);
 bool VexCheck_isCoexistType(VexStr ty);
 bool VexCheck_coexistAccepts(readonly VexScope *sc, const VexStr *arms, bytes armCount, VexInferredType src);
+bool VexCheck_isTryType(VexStr ty);
+bool VexCheck_tryAccepts(readonly VexScope *sc, const VexStr *gargs, bytes gcount, VexInferredType src);
 bool VexCheck_resolveExprGenericArgs(VexScope *sc, readonly VexExpr *e, const VexStr **outArgs, bytes *outCount);
 bool VexCheck_typesCompatible(readonly VexScope *sc, VexStr dstTy, bool dstSlice, VexInferredType src);
 bool VexCheck_validateRangeLit(VexScope *sc, readonly VexExpr *e);
