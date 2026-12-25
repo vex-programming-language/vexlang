@@ -71,7 +71,6 @@ class EsotericGenericsAndMath {
         array<u32> data = Array(8);
         Discrete.run(EsotericGenericsAndMath::scaleKernel, 8, data);
         u32 last = data[7];
-        deconstruct(data);
         if (last != 21) return 3;
 
         Console.println("EsotericGenericsAndMath OK:", b.get(), mixed, last);
