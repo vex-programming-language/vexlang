@@ -309,6 +309,14 @@ static u32 VexDoctor_buildStmts(VexDocCfgBuilder *b, u32 curBlock,
                 VexDoctor_addStmt(b, curBlock, s);
                 u32 mergeBlk = VexDoctor_newBlock(b);
                 bool hasDefault = false;
+                for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
+                    if ((*s).as.switchStmt.cases[c].isDefault) {
+                        hasDefault = true;
+                        break;
+                    }
+                }
+                u32 defaultBlk = hasDefault ? VexDoctor_newBlock(b) : mergeBlk;
+                bool usedDefault = false;
 
                 u32 outerCont = 0u;
                 for (bytes t = (*b).targetDepth; t > 0u; t--) {
@@ -320,11 +328,27 @@ static u32 VexDoctor_buildStmts(VexDocCfgBuilder *b, u32 curBlock,
 
                 VexDoctor_pushTarget(b, outerCont, mergeBlk, true);
                 for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
-                    if ((*s).as.switchStmt.cases[c].isDefault) {
-                        hasDefault = true;
+                    u32 caseBlk = 0u;
+                    if ((*s).as.switchStmt.cases[c].isDefault && !usedDefault) {
+                        caseBlk = defaultBlk;
+                        usedDefault = true;
+                        VexDoctor_addEdge(b, curBlock, caseBlk, VEX_EDGE_FALLTHROUGH);
+                    } else {
+                        caseBlk = VexDoctor_newBlock(b);
+                        if ((*s).as.switchStmt.cases[c].guard) {
+                            u32 guardBlk = VexDoctor_newBlock(b);
+                            VexDoctor_addEdge(b, curBlock, guardBlk, VEX_EDGE_FALLTHROUGH);
+                            (*b).cfg.blocks[guardBlk].branchCond = (*s).as.switchStmt.cases[c].guard;
+                            (*b).cfg.blocks[guardBlk].trueTarget = caseBlk;
+                            (*b).cfg.blocks[guardBlk].falseTarget = defaultBlk;
+                            (*b).cfg.blocks[guardBlk].hasBranchCond = true;
+                            VexDoctor_addEdge(b, guardBlk, caseBlk, VEX_EDGE_FALLTHROUGH);
+                            VexDoctor_addEdge(b, guardBlk, defaultBlk, VEX_EDGE_FALLTHROUGH);
+                            (*b).cfg.blocks[guardBlk].terminated = true;
+                        } else {
+                            VexDoctor_addEdge(b, curBlock, caseBlk, VEX_EDGE_FALLTHROUGH);
+                        }
                     }
-                    u32 caseBlk = VexDoctor_newBlock(b);
-                    VexDoctor_addEdge(b, curBlock, caseBlk, VEX_EDGE_FALLTHROUGH);
                     u32 caseEnd = VexDoctor_buildStmts(b, caseBlk,
                                                        (*s).as.switchStmt.cases[c].body,
                                                        (*s).as.switchStmt.cases[c].bodyCount);
@@ -612,6 +636,9 @@ fn VexDoctor_collectSlotsStmts(VexDocMethodCtx *mc, VexStmt *readonly *stmts, by
                 for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
                     for (bytes vi = 0u; vi < (*s).as.switchStmt.cases[c].valueCount; vi++) {
                         VexDoctor_collectSlotsExpr(mc, (*s).as.switchStmt.cases[c].values[vi]);
+                    }
+                    if ((*s).as.switchStmt.cases[c].guard) {
+                        VexDoctor_collectSlotsExpr(mc, (*s).as.switchStmt.cases[c].guard);
                     }
                     VexDoctor_collectSlotsStmts(mc, (*s).as.switchStmt.cases[c].body,
                                                 (*s).as.switchStmt.cases[c].bodyCount);
@@ -1418,6 +1445,29 @@ VexInterval VexDoctor_evalInterval(readonly VexDocMethodCtx *mc, readonly VexDoc
             }
             return VexDoctor_intervalUnknown();
         }
+        case VEX_EXPR_CALL: {
+            readonly VexMethod *calleeMeth = VexDoctor_resolveCallMethod((*mc).ov, (*mc).file, mc, e, nullptr);
+            if (calleeMeth && !(*calleeMeth).returnIsSlice) {
+                i64 tLo = 0LL;
+                i64 tHi = 0LL;
+                if (Primitive_intBounds((*calleeMeth).returnType, &tLo, &tHi)) {
+                    if ((*calleeMeth).isAbsolute) {
+                        i64 minLo = (*calleeMeth).isNonZero ? 1LL : 0LL;
+                        if (tLo < minLo) {
+                            tLo = minLo;
+                        }
+                        return VexDoctor_intervalRange(tLo, tHi);
+                    }
+                    if (vex_prim_is_unsigned((*calleeMeth).returnType)) {
+                        if ((*calleeMeth).isNonZero && tLo < 1LL) {
+                            tLo = 1LL;
+                        }
+                        return VexDoctor_intervalRange(tLo, tHi);
+                    }
+                }
+            }
+            return VexDoctor_intervalUnknown();
+        }
         default:
             return VexDoctor_intervalUnknown();
     }
@@ -1691,6 +1741,11 @@ bool VexDoctor_evalExprNonZero(readonly VexDocMethodCtx *mc, readonly VexDocStat
     } else if ((*e).kind == VEX_EXPR_BINARY && (*e).as.binary.op == VEX_TOK_PIPE) {
         return VexDoctor_evalExprNonZero(mc, st, (*e).as.binary.left) ||
                VexDoctor_evalExprNonZero(mc, st, (*e).as.binary.right);
+    } else if ((*e).kind == VEX_EXPR_CALL) {
+        readonly VexMethod *calleeMeth = VexDoctor_resolveCallMethod((*mc).ov, (*mc).file, mc, e, nullptr);
+        if (calleeMeth && (*calleeMeth).isNonZero) {
+            return true;
+        }
     }
     return false;
 }
