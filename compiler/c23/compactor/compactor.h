@@ -308,9 +308,12 @@ typedef struct VexCompLocal {
     u16    reg;
     u16    typeIdx;
     u16    elemTypeIdx;
+    u16    tryErrTypeIdx;
     u16    fnRetTypeIdx;
     u8     regFlags;
     bool   isSlice;
+    bool   tryOkIsSlice;
+    bool   tryErrIsSlice;
     bool   isFnVar;
     bool   autoDrop;
     VexStr paramDeclName;
@@ -326,6 +329,7 @@ typedef struct VexCompLowerer {
     readonly VexOverseer   *ov;
     readonly VexMirProgram *mir;
     readonly VexFile       *file;
+    readonly VexMethod     *curMethod;
     VexCompUnit            *unit;
     u32                     nameCap;
     u32                     shaderCap;
