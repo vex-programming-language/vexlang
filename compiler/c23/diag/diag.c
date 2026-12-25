@@ -3279,7 +3279,7 @@ const VexDiagMeta VEX_DIAG_TABLE[VEX_DIAG_COUNT] = {
         "TRY-PROP",
         "error handling",
         "vex_check.c",
-        "postfix '?' propagation requires an enclosing function returning a compatible try<T> type",
+        "postfix '?' propagation requires an enclosing function returning a compatible try<T> / try<T, E> type",
         VEX_DIAG_ERR,
         VEX_DIAG_LOC_FILE_LINE_COL
     },
@@ -3910,6 +3910,16 @@ const VexDiagMeta VEX_DIAG_TABLE[VEX_DIAG_COUNT] = {
         "warning",
         "vex_check.c",
         "string concatenation inside a loop allocates on every iteration (prefer String.buffer + String.append / +=)",
+        VEX_DIAG_WARN,
+        VEX_DIAG_LOC_FILE_LINE_COL
+    },
+    {
+        VEX_DIAG_COMPILER_WARN_W_MEM_009_ARRAY_EMPTY_ALLOCATES_ZERO_LENGTH,
+        "compiler.warn.w_mem_009.array_empty_allocates_zero_length",
+        "W-MEM-009",
+        "warning",
+        "vex_check.c",
+        "Array() with no length argument allocates a zero-length array",
         VEX_DIAG_WARN,
         VEX_DIAG_LOC_FILE_LINE_COL
     },
@@ -6053,6 +6063,11 @@ fn vex_warn_w_mem_007_array_0_allocates_zero_length(string file, u32 line, u32 c
 fn vex_warn_w_mem_008_string_concatenation_inside_loop_allocates(string file, u32 line, u32 col)
 {
     vex_diag_emit(VEX_DIAG_COMPILER_WARN_W_MEM_008_STRING_CONCATENATION_INSIDE_LOOP_ALLOCATES, file, line, col);
+}
+
+fn vex_warn_w_mem_009_array_empty_allocates_zero_length(string file, u32 line, u32 col)
+{
+    vex_diag_emit(VEX_DIAG_COMPILER_WARN_W_MEM_009_ARRAY_EMPTY_ALLOCATES_ZERO_LENGTH, file, line, col);
 }
 
 fn vex_warn_w_mem_001_potential_leak(string file, u32 line, u32 col)
