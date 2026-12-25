@@ -400,11 +400,11 @@ static bool VexDoctor_methodReturnsFreshArray(readonly VexOverseer *ov, readonly
  * @param outCls   receives the declaring class file when found
  * @return matching method declaration, or nullptr if unresolved
  */
-static readonly VexMethod *VexDoctor_resolveCallMethod(readonly VexOverseer *ov,
-                                                       readonly VexFile *curFile,
-                                                       readonly VexDocMethodCtx *mc,
-                                                       readonly VexExpr *callExpr,
-                                                       readonly VexFile **outCls)
+readonly VexMethod *VexDoctor_resolveCallMethod(readonly VexOverseer *ov,
+                                                readonly VexFile *curFile,
+                                                readonly VexDocMethodCtx *mc,
+                                                readonly VexExpr *callExpr,
+                                                readonly VexFile **outCls)
 {
     if (!ov || !callExpr || (*callExpr).kind != VEX_EXPR_CALL || !(*callExpr).as.call.callee) {
         return nullptr;
@@ -2428,6 +2428,19 @@ static VexNullState VexDoctor_evalExprNull(readonly VexDocMethodCtx *mc, readonl
     if ((*e).kind == VEX_EXPR_CAST) {
         return VexDoctor_evalExprNull(mc, st, (*e).as.cast.operand);
     }
+    if ((*e).kind == VEX_EXPR_CALL) {
+        readonly VexMethod *calleeMeth = VexDoctor_resolveCallMethod((*mc).ov, (*mc).file, mc, e, nullptr);
+        if (calleeMeth) {
+            if ((*calleeMeth).isNotNull) {
+                return VEX_NULL_NON_NULL;
+            }
+            if (!(*calleeMeth).returnIsSlice &&
+                (VexStr_equalsC((*calleeMeth).returnType, "maybe") ||
+                 VexStr_equalsC((*calleeMeth).returnType, "Maybe"))) {
+                return VEX_NULL_MAYBE_NULL;
+            }
+        }
+    }
     return VEX_NULL_NON_NULL;
 }
 
@@ -2577,6 +2590,13 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                     (*(*s).as.varDecl.init).as.viewLit.itemCount == 2u) {
                     (*st).rangeStart[idx] = VexDoctor_evalInterval(mc, st, (*(*s).as.varDecl.init).as.viewLit.items[0]);
                     (*st).rangeEnd[idx] = VexDoctor_evalInterval(mc, st, (*(*s).as.varDecl.init).as.viewLit.items[1]);
+                } else if ((*s).as.varDecl.init && (*(*s).as.varDecl.init).kind == VEX_EXPR_MEMBER &&
+                           VexStr_equalsC((*(*s).as.varDecl.init).as.member.field, "range")) {
+                    (*st).rangeStart[idx] = VexDoctor_intervalExact(0LL);
+                    bytes rObj = VexDoctor_resolveSliceSlot(mc, (*(*s).as.varDecl.init).as.member.object);
+                    if (rObj != (bytes) -1) {
+                        (*st).rangeEnd[idx] = (*st).sliceLen[rObj];
+                    }
                 } else if ((*s).as.varDecl.init && (*(*s).as.varDecl.init).kind == VEX_EXPR_IDENT) {
                     bytes rSrc = VexDoctor_findSlot(mc, (*(*s).as.varDecl.init).as.lit, false);
                     if (rSrc != (bytes) -1) {
@@ -3134,6 +3154,62 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                         if (lenTgt != (bytes) -1) {
                             VexDoctor_addRel(st, (u16) idx, (u16) lenTgt, 0LL, VEX_REL_LT_LEN);
                         }
+                    } else if (it && (*it).kind == VEX_EXPR_MEMBER &&
+                               VexStr_equalsC((*it).as.member.field, "range")) {
+                        bytes objSlot = VexDoctor_resolveSliceSlot(mc, (*it).as.member.object);
+                        i64 rLo = 0LL;
+                        i64 rHi = (*mc).slots[idx].typeHi;
+                        if (objSlot != (bytes) -1) {
+                            if ((*st).sliceLen[objSlot].hasRange && (*st).sliceLen[objSlot].hi > LLONG_MIN) {
+                                rHi = (*st).sliceLen[objSlot].hi - 1LL;
+                            }
+                            VexDoctor_addRel(st, (u16) idx, (u16) objSlot, 0LL, VEX_REL_LT_LEN);
+                        }
+                        if (rLo <= rHi) {
+                            (*st).ival[idx] = VexDoctor_intervalRange(rLo, rHi);
+                        }
+                    } else if (it && (*it).kind == VEX_EXPR_VIEW_LIT &&
+                               (*it).as.viewLit.itemCount == 2u &&
+                               (*it).as.viewLit.items[0] &&
+                               (((*(*it).as.viewLit.items[0]).kind == VEX_EXPR_MEMBER &&
+                                 VexStr_equalsC((*(*it).as.viewLit.items[0]).as.member.field, "range")) ||
+                                ((*(*it).as.viewLit.items[0]).kind == VEX_EXPR_IDENT &&
+                                 VexDoctor_findSlot(mc, (*(*it).as.viewLit.items[0]).as.lit, false) != (bytes) -1 &&
+                                 !(*mc).slots[VexDoctor_findSlot(mc, (*(*it).as.viewLit.items[0]).as.lit, false)].isSlice &&
+                                 VexStr_equalsC((*mc).slots[VexDoctor_findSlot(mc, (*(*it).as.viewLit.items[0]).as.lit, false)].typeName, "range")))) {
+                        readonly VexExpr *rBaseE = (*it).as.viewLit.items[0];
+                        readonly VexExpr *rStepE = (*it).as.viewLit.items[1];
+                        VexInterval stepIv = VexDoctor_evalInterval(mc, st, rStepE);
+                        if ((*rBaseE).kind == VEX_EXPR_MEMBER) {
+                            bytes objSlot = VexDoctor_resolveSliceSlot(mc, (*rBaseE).as.member.object);
+                            if (stepIv.hasRange && stepIv.lo > 0LL) {
+                                i64 rLo = 0LL;
+                                i64 rHi = (*mc).slots[idx].typeHi;
+                                if (objSlot != (bytes) -1) {
+                                    if ((*st).sliceLen[objSlot].hasRange && (*st).sliceLen[objSlot].hi > LLONG_MIN) {
+                                        rHi = (*st).sliceLen[objSlot].hi - 1LL;
+                                    }
+                                    VexDoctor_addRel(st, (u16) idx, (u16) objSlot, 0LL, VEX_REL_LT_LEN);
+                                }
+                                if (rLo <= rHi) {
+                                    (*st).ival[idx] = VexDoctor_intervalRange(rLo, rHi);
+                                }
+                            }
+                        } else {
+                            bytes rSlot = VexDoctor_findSlot(mc, (*rBaseE).as.lit, false);
+                            VexInterval loIv = (*st).rangeStart[rSlot];
+                            VexInterval hiIv = (*st).rangeEnd[rSlot];
+                            if (stepIv.hasRange && stepIv.lo > 0LL) {
+                                i64 rLo = loIv.hasRange ? loIv.lo : (*mc).slots[idx].typeLo;
+                                i64 rHi = (hiIv.hasRange && hiIv.hi > LLONG_MIN) ? (hiIv.hi - 1LL) : (*mc).slots[idx].typeHi;
+                                if (rLo <= rHi) {
+                                    (*st).ival[idx] = VexDoctor_intervalRange(rLo, rHi);
+                                    if (rLo > 0LL || rHi < 0LL) {
+                                        (*st).nonZero[idx] = 1u;
+                                    }
+                                }
+                            }
+                        }
                     } else if (it && (((*it).kind == VEX_EXPR_SLICE && (*it).as.slice.object &&
                                        (*(*it).as.slice.object).kind == VEX_EXPR_IDENT &&
                                        VexDoctor_findSlot(mc, (*(*it).as.slice.object).as.lit, false) == (bytes) -1 &&
@@ -3229,6 +3305,30 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                         (*mc).hadError = true;
                     }
                 }
+                if ((*(*mc).method).isAbsolute || (*(*mc).method).isNonZero) {
+                    i64 retLo = 0LL;
+                    i64 retHi = 0LL;
+                    bool retIsInt = !(*(*mc).method).returnIsSlice &&
+                                    Primitive_intBounds(retTy, &retLo, &retHi);
+                    if (retIsInt) {
+                        VexDoctor_checkIntRefinement(mc, st,
+                                                     (*(*mc).method).isAbsolute,
+                                                     (*(*mc).method).isNonZero,
+                                                     (*(*mc).method).name,
+                                                     (*s).as.ret.value,
+                                                     (*s).line, (*s).col);
+                    }
+                }
+                if ((*(*mc).method).isNotNull) {
+                    VexNullState retNs = VexDoctor_evalExprNull(mc, st, (*s).as.ret.value);
+                    if (retNs != VEX_NULL_NON_NULL) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*s).line, (*s).col,
+                                          "%s:%u:%u: error: [NULL]: cannot prove return value is non-null for #notnull method '%.*s'\n",
+                                          (*(*mc).file).filename, (*s).line, (*s).col,
+                                          (i32) (*(*mc).method).name.len, (*(*mc).method).name.data);
+                        (*mc).hadError = true;
+                    }
+                }
             }
             VexDoctor_checkExprUse(mc, st, (*s).as.ret.value, emitDiag);
             VexDoctor_markExprReads(mc, st, (*s).as.ret.value, true);
@@ -3315,6 +3415,22 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
                 for (bytes vi = 0u; vi < (*s).as.switchStmt.cases[c].valueCount; vi++) {
                     VexDoctor_checkExprUse(mc, st, (*s).as.switchStmt.cases[c].values[vi], emitDiag);
                     VexDoctor_markExprReads(mc, st, (*s).as.switchStmt.cases[c].values[vi], false);
+                }
+                if ((*s).as.switchStmt.cases[c].guard) {
+                    readonly VexExpr *gexpr = (*s).as.switchStmt.cases[c].guard;
+                    if (emitDiag) {
+                        VexStr gSecName;
+                        memset(&gSecName, 0, sizeof(gSecName));
+                        if (VexDoctor_exprHasSecureSlot(mc, gexpr, &gSecName)) {
+                            vex_diag_emit_raw(VEX_DIAG_ERR, (*(*mc).file).filename, (*gexpr).line, (*gexpr).col,
+                                              "%s:%u:%u: error: [SECURE-TIMING]: secret-dependent switch guard on secure<T> variable '%.*s' creates a timing side channel\n",
+                                              (*(*mc).file).filename, (*gexpr).line, (*gexpr).col,
+                                              (i32) gSecName.len, gSecName.data);
+                            (*mc).hadError = true;
+                        }
+                    }
+                    VexDoctor_checkExprUse(mc, st, gexpr, emitDiag);
+                    VexDoctor_markExprReads(mc, st, gexpr, false);
                 }
             }
             break;
