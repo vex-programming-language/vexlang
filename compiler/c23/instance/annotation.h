@@ -38,7 +38,8 @@ typedef enum AnnotationId {
     ANNOT_PRIMITIVE,
     ANNOT_REFLECT,
     ANNOT_SCALAR,
-    ANNOT_SETTER
+    ANNOT_SETTER,
+    ANNOT_TEST
 } AnnotationId;
 
 /**
