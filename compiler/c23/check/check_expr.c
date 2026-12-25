@@ -794,6 +794,18 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
 
         case VEX_EXPR_POSTFIX: {
             readonly VexExpr *op = (*e).as.postfix.operand;
+            if ((*e).as.postfix.op == VEX_TOK_QUESTION) {
+                VexCheck_exprLivenessImpl(sc, op, false);
+                VexInferredType pot = VexCheck_inferType(sc, op);
+                bool opIsTry = pot.isKnown && !pot.isSlice && VexCheck_isTryType(pot.name);
+                bool retIsTry = (*sc).currentMethod && !(*(*sc).currentMethod).returnIsSlice &&
+                                VexCheck_isTryType((*(*sc).currentMethod).returnType);
+                if (!opIsTry || !retIsTry) {
+                    vex_err_try_prop_invalid_propagation((*sc).filename, (u32) ((*e).line), (u32) ((*e).col));
+                    (*sc).hadError = true;
+                }
+                break;
+            }
             if (VexCheck_isAtomicSlot(sc, op)) {
                 VexCheck_exprLivenessImpl(sc, op, true);
             } else {
