@@ -1098,6 +1098,12 @@ bool vex_arena_free_handle(u64 *handleId, void **handlePtr, const char *file, u3
         return true;
     }
     void *ptr = *handlePtr;
+    if (handleId && vex_soa_is_handle(*handleId)) {
+        return vex_handle_memory_fault("SOA_BORROW_FREE", file, line,
+                                       "cannot deconstruct borrowed SoA element handle directly",
+                                       ptr, nullptr,
+                                       "deconstruct the owning array<T> instead of an indexed element handle");
+    }
     if (ptr == VEX_FREED_SENTINEL || (handleId && *handleId == 0u)) {
         return vex_handle_memory_fault("DOUBLE_FREE", file, line,
                                        "double deconstruct on already-freed handle",
@@ -1373,6 +1379,155 @@ VexSlice_string vex_args_from_argv(VexArena *arena, i32 argc, char **argv)
     out.ptr = arr;
     out.len = (bytes) argc;
     return out;
+}
+
+static bytes vex_soa_align32(bytes n)
+{
+    return (n + 31u) & ~(bytes) 31u;
+}
+
+void *vex_soa_alloc(VexArena *arena, bytes count, const char *schema)
+{
+    if (!schema || count == 0u) {
+        return nullptr;
+    }
+    VexSoaColDesc cols[256];
+    u64 colCount = 0u;
+    const char *p = schema;
+    while (*p != '\0' && colCount < 256u) {
+        u32 owner = 0u;
+        u32 off = 0u;
+        u32 stride = 0u;
+        u32 child = 0u;
+        while (*p >= '0' && *p <= '9') {
+            owner = owner * 10u + (u32) (*p - '0');
+            p = p + 1;
+        }
+        if (*p == ':') {
+            p = p + 1;
+        }
+        while (*p >= '0' && *p <= '9') {
+            off = off * 10u + (u32) (*p - '0');
+            p = p + 1;
+        }
+        if (*p == ':') {
+            p = p + 1;
+        }
+        while (*p >= '0' && *p <= '9') {
+            stride = stride * 10u + (u32) (*p - '0');
+            p = p + 1;
+        }
+        if (*p == ':') {
+            p = p + 1;
+        }
+        while (*p >= '0' && *p <= '9') {
+            child = child * 10u + (u32) (*p - '0');
+            p = p + 1;
+        }
+        if (*p == ';') {
+            p = p + 1;
+        }
+        cols[colCount].ownerColBase = owner;
+        cols[colCount].fieldOffset = off;
+        cols[colCount].stride = stride;
+        cols[colCount].childColBase = child;
+        cols[colCount].byteOffset = 0u;
+        colCount = colCount + 1u;
+    }
+    if (colCount == 0u) {
+        return nullptr;
+    }
+    bytes curOff = vex_soa_align32(sizeof(VexSoaHeader) + (bytes) colCount * sizeof(VexSoaColDesc));
+    for (u64 i = 0u; i < colCount; i++) {
+        if (cols[i].stride > 0u) {
+            cols[i].byteOffset = (u64) curOff;
+            curOff = vex_soa_align32(curOff + count * (bytes) cols[i].stride);
+        }
+    }
+    void *slab = vex_slice_alloc_raw(arena, 1u, curOff);
+    if (!slab) {
+        return nullptr;
+    }
+    VexSoaHeader *hdr = (VexSoaHeader *) slab;
+    (*hdr).magic = VEX_SOA_MAGIC;
+    (*hdr).count = (u64) count;
+    (*hdr).colCount = colCount;
+    (*hdr).totalBytes = (u64) curOff;
+    VexSoaColDesc *dstCols = (VexSoaColDesc *) ((u8 *) slab + sizeof(VexSoaHeader));
+    memcpy(dstCols, cols, (bytes) colCount * sizeof(VexSoaColDesc));
+    return slab;
+}
+
+const VexSoaColDesc *vex_soa_find_col(const void *slab, u32 ownerColBase, u32 fieldOffset)
+{
+    if (!vex_soa_is_slab(slab)) {
+        return nullptr;
+    }
+    const VexSoaHeader *hdr = (const VexSoaHeader *) slab;
+    const VexSoaColDesc *cols = (const VexSoaColDesc *) ((const u8 *) slab + sizeof(VexSoaHeader));
+    for (u64 i = 0u; i < (*hdr).colCount; i++) {
+        if (cols[i].ownerColBase == ownerColBase && cols[i].fieldOffset == fieldOffset) {
+            return &cols[i];
+        }
+    }
+    return nullptr;
+}
+
+void *vex_soa_col_ptr(void *slab, const VexSoaColDesc *col, u64 elemIndex)
+{
+    if (!slab || !col || (*col).stride == 0u) {
+        return nullptr;
+    }
+    return (u8 *) slab + (*col).byteOffset + elemIndex * (u64) (*col).stride;
+}
+
+void vex_soa_copy_from_handle(void *dstSlab, u32 dstColBase, u64 dstIdx, u64 srcId, const void *srcPtr)
+{
+    if (!vex_soa_is_slab(dstSlab) || !srcPtr) {
+        return;
+    }
+    const VexSoaHeader *hdr = (const VexSoaHeader *) dstSlab;
+    const VexSoaColDesc *cols = (const VexSoaColDesc *) ((const u8 *) dstSlab + sizeof(VexSoaHeader));
+    bool srcIsSoa = vex_soa_is_handle(srcId);
+    u32 srcColBase = srcIsSoa ? vex_soa_handle_col_base(srcId) : 0u;
+    u64 srcIdx = srcIsSoa ? vex_soa_handle_index(srcId) : 0u;
+    for (u64 i = 0u; i < (*hdr).colCount; i++) {
+        if (cols[i].ownerColBase != dstColBase) {
+            continue;
+        }
+        if (cols[i].stride == 0u) {
+            if (srcIsSoa) {
+                const VexSoaColDesc *sc = vex_soa_find_col(srcPtr, srcColBase, cols[i].fieldOffset);
+                if (sc && (*sc).stride == 0u) {
+                    u64 subSrcId = vex_soa_make_handle_id((*sc).childColBase, srcIdx);
+                    vex_soa_copy_from_handle(dstSlab, cols[i].childColBase, dstIdx, subSrcId, srcPtr);
+                }
+            } else {
+                const u8 *sp = (const u8 *) srcPtr + cols[i].fieldOffset;
+                u64 subId = 0u;
+                void *subPtr = nullptr;
+                memcpy(&subId, sp, 8u);
+                memcpy(&subPtr, sp + 8u, 8u);
+                if (subPtr) {
+                    vex_soa_copy_from_handle(dstSlab, cols[i].childColBase, dstIdx, subId, subPtr);
+                }
+            }
+        } else {
+            void *dp = vex_soa_col_ptr(dstSlab, &cols[i], dstIdx);
+            if (!dp) {
+                continue;
+            }
+            if (srcIsSoa) {
+                const VexSoaColDesc *sc = vex_soa_find_col(srcPtr, srcColBase, cols[i].fieldOffset);
+                if (sc && (*sc).stride == cols[i].stride) {
+                    const void *sp = (const u8 *) srcPtr + (*sc).byteOffset + srcIdx * (u64) (*sc).stride;
+                    memcpy(dp, sp, (bytes) cols[i].stride);
+                }
+            } else {
+                memcpy(dp, (const u8 *) srcPtr + cols[i].fieldOffset, (bytes) cols[i].stride);
+            }
+        }
+    }
 }
 
 void *vex_slice_alloc_raw(VexArena *arena, bytes elemSize, bytes count)
