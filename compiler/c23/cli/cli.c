@@ -11,6 +11,7 @@
 #include "instance/annotation.h"
 #include "parse/parse.h"
 #include "vex_crypto.h"
+#include "vex_macho_x86_64.h"
 #include "vex_vm_host.h"
 
 #include <dirent.h>
@@ -49,6 +50,195 @@ static bool VexCli_compileFileAdapter(const char *path,
 static void VexCli_freeBytesAdapter(uint8_t *bytes)
 {
     vex_front_free_bytes(bytes);
+}
+
+/**
+ * Single buffered diagnostic captured when `--json` output mode is active.
+ *
+ * VexDiagSeverity sev     - severity level
+ * string          code    - bracketed diagnostic code (or empty string)
+ * string          file    - source file path (or empty string)
+ * u32             line    - 1-based source line (or 0)
+ * u32             col     - 1-based source column (or 0)
+ * string          message - formatted diagnostic message without trailing newline
+ */
+typedef struct VexCliJsonDiag {
+    VexDiagSeverity sev;
+    string          code;
+    string          file;
+    u32             line;
+    u32             col;
+    string          message;
+} VexCliJsonDiag;
+
+/**
+ * Arena-backed bag collecting diagnostics emitted under `--json`.
+ *
+ * VexCompilerArena *arena    - owning CLI arena
+ * VexCliJsonDiag   *items    - captured diagnostics array
+ * bytes             count    - number of captured diagnostics
+ * bytes             cap      - allocated capacity of items
+ * u32               errCount - captured error count
+ * u32               warnCount- captured warning count
+ */
+typedef struct VexCliJsonDiagBag {
+    VexCompilerArena *arena;
+    VexCliJsonDiag   *items;
+    bytes             count;
+    bytes             cap;
+    u32               errCount;
+    u32               warnCount;
+} VexCliJsonDiagBag;
+
+/**
+ * Prints a C string as a JSON-escaped quoted string literal to `out`.
+ *
+ * @param out destination stream
+ * @param s   NUL-terminated string (nullptr treated as empty string)
+ */
+static fn VexCli_printJsonStr(FILE *out, string s)
+{
+    fputc('"', out);
+    if (s) {
+        for (const char *p = s; *p != '\0'; p++) {
+            unsigned char c = (unsigned char) *p;
+            if (c == '"') {
+                fputs("\\\"", out);
+            } else if (c == '\\') {
+                fputs("\\\\", out);
+            } else if (c == '\n') {
+                fputs("\\n", out);
+            } else if (c == '\r') {
+                fputs("\\r", out);
+            } else if (c == '\t') {
+                fputs("\\t", out);
+            } else if (c < 0x20u) {
+                fprintf(out, "\\u%04x", (unsigned int) c);
+            } else {
+                fputc((int) c, out);
+            }
+        }
+    }
+    fputc('"', out);
+}
+
+/**
+ * Diagnostic sink callback recording diagnostics into a `VexCliJsonDiagBag`.
+ *
+ * @param sev           diagnostic severity
+ * @param code          explicit diagnostic code (or empty for raw diagnostics)
+ * @param file          source file path (or nullptr)
+ * @param line          1-based line number
+ * @param col           1-based column number
+ * @param formattedLine formatted diagnostic line
+ * @param ud            pointer to `VexCliJsonDiagBag`
+ */
+static fn VexCli_jsonDiagSink(VexDiagSeverity sev, string code, string file,
+                              u32 line, u32 col, string formattedLine, void *ud)
+{
+    VexCliJsonDiagBag *bag = (VexCliJsonDiagBag *) ud;
+    if (!bag || !(*bag).arena) {
+        return;
+    }
+    if ((*bag).count == (*bag).cap) {
+        bytes next = (*bag).cap > 0u ? (*bag).cap * 2u : 16u;
+        (*bag).items = (VexCliJsonDiag *) VexCompilerArena_grow(
+            (*bag).arena, (*bag).items,
+            (*bag).cap * sizeof(VexCliJsonDiag),
+            next * sizeof(VexCliJsonDiag));
+        (*bag).cap = next;
+    }
+    string msgSrc = formattedLine ? formattedLine : "";
+    bytes mlen = strlen(msgSrc);
+    while (mlen > 0u && (msgSrc[mlen - 1u] == '\n' || msgSrc[mlen - 1u] == '\r')) {
+        mlen = mlen - 1u;
+    }
+    char *msgCopy = (char *) VexCompilerArena_alloc((*bag).arena, mlen + 1u);
+    if (mlen > 0u) {
+        memcpy(msgCopy, msgSrc, mlen);
+    }
+    msgCopy[mlen] = '\0';
+    string effCode = (code && code[0] != '\0') ? code : "";
+    if (effCode[0] == '\0') {
+        const char *lb = strchr(msgCopy, '[');
+        const char *rb = lb ? strchr(lb + 1, ']') : nullptr;
+        if (lb && rb && rb > lb + 1 && (bytes) (rb - lb - 1) <= 48u) {
+            bytes clen = (bytes) (rb - lb - 1);
+            char *ccopy = (char *) VexCompilerArena_alloc((*bag).arena, clen + 1u);
+            memcpy(ccopy, lb + 1, clen);
+            ccopy[clen] = '\0';
+            effCode = ccopy;
+        }
+    }
+    string fileCopy = "";
+    if (file && file[0] != '\0') {
+        bytes flen = strlen(file);
+        char *fc = (char *) VexCompilerArena_alloc((*bag).arena, flen + 1u);
+        memcpy(fc, file, flen + 1u);
+        fileCopy = fc;
+    }
+    VexCliJsonDiag *item = &(*bag).items[(*bag).count];
+    (*item).sev = sev;
+    (*item).code = effCode;
+    (*item).file = fileCopy;
+    (*item).line = line;
+    (*item).col = col;
+    (*item).message = msgCopy;
+    (*bag).count = (*bag).count + 1u;
+    if (sev == VEX_DIAG_ERR) {
+        (*bag).errCount = (*bag).errCount + 1u;
+    } else if (sev == VEX_DIAG_WARN) {
+        (*bag).warnCount = (*bag).warnCount + 1u;
+    }
+}
+
+/**
+ * Emits the collected JSON diagnostics envelope to stdout.
+ *
+ * @param bag          captured diagnostic bag
+ * @param cmd          active CLI command name
+ * @param ok           whether the command succeeded
+ * @param filesChecked total number of checked source files
+ * @param outputPath   optional built/compacted output artifact path
+ */
+static fn VexCli_emitJsonReport(readonly VexCliJsonDiagBag *bag, string cmd,
+                                bool ok, bytes filesChecked, string outputPath)
+{
+    fputs("{\"ok\":", stdout);
+    fputs(ok ? "true" : "false", stdout);
+    fputs(",\"command\":", stdout);
+    VexCli_printJsonStr(stdout, cmd ? cmd : "");
+    fprintf(stdout, ",\"filesChecked\":%zu,\"errorCount\":%u,\"warningCount\":%u",
+            (size_t) filesChecked,
+            bag ? (unsigned int) (*bag).errCount : 0u,
+            bag ? (unsigned int) (*bag).warnCount : 0u);
+    if (outputPath && outputPath[0] != '\0') {
+        fputs(",\"output\":", stdout);
+        VexCli_printJsonStr(stdout, outputPath);
+    }
+    fputs(",\"diagnostics\":[", stdout);
+    if (bag) {
+        for (bytes i = 0u; i < (*bag).count; i++) {
+            if (i > 0u) {
+                fputc(',', stdout);
+            }
+            readonly VexCliJsonDiag *d = &(*bag).items[i];
+            string sevStr = (*d).sev == VEX_DIAG_ERR ? "error"
+                            : ((*d).sev == VEX_DIAG_WARN ? "warning"
+                               : ((*d).sev == VEX_DIAG_HINT ? "hint" : "note"));
+            fputs("{\"severity\":", stdout);
+            VexCli_printJsonStr(stdout, sevStr);
+            fputs(",\"code\":", stdout);
+            VexCli_printJsonStr(stdout, (*d).code);
+            fputs(",\"file\":", stdout);
+            VexCli_printJsonStr(stdout, (*d).file);
+            fprintf(stdout, ",\"line\":%u,\"col\":%u,\"message\":",
+                    (unsigned int) (*d).line, (unsigned int) (*d).col);
+            VexCli_printJsonStr(stdout, (*d).message);
+            fputc('}', stdout);
+        }
+    }
+    fputs("]}\n", stdout);
 }
 
 static fn VexStrVec_push(VexCompilerArena *arena, VexStrVec *vec, string item)
@@ -1184,6 +1374,7 @@ i32 VexCli_run(int argc, char **argv)
     if (strcmp(cmd, "macho") == 0) {
         string vexcPath = nullptr;
         string outPath = nullptr;
+        string targetArch = nullptr;
         bool untrusted = false;
         const char *extras[32];
         const char *searchDirs[32];
@@ -1192,6 +1383,10 @@ i32 VexCli_run(int argc, char **argv)
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
                 outPath = argv[++i];
+            } else if (strncmp(argv[i], "--target=", 9) == 0) {
+                targetArch = argv[i] + 9;
+            } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
+                targetArch = argv[++i];
             } else if (strcmp(argv[i], "--untrusted") == 0) {
                 untrusted = true;
             } else if (strncmp(argv[i], "--load=", 7) == 0 && extraCount < 32u) {
@@ -1207,8 +1402,13 @@ i32 VexCli_run(int argc, char **argv)
             VexCompilerArena_destroy(&arena);
             return 1;
         }
-        bool ok = vex_macho_emit_vexc_file_ex(vexcPath, outPath, untrusted,
-                                              extras, extraCount, searchDirs, searchDirCount);
+        bool ok = false;
+        if (targetArch && (strcmp(targetArch, "x86_64") == 0 || strcmp(targetArch, "x86_64-macos") == 0)) {
+            ok = vex_macho_x86_64_emit_vexc_file(vexcPath, outPath);
+        } else {
+            ok = vex_macho_emit_vexc_file_ex(vexcPath, outPath, untrusted,
+                                             extras, extraCount, searchDirs, searchDirCount);
+        }
         VexCompilerArena_destroy(&arena);
         return ok ? 0 : 1;
     }
@@ -1310,7 +1510,8 @@ i32 VexCli_run(int argc, char **argv)
 
     if (strcmp(cmd, "check") != 0 && strcmp(cmd, "compile") != 0 &&
         strcmp(cmd, "emit") != 0 && strcmp(cmd, "build") != 0 &&
-        strcmp(cmd, "run") != 0 && strcmp(cmd, "footprint") != 0) {
+        strcmp(cmd, "run") != 0 && strcmp(cmd, "footprint") != 0 &&
+        strcmp(cmd, "test") != 0) {
         vex_err_cli_unknown_command(cmd);
         VexCli_printUsage();
         VexCompilerArena_destroy(&arena);
@@ -1351,6 +1552,12 @@ i32 VexCli_run(int argc, char **argv)
     bool showSubstrate = (strcmp(cmd, "footprint") == 0);
     bool stripDocs = false;
     bool isNative = false;
+    bool testUseJit = true;
+    bool isJson = false;
+    string jsonOutPath = nullptr;
+    VexCliJsonDiagBag jsonBag;
+    memset(&jsonBag, 0, sizeof(jsonBag));
+    jsonBag.arena = &arena;
 
     VexStrVec stdlibDirs;
     VexStrVec incDirs;
@@ -1434,6 +1641,10 @@ i32 VexCli_run(int argc, char **argv)
                 stripDocs = true;
             } else if (strcmp(arg, "--native") == 0) {
                 isNative = true;
+            } else if (strcmp(arg, "--jit") == 0) {
+                testUseJit = true;
+            } else if (strcmp(arg, "--interp") == 0) {
+                testUseJit = false;
             } else if (strcmp(arg, "--target") == 0) {
                 if (i + 1 >= argc) {
                     vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "vexc: missing target name after '--target'\n");
@@ -1457,6 +1668,9 @@ i32 VexCli_run(int argc, char **argv)
                 Annotation_setTarget(parsedTarget);
             } else if (strcmp(arg, "--strict") == 0 || strcmp(arg, "-Werror") == 0) {
                 vex_check_set_strict(true);
+            } else if (strcmp(arg, "--json") == 0) {
+                isJson = true;
+                vex_diag_set_sink(VexCli_jsonDiagSink, &jsonBag);
             } else {
                 vex_err_cli_unknown_option(arg);
                 VexCompilerArena_destroy(&arena);
@@ -1824,6 +2038,36 @@ i32 VexCli_run(int argc, char **argv)
                     fileCount = fileCount + 1u;
                 }
             }
+            bool frameLoaded = false;
+            for (bytes k = 0u; k < fileCount; k++) {
+                if (VexStr_equalsC(files[k].className, "StackFrame")) {
+                    frameLoaded = true;
+                    break;
+                }
+            }
+            if (!frameLoaded && ok) {
+                bytes fplen = dlen + 32u;
+                char *fpath = (char*) VexCompilerArena_alloc(&arena, fplen);
+                snprintf(fpath, fplen, "%s/../error/StackFrame.vex", primDir);
+                if (VexCli_fileExists(fpath)) {
+                    bytes fsrcLen = 0u;
+                    char *fsrc = VexCli_readFile(&arena, fpath, &fsrcLen);
+                    if (fsrc) {
+                        VexTokenList ftoks;
+                        if (vex_lex_all(&arena, fsrc, fsrcLen, fpath, &ftoks)) {
+                            if (fileCount == fileCap) {
+                                bytes next = fileCap > 0u ? fileCap * 2u : 32u;
+                                files = (VexFile*) VexCompilerArena_grow(
+                                    &arena, files, fileCap * sizeof(VexFile), next * sizeof(VexFile));
+                                fileCap = next;
+                            }
+                            if (vex_parse_file(&arena, &ftoks, fpath, fsrc, &files[fileCount])) {
+                                fileCount = fileCount + 1u;
+                            }
+                        }
+                    }
+                }
+            }
             bool errorLoaded = false;
             for (bytes k = 0u; k < fileCount; k++) {
                 if (VexStr_equalsC(files[k].className, "Error")) {
@@ -1881,7 +2125,95 @@ i32 VexCli_run(int argc, char **argv)
 
     if (ok && strcmp(cmd, "footprint") == 0) {
     } else if (ok && strcmp(cmd, "check") == 0) {
-        printf("vexc: checked %zu file(s) -- OK\n", fileCount);
+        if (!isJson) {
+            printf("vexc: checked %zu file(s) -- OK\n", fileCount);
+        }
+    } else if (ok && strcmp(cmd, "test") == 0) {
+        char tmpDir[256];
+        snprintf(tmpDir, sizeof(tmpDir), "/tmp/vex_test_%d", (int) getpid());
+        (discard) mkdir(tmpDir, 0700);
+        bool prevTests = vex_compactor_set_include_tests(true);
+        const char **depPaths = (const char **) VexCompilerArena_alloc(&arena, (fileCount + 1u) * sizeof(const char *));
+        u32 depCount = 0u;
+        char entryVexc[512];
+        snprintf(entryVexc, sizeof(entryVexc), "%s/entry.vexc", tmpDir);
+        VexCompUnit entryUnit;
+        bool packedOk = vex_compactor_pack_file(&arena, &overseer, &mir, &files[0], &entryUnit) &&
+                        vex_compactor_write_file(&arena, &entryUnit, entryVexc);
+        for (bytes fi = 1u; packedOk && fi < fileCount; fi++) {
+            if (files[fi].isFromVexc || files[fi].className.len == 0u) {
+                continue;
+            }
+            char depBuf[512];
+            snprintf(depBuf, sizeof(depBuf), "%s/dep_%zu.vexc", tmpDir, (size_t) fi);
+            VexCompUnit depUnit;
+            if (vex_compactor_pack_file(&arena, &overseer, &mir, &files[fi], &depUnit) &&
+                vex_compactor_write_file(&arena, &depUnit, depBuf)) {
+                bytes dl = strlen(depBuf);
+                char *dc = (char *) VexCompilerArena_alloc(&arena, dl + 1u);
+                memcpy(dc, depBuf, dl + 1u);
+                depPaths[depCount] = dc;
+                depCount = depCount + 1u;
+            }
+        }
+        (discard) vex_compactor_set_include_tests(prevTests);
+        if (!packedOk) {
+            ok = false;
+        } else {
+            vex_vm_set_source_compiler(VexCli_compileSourceAdapter,
+                                       VexCli_compileFileAdapter,
+                                       VexCli_freeBytesAdapter);
+            u64 allCaps = vex_vm_parse_caps("all");
+            u32 testCount = 0u;
+            u32 passCount = 0u;
+            u32 failCount = 0u;
+            for (bytes m = 0u; m < files[0].methodCount; m++) {
+                readonly VexMethod *tm = &files[0].methods[m];
+                if (!(*tm).isTest) {
+                    continue;
+                }
+                char symName[48];
+                snprintf(symName, sizeof(symName), "__vex_test_%u", testCount);
+                i32 rc = vex_vm_run_method_opts(entryVexc, symName, allCaps, testUseJit,
+                                                depPaths, depCount, nullptr, 0u);
+                if (rc == 0) {
+                    passCount = passCount + 1u;
+                    if (!isJson) {
+                        if ((*tm).testLabel.len > 0u) {
+                            printf("[PASS] #test(%.*s) (line %u)\n",
+                                   (int) (*tm).testLabel.len, (*tm).testLabel.data, (unsigned int) (*tm).line);
+                        } else {
+                            printf("[PASS] #test #%u (line %u)\n",
+                                   (unsigned int) (testCount + 1u), (unsigned int) (*tm).line);
+                        }
+                    }
+                } else {
+                    failCount = failCount + 1u;
+                    if (!isJson) {
+                        if ((*tm).testLabel.len > 0u) {
+                            printf("[FAIL] #test(%.*s) (line %u) exit=%d\n",
+                                   (int) (*tm).testLabel.len, (*tm).testLabel.data,
+                                   (unsigned int) (*tm).line, (int) rc);
+                        } else {
+                            printf("[FAIL] #test #%u (line %u) exit=%d\n",
+                                   (unsigned int) (testCount + 1u), (unsigned int) (*tm).line, (int) rc);
+                        }
+                    }
+                }
+                testCount = testCount + 1u;
+            }
+            if (!isJson) {
+                printf("vexc test: %u/%u passed (%s)\n",
+                       (unsigned int) passCount, (unsigned int) testCount,
+                       testUseJit ? "jit" : "interp");
+            }
+            ok = (failCount == 0u);
+        }
+        (discard) unlink(entryVexc);
+        for (u32 di = 0u; di < depCount; di++) {
+            (discard) unlink(depPaths[di]);
+        }
+        (discard) rmdir(tmpDir);
     } else if (ok && strcmp(cmd, "compile") == 0) {
         VexCompUnit unit;
         ok = vex_compactor_pack_file(&arena, &overseer, &mir, &files[0], &unit);
@@ -1912,10 +2244,13 @@ i32 VexCli_run(int argc, char **argv)
             }
             ok = vex_compactor_write_file(&arena, &unit, dst);
             if (ok) {
-                VexStr disp = unit.className.len > 0u ? unit.className : stem;
-                printf("vexc: compacted '%.*s' (%u names, %u methods) to '%s'\n",
-                       (i32) disp.len, disp.data,
-                       unit.nameCount, unit.methodCount, dst);
+                jsonOutPath = dst;
+                if (!isJson) {
+                    VexStr disp = unit.className.len > 0u ? unit.className : stem;
+                    printf("vexc: compacted '%.*s' (%u names, %u methods) to '%s'\n",
+                           (i32) disp.len, disp.data,
+                           unit.nameCount, unit.methodCount, dst);
+                }
             }
         }
     } else if (ok && (strcmp(cmd, "emit") == 0 || strcmp(cmd, "build") == 0 || strcmp(cmd, "run") == 0)) {
@@ -1975,7 +2310,8 @@ i32 VexCli_run(int argc, char **argv)
                 bool isMathPrim = VexStr_equalsC(cn, "Vec2") || VexStr_equalsC(cn, "Vec3") ||
                                   VexStr_equalsC(cn, "Vec4") || VexStr_equalsC(cn, "Mat2") ||
                                   VexStr_equalsC(cn, "Mat3") || VexStr_equalsC(cn, "Mat4") ||
-                                  VexStr_equalsC(cn, "Rect") || VexStr_equalsC(cn, "Error");
+                                  VexStr_equalsC(cn, "Rect") || VexStr_equalsC(cn, "Error") ||
+                                  VexStr_equalsC(cn, "StackFrame");
                 if (!isMathPrim) {
                     continue;
                 }
@@ -2183,7 +2519,10 @@ i32 VexCli_run(int argc, char **argv)
                         }
                     }
                     if (ok) {
-                        printf("vexc: built dylib '%s' (+ '%s', native arm64, zero-clang)\n", bin, compOut);
+                        jsonOutPath = bin;
+                        if (!isJson) {
+                            printf("vexc: built dylib '%s' (+ '%s', native arm64, zero-clang)\n", bin, compOut);
+                        }
                     }
                 } else if (strcmp(cmd, "run") == 0) {
                     string runExe = strchr(bin, '/') ? bin : VexCli_safePathArg(&arena, bin);
@@ -2199,7 +2538,10 @@ i32 VexCli_run(int argc, char **argv)
                     i32 runRc = VexCli_execExact(runArgs);
                     ok = (runRc == 0);
                 } else {
-                    printf("vexc: built '%s' (native arm64, zero-clang)\n", bin);
+                    jsonOutPath = bin;
+                    if (!isJson) {
+                        printf("vexc: built '%s' (native arm64, zero-clang)\n", bin);
+                    }
                 }
             }
 #else
@@ -2207,6 +2549,10 @@ i32 VexCli_run(int argc, char **argv)
             ok = false;
 #endif
         }
+    }
+    if (isJson) {
+        vex_diag_set_sink(nullptr, nullptr);
+        VexCli_emitJsonReport(&jsonBag, cmd, ok, fileCount, jsonOutPath);
     }
     VexCompilerArena_destroy(&arena);
     return ok ? 0 : 1;
