@@ -422,6 +422,30 @@ static VexExpr *VexParser_postfix(VexParser *p)
                 (*pf).as.postfix.op = op.kind;
                 (*pf).as.postfix.operand = expr;
                 expr = pf;
+            } else if (VexParser_check(p, VEX_TOK_QUESTION)) {
+                VexTokenKind nxt = VexParser_peekAt(p, 1u).kind;
+                bool isPostfixQ = (nxt == VEX_TOK_SEMI || nxt == VEX_TOK_RPAREN ||
+                                   nxt == VEX_TOK_COMMA || nxt == VEX_TOK_RBRACKET ||
+                                   nxt == VEX_TOK_RBRACE || nxt == VEX_TOK_DOT ||
+                                   nxt == VEX_TOK_LBRACKET || nxt == VEX_TOK_COLON ||
+                                   nxt == VEX_TOK_PLUS || nxt == VEX_TOK_MINUS ||
+                                   nxt == VEX_TOK_STAR || nxt == VEX_TOK_SLASH ||
+                                   nxt == VEX_TOK_PERCENT || nxt == VEX_TOK_EQ ||
+                                   nxt == VEX_TOK_NEQ || nxt == VEX_TOK_LT ||
+                                   nxt == VEX_TOK_LTE || nxt == VEX_TOK_GT ||
+                                   nxt == VEX_TOK_GTE || nxt == VEX_TOK_AND ||
+                                   nxt == VEX_TOK_OR || nxt == VEX_TOK_AMP ||
+                                   nxt == VEX_TOK_PIPE || nxt == VEX_TOK_CARET ||
+                                   nxt == VEX_TOK_SHL || nxt == VEX_TOK_SHR ||
+                                   nxt == VEX_TOK_QUESTION || nxt == VEX_TOK_EOF);
+                if (!isPostfixQ) {
+                    break;
+                }
+                VexToken op = VexParser_advance(p);
+                VexExpr *pf = VexParser_allocExpr(p, VEX_EXPR_POSTFIX, op);
+                (*pf).as.postfix.op = op.kind;
+                (*pf).as.postfix.operand = expr;
+                expr = pf;
             } else {
                 break;
             }
