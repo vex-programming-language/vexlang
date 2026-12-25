@@ -521,6 +521,35 @@ static bool VexDoctor_analyzeMethod(readonly VexOverseer *ov, readonly VexFile *
         }
     }
     mc.nonSelfParamCount = (bytes) nonSelfIdx;
+    if (!inferringBounds && ((*meth).isNonZero || (*meth).isAbsolute)) {
+        VexStr rty = (*meth).returnType;
+        i64 retLo = 0LL;
+        i64 retHi = 0LL;
+        bool retIsInt = !(*meth).returnIsSlice && Primitive_intBounds(rty, &retLo, &retHi);
+        if ((*meth).isNonZero && !retIsInt) {
+            vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (*meth).line, 1u,
+                              "%s:%u:1: error: [ANNOT] #nonzero is only valid on integer return types (found '%.*s%s')\n",
+                              (*f).filename, (*meth).line,
+                              (i32) rty.len, rty.data ? rty.data : "fn",
+                              (*meth).returnIsSlice ? "[]" : "");
+            mc.hadError = true;
+        }
+        if ((*meth).isAbsolute) {
+            if (!retIsInt) {
+                vex_diag_emit_raw(VEX_DIAG_ERR, (*f).filename, (*meth).line, 1u,
+                                  "%s:%u:1: error: [ANNOT] #absolute is only valid on integer return types (found '%.*s%s')\n",
+                                  (*f).filename, (*meth).line,
+                                  (i32) rty.len, rty.data ? rty.data : "fn",
+                                  (*meth).returnIsSlice ? "[]" : "");
+                mc.hadError = true;
+            } else if (vex_prim_is_unsigned(rty)) {
+                vex_diag_emit_raw(VEX_DIAG_WARN, (*f).filename, (*meth).line, 1u,
+                                  "%s:%u:1: warning [W-ANNOT-001]: redundant #absolute on unsigned return type '%.*s' (already non-negative)\n",
+                                  (*f).filename, (*meth).line,
+                                  (i32) rty.len, rty.data ? rty.data : "");
+            }
+        }
+    }
     if (mc.nonSelfParamCount > 0u) {
         mc.paramUsedBounded = (u8*) VexCompilerArena_alloc((*ov).arena, mc.nonSelfParamCount * sizeof(u8));
         memset(mc.paramUsedBounded, 0, mc.nonSelfParamCount * sizeof(u8));
@@ -1548,6 +1577,9 @@ static fn VexDoctor_checkDiscreteStmt(VexDocDiscreteCtx *ctx, readonly VexStmt *
             for (bytes ci = 0u; ci < (*s).as.switchStmt.caseCount; ci++) {
                 for (bytes vi = 0u; vi < (*s).as.switchStmt.cases[ci].valueCount; vi++) {
                     VexDoctor_checkDiscreteExpr(ctx, (*s).as.switchStmt.cases[ci].values[vi]);
+                }
+                if ((*s).as.switchStmt.cases[ci].guard) {
+                    VexDoctor_checkDiscreteExpr(ctx, (*s).as.switchStmt.cases[ci].guard);
                 }
                 VexDoctor_checkDiscreteStmts(ctx, (*s).as.switchStmt.cases[ci].body,
                                              (*s).as.switchStmt.cases[ci].bodyCount);
