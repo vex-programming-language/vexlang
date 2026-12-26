@@ -4,6 +4,9 @@
 #include "check/check.h"
 #include "doctor/doctor.h"
 #include "emit/emit_air_metallib.h"
+#include "emit/emit_dxil.h"
+#include "emit/emit_ptx.h"
+#include "emit/emit_spirv.h"
 #include "emit/emit_gpu.h"
 #include "front/vex_front.h"
 #include "lex/lex.h"
@@ -11,7 +14,9 @@
 #include "instance/annotation.h"
 #include "parse/parse.h"
 #include "vex_crypto.h"
+#include "vex_elf_x86_64.h"
 #include "vex_macho_x86_64.h"
+#include "vex_pe_x86_64.h"
 #include "vex_vm_host.h"
 
 #include <dirent.h>
@@ -51,44 +56,6 @@ static void VexCli_freeBytesAdapter(uint8_t *bytes)
 {
     vex_front_free_bytes(bytes);
 }
-
-/**
- * Single buffered diagnostic captured when `--json` output mode is active.
- *
- * VexDiagSeverity sev     - severity level
- * string          code    - bracketed diagnostic code (or empty string)
- * string          file    - source file path (or empty string)
- * u32             line    - 1-based source line (or 0)
- * u32             col     - 1-based source column (or 0)
- * string          message - formatted diagnostic message without trailing newline
- */
-typedef struct VexCliJsonDiag {
-    VexDiagSeverity sev;
-    string          code;
-    string          file;
-    u32             line;
-    u32             col;
-    string          message;
-} VexCliJsonDiag;
-
-/**
- * Arena-backed bag collecting diagnostics emitted under `--json`.
- *
- * VexCompilerArena *arena    - owning CLI arena
- * VexCliJsonDiag   *items    - captured diagnostics array
- * bytes             count    - number of captured diagnostics
- * bytes             cap      - allocated capacity of items
- * u32               errCount - captured error count
- * u32               warnCount- captured warning count
- */
-typedef struct VexCliJsonDiagBag {
-    VexCompilerArena *arena;
-    VexCliJsonDiag   *items;
-    bytes             count;
-    bytes             cap;
-    u32               errCount;
-    u32               warnCount;
-} VexCliJsonDiagBag;
 
 /**
  * Prints a C string as a JSON-escaped quoted string literal to `out`.
@@ -1208,6 +1175,183 @@ i32 VexCli_run(int argc, char **argv)
         return ok ? 0 : 1;
     }
 
+    if (strcmp(cmd, "spirv") == 0) {
+        string vexcPath = nullptr;
+        string outPath = nullptr;
+        string methFilter = nullptr;
+        i32 stageOverride = -1;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+                outPath = argv[++i];
+            } else if (strncmp(argv[i], "--method=", 9) == 0) {
+                methFilter = argv[i] + 9;
+            } else if (strncmp(argv[i], "--stage=", 8) == 0) {
+                if (strcmp(argv[i] + 8, "compute") == 0) {
+                    stageOverride = (i32) VEX_SPV_STAGE_COMPUTE;
+                } else if (strcmp(argv[i] + 8, "fragment") == 0) {
+                    stageOverride = (i32) VEX_SPV_STAGE_FRAGMENT;
+                } else {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u,
+                                      "vexc: unknown spirv stage '%s' (expected compute or fragment)\n", argv[i] + 8);
+                    VexCompilerArena_destroy(&arena);
+                    return 1;
+                }
+            } else if (!vexcPath) {
+                vexcPath = argv[i];
+            }
+        }
+        if (!vexcPath || !outPath) {
+            vex_diag_emit_raw(VEX_DIAG_NOTE, nullptr, 0u, 0u,
+                              "usage: vexc spirv <file.vexc> -o <out.spv> [--method=<name>] [--stage=compute|fragment]\n");
+            VexCompilerArena_destroy(&arena);
+            return 1;
+        }
+        VexCompUnit unit;
+        bool ok = vex_compactor_read_file(&arena, vexcPath, &unit);
+        if (ok) {
+            VexSpvModule mod;
+            memset(&mod, 0, sizeof(mod));
+            VexStr emittedName = VexStr_fromC("");
+            VexStr filterStr = methFilter ? VexStr_fromC(methFilter) : VexStr_fromC("");
+            ok = vex_spirv_emit_unit(&arena, &unit, filterStr, stageOverride, &mod, &emittedName);
+            if (!ok) {
+                vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u,
+                                  "vexc: no matching #discrete shader method found or SPIR-V emission failed in '%s'\n", vexcPath);
+            } else {
+                FILE *fp = fopen(outPath, "wb");
+                if (!fp) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "vexc: cannot open '%s' for writing\n", outPath);
+                    ok = false;
+                } else {
+                    bytes written = fwrite(mod.data, 1u, mod.len, fp);
+                    fclose(fp);
+                    ok = (written == mod.len);
+                    if (ok) {
+                        printf("vexc: emitted SPIR-V 1.3 '%s' (method '%.*s', %zu bytes, zero-glslang)\n",
+                               outPath, (i32) emittedName.len, emittedName.data, mod.len);
+                    }
+                }
+            }
+        }
+        VexCompilerArena_destroy(&arena);
+        return ok ? 0 : 1;
+    }
+
+    if (strcmp(cmd, "ptx") == 0) {
+        string vexcPath = nullptr;
+        string outPath = nullptr;
+        string methFilter = nullptr;
+        string smArch = "sm_75";
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+                outPath = argv[++i];
+            } else if (strncmp(argv[i], "--method=", 9) == 0) {
+                methFilter = argv[i] + 9;
+            } else if (strncmp(argv[i], "--arch=", 7) == 0) {
+                smArch = argv[i] + 7;
+            } else if (!vexcPath) {
+                vexcPath = argv[i];
+            }
+        }
+        if (!vexcPath || !outPath) {
+            vex_diag_emit_raw(VEX_DIAG_NOTE, nullptr, 0u, 0u,
+                              "usage: vexc ptx <file.vexc> -o <out.ptx> [--method=<name>] [--arch=sm_75]\n");
+            VexCompilerArena_destroy(&arena);
+            return 1;
+        }
+        VexCompUnit unit;
+        bool ok = vex_compactor_read_file(&arena, vexcPath, &unit);
+        if (ok) {
+            VexPtxModule mod;
+            memset(&mod, 0, sizeof(mod));
+            VexStr emittedName = VexStr_fromC("");
+            VexStr filterStr = methFilter ? VexStr_fromC(methFilter) : VexStr_fromC("");
+            ok = vex_ptx_emit_unit(&arena, &unit, filterStr, VexStr_fromC(smArch), &mod, &emittedName);
+            if (!ok) {
+                vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u,
+                                  "vexc: no matching #discrete kernel method found or PTX emission failed in '%s'\n", vexcPath);
+            } else {
+                FILE *fp = fopen(outPath, "wb");
+                if (!fp) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "vexc: cannot open '%s' for writing\n", outPath);
+                    ok = false;
+                } else {
+                    bytes written = fwrite(mod.data, 1u, mod.len, fp);
+                    fclose(fp);
+                    ok = (written == mod.len);
+                    if (ok) {
+                        printf("vexc: emitted CUDA PTX 7.5 '%s' (kernel '%.*s', %s, %zu bytes, zero-nvcc)\n",
+                               outPath, (i32) emittedName.len, emittedName.data, smArch, mod.len);
+                    }
+                }
+            }
+        }
+        VexCompilerArena_destroy(&arena);
+        return ok ? 0 : 1;
+    }
+
+    if (strcmp(cmd, "dxil") == 0) {
+        string vexcPath = nullptr;
+        string outPath = nullptr;
+        string methFilter = nullptr;
+        i32 stageOverride = -1;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+                outPath = argv[++i];
+            } else if (strncmp(argv[i], "--method=", 9) == 0) {
+                methFilter = argv[i] + 9;
+            } else if (strncmp(argv[i], "--stage=", 8) == 0) {
+                if (strcmp(argv[i] + 8, "compute") == 0) {
+                    stageOverride = (i32) VEX_DXIL_STAGE_COMPUTE;
+                } else if (strcmp(argv[i] + 8, "pixel") == 0 || strcmp(argv[i] + 8, "fragment") == 0) {
+                    stageOverride = (i32) VEX_DXIL_STAGE_PIXEL;
+                } else {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u,
+                                      "vexc: unknown dxil stage '%s' (expected compute or pixel)\n", argv[i] + 8);
+                    VexCompilerArena_destroy(&arena);
+                    return 1;
+                }
+            } else if (!vexcPath) {
+                vexcPath = argv[i];
+            }
+        }
+        if (!vexcPath || !outPath) {
+            vex_diag_emit_raw(VEX_DIAG_NOTE, nullptr, 0u, 0u,
+                              "usage: vexc dxil <file.vexc> -o <out.dxil> [--method=<name>] [--stage=compute|pixel]\n");
+            VexCompilerArena_destroy(&arena);
+            return 1;
+        }
+        VexCompUnit unit;
+        bool ok = vex_compactor_read_file(&arena, vexcPath, &unit);
+        if (ok) {
+            VexDxilContainer cont;
+            memset(&cont, 0, sizeof(cont));
+            VexStr emittedName = VexStr_fromC("");
+            VexStr filterStr = methFilter ? VexStr_fromC(methFilter) : VexStr_fromC("");
+            ok = vex_dxil_emit_unit(&arena, &unit, filterStr, stageOverride, &cont, &emittedName);
+            if (!ok) {
+                vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u,
+                                  "vexc: no matching #discrete shader method found or DXIL emission failed in '%s'\n", vexcPath);
+            } else {
+                FILE *fp = fopen(outPath, "wb");
+                if (!fp) {
+                    vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "vexc: cannot open '%s' for writing\n", outPath);
+                    ok = false;
+                } else {
+                    bytes written = fwrite(cont.data, 1u, cont.len, fp);
+                    fclose(fp);
+                    ok = (written == cont.len);
+                    if (ok) {
+                        printf("vexc: emitted DX12 DXBC/DXIL '%s' (method '%.*s', %zu bytes, zero-dxc)\n",
+                               outPath, (i32) emittedName.len, emittedName.data, cont.len);
+                    }
+                }
+            }
+        }
+        VexCompilerArena_destroy(&arena);
+        return ok ? 0 : 1;
+    }
+
     if (strcmp(cmd, "keygen") == 0) {
         string privPath = nullptr;
         string pubPath = nullptr;
@@ -1403,11 +1547,87 @@ i32 VexCli_run(int argc, char **argv)
             return 1;
         }
         bool ok = false;
-        if (targetArch && (strcmp(targetArch, "x86_64") == 0 || strcmp(targetArch, "x86_64-macos") == 0)) {
-            ok = vex_macho_x86_64_emit_vexc_file(vexcPath, outPath);
-        } else {
+        if (targetArch && (strcmp(targetArch, "x86_64") == 0 ||
+                           strcmp(targetArch, "x86_64-macos") == 0 ||
+                           strcmp(targetArch, "macos-x86_64") == 0)) {
+            ok = vex_macho_x86_64_emit_vexc_file_ex(vexcPath, outPath,
+                                                    extras, extraCount, searchDirs, searchDirCount);
+        } else if (!targetArch || strcmp(targetArch, "arm64") == 0 ||
+                   strcmp(targetArch, "arm64-macos") == 0 ||
+                   strcmp(targetArch, "macos-arm64") == 0) {
             ok = vex_macho_emit_vexc_file_ex(vexcPath, outPath, untrusted,
                                              extras, extraCount, searchDirs, searchDirCount);
+        } else {
+            vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u,
+                              "vexc: unsupported macho target '%s' (expected macos-arm64 or macos-x86_64)\n",
+                              targetArch);
+            ok = false;
+        }
+        VexCompilerArena_destroy(&arena);
+        return ok ? 0 : 1;
+    }
+
+    if (strcmp(cmd, "elf") == 0) {
+        string vexcPath = nullptr;
+        string outPath = nullptr;
+        const char *extras[32];
+        const char *searchDirs[32];
+        uint32_t extraCount = 0u;
+        uint32_t searchDirCount = 0u;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+                outPath = argv[++i];
+            } else if (strncmp(argv[i], "--load=", 7) == 0 && extraCount < 32u) {
+                extras[extraCount++] = argv[i] + 7;
+            } else if (strcmp(argv[i], "-L") == 0 && i + 1 < argc && searchDirCount < 32u) {
+                searchDirs[searchDirCount++] = argv[++i];
+            } else if (!vexcPath) {
+                vexcPath = argv[i];
+            }
+        }
+        if (!vexcPath || !outPath) {
+            vex_diag_emit_raw(VEX_DIAG_NOTE, nullptr, 0u, 0u,
+                              "usage: vexc elf <file.vexc> -o <out> [--load=<dep.vexc>] [-L <dir>]\n");
+            VexCompilerArena_destroy(&arena);
+            return 1;
+        }
+        bool ok = vex_elf_x86_64_emit_vexc_file_ex(vexcPath, outPath,
+                                                   extras, extraCount, searchDirs, searchDirCount);
+        if (ok) {
+            printf("vexc: emitted Linux x86_64 ELF64 '%s' (zero-clang)\n", outPath);
+        }
+        VexCompilerArena_destroy(&arena);
+        return ok ? 0 : 1;
+    }
+
+    if (strcmp(cmd, "pe") == 0) {
+        string vexcPath = nullptr;
+        string outPath = nullptr;
+        const char *extras[32];
+        const char *searchDirs[32];
+        uint32_t extraCount = 0u;
+        uint32_t searchDirCount = 0u;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+                outPath = argv[++i];
+            } else if (strncmp(argv[i], "--load=", 7) == 0 && extraCount < 32u) {
+                extras[extraCount++] = argv[i] + 7;
+            } else if (strcmp(argv[i], "-L") == 0 && i + 1 < argc && searchDirCount < 32u) {
+                searchDirs[searchDirCount++] = argv[++i];
+            } else if (!vexcPath) {
+                vexcPath = argv[i];
+            }
+        }
+        if (!vexcPath || !outPath) {
+            vex_diag_emit_raw(VEX_DIAG_NOTE, nullptr, 0u, 0u,
+                              "usage: vexc pe <file.vexc> -o <out.exe> [--load=<dep.vexc>] [-L <dir>]\n");
+            VexCompilerArena_destroy(&arena);
+            return 1;
+        }
+        bool ok = vex_pe_x86_64_emit_vexc_file_ex(vexcPath, outPath,
+                                                  extras, extraCount, searchDirs, searchDirCount);
+        if (ok) {
+            printf("vexc: emitted Windows x86_64 PE32+ '%s' (zero-clang)\n", outPath);
         }
         VexCompilerArena_destroy(&arena);
         return ok ? 0 : 1;
@@ -1714,16 +1934,6 @@ i32 VexCli_run(int argc, char **argv)
                 if (!VexStrVec_contains(&incDirs, coreIncDup)) {
                     VexStrVec_push(&arena, &incDirs, coreIncDup);
                 }
-            }
-        }
-        char shimInc[PATH_MAX];
-        snprintf(shimInc, sizeof(shimInc), "%s/volatile/shim", vexHome);
-        char shimProbe[PATH_MAX];
-        snprintf(shimProbe, sizeof(shimProbe), "%s/volatile/shim/tty_os.c", vexHome);
-        if (VexCli_fileExists(shimProbe)) {
-            string shimIncDup = VexCli_dupStr(&arena, shimInc);
-            if (!VexStrVec_contains(&incDirs, shimIncDup)) {
-                VexStrVec_push(&arena, &incDirs, shimIncDup);
             }
         }
     }
@@ -2141,6 +2351,17 @@ i32 VexCli_run(int argc, char **argv)
         bool packedOk = vex_compactor_pack_file(&arena, &overseer, &mir, &files[0], &entryUnit) &&
                         vex_compactor_write_file(&arena, &entryUnit, entryVexc);
         for (bytes fi = 1u; packedOk && fi < fileCount; fi++) {
+            if (fi >= userFileCount) {
+                VexStr cn = files[fi].className;
+                bool isNeededPrim = VexStr_equalsC(cn, "Vec2") || VexStr_equalsC(cn, "Vec3") ||
+                                    VexStr_equalsC(cn, "Vec4") || VexStr_equalsC(cn, "Mat2") ||
+                                    VexStr_equalsC(cn, "Mat3") || VexStr_equalsC(cn, "Mat4") ||
+                                    VexStr_equalsC(cn, "Rect") || VexStr_equalsC(cn, "Error") ||
+                                    VexStr_equalsC(cn, "StackFrame");
+                if (!isNeededPrim) {
+                    continue;
+                }
+            }
             if (files[fi].isFromVexc || files[fi].className.len == 0u) {
                 continue;
             }
@@ -2333,15 +2554,46 @@ i32 VexCli_run(int argc, char **argv)
         }
         char objPathBuf[1024];
         snprintf(objPathBuf, sizeof(objPathBuf), "%s/native_main.o", oDir);
-        if (ok) {
-            ok = vex_macho_emit_obj_file_ex(mainVexc, objPathBuf, false,
-                                            (const char *const *) extraVec.items,
-                                            (uint32_t) extraVec.count,
-                                            stdlibDirs.items, (uint32_t) stdlibDirs.count);
-        }
-        if (ok && strcmp(cmd, "emit") == 0) {
-            printf("vexc: emitted native ARM64 Mach-O object '%s' (%zu file(s))\n", objPathBuf, fileCount);
-        } else if (ok && isLib) {
+        if (ok && strcmp(cmd, "build") == 0 && !isDylib && !isLib &&
+            (Annotation_getTarget() == VEX_TARGET_APPLE_X86 ||
+             Annotation_getTarget() == VEX_TARGET_LINUX_X86 ||
+             Annotation_getTarget() == VEX_TARGET_WIN_X86)) {
+            VexTarget tgt = Annotation_getTarget();
+            const char *tgtLabel = "macos-x86_64 Mach-O";
+            if (tgt == VEX_TARGET_APPLE_X86) {
+                ok = vex_macho_x86_64_emit_vexc_file_ex(mainVexc, bin,
+                                                        (const char *const *) extraVec.items,
+                                                        (uint32_t) extraVec.count,
+                                                        stdlibDirs.items, (uint32_t) stdlibDirs.count);
+            } else if (tgt == VEX_TARGET_LINUX_X86) {
+                tgtLabel = "linux-x86_64 ELF64";
+                ok = vex_elf_x86_64_emit_vexc_file_ex(mainVexc, bin,
+                                                      (const char *const *) extraVec.items,
+                                                      (uint32_t) extraVec.count,
+                                                      stdlibDirs.items, (uint32_t) stdlibDirs.count);
+            } else {
+                tgtLabel = "windows-x86_64 PE32+";
+                ok = vex_pe_x86_64_emit_vexc_file_ex(mainVexc, bin,
+                                                     (const char *const *) extraVec.items,
+                                                     (uint32_t) extraVec.count,
+                                                     stdlibDirs.items, (uint32_t) stdlibDirs.count);
+            }
+            if (ok) {
+                jsonOutPath = bin;
+                if (!isJson) {
+                    printf("vexc: built '%s' (native %s, zero-clang)\n", bin, tgtLabel);
+                }
+            }
+        } else {
+            if (ok) {
+                ok = vex_macho_emit_obj_file_ex(mainVexc, objPathBuf, false,
+                                                (const char *const *) extraVec.items,
+                                                (uint32_t) extraVec.count,
+                                                stdlibDirs.items, (uint32_t) stdlibDirs.count);
+            }
+            if (ok && strcmp(cmd, "emit") == 0) {
+                printf("vexc: emitted native ARM64 Mach-O object '%s' (%zu file(s))\n", objPathBuf, fileCount);
+            } else if (ok && isLib) {
             VexStrVec arArgs;
             memset(&arArgs, 0, sizeof(VexStrVec));
             VexStrVec_push(&arena, &arArgs, "ar");
@@ -2379,10 +2631,6 @@ i32 VexCli_run(int argc, char **argv)
                         VexStr eh = files[fi].externs[ei].header;
                         if (eh.len == 0u) {
                             continue;
-                        }
-                        if (VexCli_strEndsWithC(eh, "watch_os.h")) {
-                            VexCli_addAutoFramework(&arena, &frameworks, "CoreServices");
-                            VexCli_addAutoFramework(&arena, &frameworks, "CoreFoundation");
                         }
                         if (VexCli_strEndsWithC(eh, ".dylib")) {
                             bytes start = 0u;
@@ -2548,6 +2796,7 @@ i32 VexCli_run(int argc, char **argv)
             vex_diag_emit_raw(VEX_DIAG_ERR, nullptr, 0u, 0u, "vexc: native ARM64 Mach-O linking requires macOS arm64 bootstrap host\n");
             ok = false;
 #endif
+        }
         }
     }
     if (isJson) {
