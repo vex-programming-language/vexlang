@@ -309,16 +309,21 @@ typedef struct VexCompLocal {
     u16    typeIdx;
     u16    elemTypeIdx;
     u16    tryErrTypeIdx;
+    u16    tryOkPagedElemIdx;
     u16    fnRetTypeIdx;
+    u16    coexistOuterReg;
     u8     regFlags;
     bool   isSlice;
     bool   tryOkIsSlice;
+    bool   tryOkIsPaged;
     bool   tryErrIsSlice;
     bool   isFnVar;
     bool   autoDrop;
     VexStr paramDeclName;
     VexStr paramVariant;
     readonly VexParam *paramPackAst;
+    readonly VexStr   *coexistArms;
+    bytes              coexistArmCount;
 } VexCompLocal;
 
 /**

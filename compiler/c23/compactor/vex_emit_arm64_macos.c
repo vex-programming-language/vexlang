@@ -1151,6 +1151,11 @@ static fn VexArm64_emitMethod(FILE *out, readonly VexCompUnit *unit, readonly Ve
                 u16 argCount = ((*ins).op == (u8) VEX_OP_CALL_CLASS) ? (*ins).d : (*ins).c;
                 if ((*ins).op == (u8) VEX_OP_CALL_EXTERN) {
                     VexStr fnName = (*unit).names[(*ins).a].text;
+                    if (VexStr_equalsC(fnName, "vex_trace_push") ||
+                        VexStr_equalsC(fnName, "vex_trace_set_loc") ||
+                        VexStr_equalsC(fnName, "vex_trace_pop")) {
+                        break;
+                    }
                     if (VexStr_equalsC(fnName, "vex_fn_ptr") && argCount == 1u) {
                         u16 ar = pendingArgs[0];
                         u16 sidx = (ar < 512u) ? regStrIdx[ar] : 0xFFFFu;
