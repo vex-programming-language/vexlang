@@ -2145,11 +2145,13 @@ bool vex_parse_file(VexCompilerArena *arena, readonly VexTokenList *tokens,
     (*out).source = source;
 
     VexParser p;
+    memset(&p, 0, sizeof(VexParser));
     p.arena = arena;
     p.tokens = (*tokens).items;
     p.count = (*tokens).count;
     p.pos = 0u;
     p.depth = 0u;
+    p.ternaryDepth = 0u;
     p.nextLambdaId = 1u;
     p.filename = filename;
     p.hadError = false;

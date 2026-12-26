@@ -14,6 +14,7 @@ typedef struct VexParser {
     bytes              count;
     bytes              pos;
     u32                depth;
+    u32                ternaryDepth;
     u32                nextLambdaId;
     string             filename;
     bool               hadError;

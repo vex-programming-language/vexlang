@@ -471,6 +471,7 @@ static bool VexParser_looksLikeTypeCase(readonly VexParser *p)
         return false;
     }
     bytes off = 1u;
+    bool hadGenericOrSlice = false;
     if (VexParser_peekAt(p, off).kind == VEX_TOK_LT) {
         i32 depth = 1;
         off = off + 1u;
@@ -491,13 +492,19 @@ static bool VexParser_looksLikeTypeCase(readonly VexParser *p)
         if (depth != 0) {
             return false;
         }
+        hadGenericOrSlice = true;
     }
     if (VexParser_peekAt(p, off).kind == VEX_TOK_LBRACKET &&
         VexParser_peekAt(p, off + 1u).kind == VEX_TOK_RBRACKET) {
         off = off + 2u;
+        hadGenericOrSlice = true;
+    }
+    VexTokenKind tokAtOff = VexParser_peekAt(p, off).kind;
+    if (hadGenericOrSlice && (tokAtOff == VEX_TOK_COLON || tokAtOff == VEX_TOK_KW_IF)) {
+        return true;
     }
     VexTokenKind afterVar = VexParser_peekAt(p, off + 1u).kind;
-    return VexParser_peekAt(p, off).kind == VEX_TOK_IDENT &&
+    return tokAtOff == VEX_TOK_IDENT &&
            (afterVar == VEX_TOK_COLON || afterVar == VEX_TOK_KW_IF);
 }
 
@@ -505,6 +512,11 @@ static VexStmt *VexParser_switchStmt(VexParser *p, VexToken kw)
 {
     VexStmt *s = VexParser_allocStmt(p, VEX_STMT_SWITCH, kw);
     (discard) VexParser_expect(p, VEX_TOK_LPAREN, "expected '(' after 'switch'");
+    if (VexParser_peek(p).kind == VEX_TOK_IDENT &&
+        VexParser_peekAt(p, 1u).kind == VEX_TOK_ASSIGN) {
+        (*s).as.switchStmt.bindName = VexParser_tokStr(VexParser_advance(p));
+        (discard) VexParser_advance(p);
+    }
     (*s).as.switchStmt.expr = VexParser_expr(p);
     (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after switch expression");
     (discard) VexParser_expect(p, VEX_TOK_LBRACE, "expected '{' to open switch");
@@ -523,8 +535,10 @@ static VexStmt *VexParser_switchStmt(VexParser *p, VexToken kw)
                     (discard) VexParser_parseGenericArgs(p, &arm.caseGenericArgs, &arm.caseGenericArgCount);
                 }
                 arm.caseIsSlice = VexParser_parsePostfixBlock(p);
-                VexToken varTok = VexParser_expect(p, VEX_TOK_IDENT, "expected binding variable name in typed case arm");
-                arm.caseVarName = VexParser_tokStr(varTok);
+                if (VexParser_check(p, VEX_TOK_IDENT)) {
+                    VexToken varTok = VexParser_advance(p);
+                    arm.caseVarName = VexParser_tokStr(varTok);
+                }
                 if (VexParser_match(p, VEX_TOK_KW_IF)) {
                     arm.guard = VexParser_expr(p);
                 }
@@ -695,11 +709,20 @@ static VexStmt *VexParser_stmtImpl(VexParser *p)
         (discard) VexParser_advance(p);
         VexStmt *s = VexParser_allocStmt(p, VEX_STMT_DECONSTRUCT, t);
         (discard) VexParser_expect(p, VEX_TOK_LPAREN, "expected '(' after 'deconstruct'");
-        (*s).as.decon.target = VexParser_unary(p);
-        if (VexParser_match(p, VEX_TOK_QUESTION)) {
+        VexExpr *dt = VexParser_unary(p);
+        if (dt && (*dt).kind == VEX_EXPR_POSTFIX && (*dt).as.postfix.op == VEX_TOK_QUESTION) {
+            (*s).as.decon.target = (*dt).as.postfix.operand;
             (*s).as.decon.isNullSafe = true;
             if (!VexParser_check(p, VEX_TOK_RPAREN)) {
                 (*s).as.decon.replacement = VexParser_expr(p);
+            }
+        } else {
+            (*s).as.decon.target = dt;
+            if (VexParser_match(p, VEX_TOK_QUESTION)) {
+                (*s).as.decon.isNullSafe = true;
+                if (!VexParser_check(p, VEX_TOK_RPAREN)) {
+                    (*s).as.decon.replacement = VexParser_expr(p);
+                }
             }
         }
         (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')' after deconstruct target");

@@ -19,6 +19,46 @@ VexStmt *VexParser_allocStmt(VexParser *p, VexStmtKind kind, VexToken t)
     return s;
 }
 
+static VexExpr *VexParser_exprResetTernary(VexParser *p)
+{
+    u32 saved = (*p).ternaryDepth;
+    (*p).ternaryDepth = 0u;
+    VexExpr *res = VexParser_expr(p);
+    (*p).ternaryDepth = saved;
+    return res;
+}
+
+static bool VexParser_questionStartsTernary(readonly VexParser *p)
+{
+    VexTokenKind nxt = VexParser_peekAt(p, 1u).kind;
+    if (nxt != VEX_TOK_MINUS && nxt != VEX_TOK_PLUS && nxt != VEX_TOK_AMP) {
+        return false;
+    }
+    u32 nest = 0u;
+    u32 colons = 0u;
+    for (bytes off = 2u; (*p).pos + off < (*p).count; off = off + 1u) {
+        VexTokenKind k = VexParser_peekAt(p, off).kind;
+        if (k == VEX_TOK_LPAREN || k == VEX_TOK_LBRACKET || k == VEX_TOK_LBRACE) {
+            nest = nest + 1u;
+        } else if (k == VEX_TOK_RPAREN || k == VEX_TOK_RBRACKET || k == VEX_TOK_RBRACE) {
+            if (nest == 0u) {
+                break;
+            }
+            nest = nest - 1u;
+        } else if (nest == 0u) {
+            if (k == VEX_TOK_COLON) {
+                colons = colons + 1u;
+                if (colons > (*p).ternaryDepth) {
+                    return true;
+                }
+            } else if (k == VEX_TOK_SEMI || k == VEX_TOK_COMMA || k == VEX_TOK_EOF) {
+                break;
+            }
+        }
+    }
+    return false;
+}
+
 static bool VexParser_looksLikeLambda(readonly VexParser *p)
 {
     if (!VexParser_check(p, VEX_TOK_LPAREN)) {
@@ -244,7 +284,7 @@ static VexExpr *VexParser_primary(VexParser *p)
         bytes vcap = 0u;
         if (!VexParser_check(p, VEX_TOK_RBRACKET)) {
             do {
-                VexExpr *item = VexParser_expr(p);
+                VexExpr *item = VexParser_exprResetTernary(p);
                 if ((*vl).as.viewLit.itemCount == vcap) {
                     bytes next = vcap > 0u ? vcap * 2u : 4u;
                     (*vl).as.viewLit.items = (VexExpr**) VexCompilerArena_grow(
@@ -262,7 +302,7 @@ static VexExpr *VexParser_primary(VexParser *p)
         return vl;
     }
     if (VexParser_match(p, VEX_TOK_LPAREN)) {
-        VexExpr *inner = VexParser_expr(p);
+        VexExpr *inner = VexParser_exprResetTernary(p);
         (discard) VexParser_expect(p, VEX_TOK_RPAREN, "expected ')'");
         if (inner && (*inner).parenDepth < 255u) {
             (*inner).parenDepth = (u8) ((*inner).parenDepth + 1u);
@@ -298,7 +338,7 @@ static VexExpr *VexParser_postfix(VexParser *p)
             if (VexParser_match(p, VEX_TOK_COMMA)) {
                 VexExpr *endExpr = nullptr;
                 if (!VexParser_check(p, VEX_TOK_RBRACKET)) {
-                    endExpr = VexParser_expr(p);
+                    endExpr = VexParser_exprResetTernary(p);
                 }
                 (discard) VexParser_expect(p, VEX_TOK_RBRACKET, "expected ']' after sub-block range");
                 VexExpr *sl = VexParser_allocExpr(p, VEX_EXPR_SLICE, lb);
@@ -307,7 +347,7 @@ static VexExpr *VexParser_postfix(VexParser *p)
                 (*sl).as.slice.end = endExpr;
                 expr = sl;
             } else {
-                VexExpr *idx = VexParser_expr(p);
+                VexExpr *idx = VexParser_exprResetTernary(p);
                 if (VexParser_match(p, VEX_TOK_DOT_DOT)) {
                     VexParser_error(p, lb, "use '[first, last]' instead of '[first..last]'");
                     while (!VexParser_check(p, VEX_TOK_RBRACKET) && !VexParser_check(p, VEX_TOK_EOF)) {
@@ -319,12 +359,12 @@ static VexExpr *VexParser_postfix(VexParser *p)
                 if (VexParser_match(p, VEX_TOK_COMMA)) {
                     VexExpr *endExpr = nullptr;
                     if (!VexParser_check(p, VEX_TOK_RBRACKET) && !VexParser_check(p, VEX_TOK_COMMA)) {
-                        endExpr = VexParser_expr(p);
+                        endExpr = VexParser_exprResetTernary(p);
                     }
                     VexExpr *stepExpr = nullptr;
                     if (VexParser_match(p, VEX_TOK_COMMA)) {
                         if (!VexParser_check(p, VEX_TOK_RBRACKET)) {
-                            stepExpr = VexParser_expr(p);
+                            stepExpr = VexParser_exprResetTernary(p);
                         }
                     }
                     (discard) VexParser_expect(p, VEX_TOK_RBRACKET, "expected ']' after sub-block range");
@@ -354,7 +394,7 @@ static VexExpr *VexParser_postfix(VexParser *p)
                         hasGenerics = true;
                     } else if ((*expr).kind == VEX_EXPR_IDENT && VexParser_match(p, VEX_TOK_LBRACKET)) {
                         VexToken lb = VexParser_peek(p);
-                        VexExpr *idx = VexParser_expr(p);
+                        VexExpr *idx = VexParser_exprResetTernary(p);
                         (discard) VexParser_expect(p, VEX_TOK_RBRACKET, "expected ']' after block length");
                         VexExpr *node = VexParser_allocExpr(p, VEX_EXPR_INDEX, lb);
                         (*node).as.index.object = expr;
@@ -400,7 +440,7 @@ static VexExpr *VexParser_postfix(VexParser *p)
                 bytes cap = 0u;
                 if (!VexParser_check(p, VEX_TOK_RPAREN)) {
                     do {
-                        VexExpr *arg = VexParser_expr(p);
+                        VexExpr *arg = VexParser_exprResetTernary(p);
                         if ((*call).as.call.argCount == cap) {
                             bytes next = cap > 0u ? cap * 2u : 4u;
                             (*call).as.call.args = (VexExpr**) VexCompilerArena_grow(
@@ -438,7 +478,7 @@ static VexExpr *VexParser_postfix(VexParser *p)
                                    nxt == VEX_TOK_PIPE || nxt == VEX_TOK_CARET ||
                                    nxt == VEX_TOK_SHL || nxt == VEX_TOK_SHR ||
                                    nxt == VEX_TOK_QUESTION || nxt == VEX_TOK_EOF);
-                if (!isPostfixQ) {
+                if (!isPostfixQ || VexParser_questionStartsTernary(p)) {
                     break;
                 }
                 VexToken op = VexParser_advance(p);
@@ -758,7 +798,9 @@ static VexExpr *VexParser_exprImpl(VexParser *p)
     VexExpr *cond = VexParser_logicOr(p);
     if (VexParser_check(p, VEX_TOK_QUESTION)) {
         VexToken q = VexParser_advance(p);
+        (*p).ternaryDepth = (*p).ternaryDepth + 1u;
         VexExpr *thenE = VexParser_expr(p);
+        (*p).ternaryDepth = (*p).ternaryDepth - 1u;
         (discard) VexParser_expect(p, VEX_TOK_COLON, "expected ':' in ternary expression");
         VexExpr *elseE = VexParser_expr(p);
         VexExpr *ter = VexParser_allocExpr(p, VEX_EXPR_TERNARY, q);

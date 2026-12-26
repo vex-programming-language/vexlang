@@ -285,6 +285,7 @@ struct VexStmt {
             bytes     bodyCount;
         } forIn;
         struct {
+            VexStr         bindName;
             VexExpr       *expr;
             VexSwitchCase *cases;
             bytes          caseCount;
