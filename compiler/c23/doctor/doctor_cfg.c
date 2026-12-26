@@ -631,8 +631,41 @@ fn VexDoctor_collectSlotsStmts(VexDocMethodCtx *mc, VexStmt *readonly *stmts, by
                 VexDoctor_collectSlotsStmts(mc, (*s).as.forIn.body, (*s).as.forIn.bodyCount);
                 break;
             }
-            case VEX_STMT_SWITCH:
+            case VEX_STMT_SWITCH: {
                 VexDoctor_collectSlotsExpr(mc, (*s).as.switchStmt.expr);
+                if ((*s).as.switchStmt.bindName.len > 0u) {
+                    VexStr bTy = VexStr_fromC("i64");
+                    bool bSl = false;
+                    readonly VexExpr *se = (*s).as.switchStmt.expr;
+                    if (se) {
+                        if ((*se).kind == VEX_EXPR_IDENT) {
+                            bytes srcIdx = VexDoctor_findSlot(mc, (*se).as.lit, false);
+                            if (srcIdx != (bytes) -1) {
+                                bTy = (*mc).slots[srcIdx].typeName;
+                                bSl = (*mc).slots[srcIdx].isSlice;
+                            }
+                        } else if ((*se).kind == VEX_EXPR_CALL) {
+                            readonly VexMethod *cm = VexDoctor_resolveCallMethod((*mc).ov, (*mc).file, mc, se, nullptr);
+                            if (cm && (*cm).returnType.len > 0u) {
+                                bTy = (*cm).returnType;
+                                bSl = (*cm).returnIsSlice;
+                            }
+                        } else if ((*se).kind == VEX_EXPR_CAST && (*se).as.cast.typeName.len > 0u) {
+                            bTy = (*se).as.cast.typeName;
+                            bSl = (*se).as.cast.isSlice;
+                        } else if ((*se).kind == VEX_EXPR_STRING) {
+                            bTy = VexStr_fromC("string");
+                        } else if ((*se).kind == VEX_EXPR_MEMBER && (*se).as.member.object &&
+                                   (*(*se).as.member.object).kind == VEX_EXPR_SELF) {
+                            bytes fIdx = VexDoctor_findSlot(mc, (*se).as.member.field, true);
+                            if (fIdx != (bytes) -1) {
+                                bTy = (*mc).slots[fIdx].typeName;
+                                bSl = (*mc).slots[fIdx].isSlice;
+                            }
+                        }
+                    }
+                    VexDoctor_addSlot(mc, (*s).as.switchStmt.bindName, bTy, bSl, false, false, false);
+                }
                 for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
                     for (bytes vi = 0u; vi < (*s).as.switchStmt.cases[c].valueCount; vi++) {
                         VexDoctor_collectSlotsExpr(mc, (*s).as.switchStmt.cases[c].values[vi]);
@@ -644,6 +677,7 @@ fn VexDoctor_collectSlotsStmts(VexDocMethodCtx *mc, VexStmt *readonly *stmts, by
                                                 (*s).as.switchStmt.cases[c].bodyCount);
                 }
                 break;
+            }
             case VEX_STMT_RETURN:
                 VexDoctor_collectSlotsExpr(mc, (*s).as.ret.value);
                 break;

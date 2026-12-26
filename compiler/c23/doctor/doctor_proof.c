@@ -3411,6 +3411,24 @@ fn VexDoctor_transferStmt(VexDocMethodCtx *mc, VexDocState *st,
             }
             VexDoctor_checkExprUse(mc, st, (*s).as.switchStmt.expr, emitDiag);
             VexDoctor_markExprReads(mc, st, (*s).as.switchStmt.expr, false);
+            if ((*s).as.switchStmt.bindName.len > 0u) {
+                bytes bIdx = VexDoctor_findSlot(mc, (*s).as.switchStmt.bindName, false);
+                if (bIdx != (bytes) -1) {
+                    VexDoctor_invalidateSlot(st, bIdx);
+                    (*st).live[bIdx] = VEX_LIVENESS_ALIVE;
+                    (*st).closeSt[bIdx] = VEX_CLOSE_CLOSED;
+                    (*st).nullSt[bIdx] = (*s).as.switchStmt.expr
+                                             ? VexDoctor_evalExprNull(mc, st, (*s).as.switchStmt.expr)
+                                             : VEX_NULL_MAYBE_NULL;
+                    if ((*mc).slots[bIdx].isInt) {
+                        (*st).ival[bIdx] = VexDoctor_evalInterval(mc, st, (*s).as.switchStmt.expr);
+                        (*st).nonZero[bIdx] = VexDoctor_evalExprNonZero(mc, st, (*s).as.switchStmt.expr) ? 1u : 0u;
+                    }
+                    if ((*mc).slots[bIdx].isSlice || (*mc).slots[bIdx].isString) {
+                        (*st).sliceLen[bIdx] = VexDoctor_inferSliceLen(mc, st, (*s).as.switchStmt.expr);
+                    }
+                }
+            }
             for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
                 for (bytes vi = 0u; vi < (*s).as.switchStmt.cases[c].valueCount; vi++) {
                     VexDoctor_checkExprUse(mc, st, (*s).as.switchStmt.cases[c].values[vi], emitDiag);
