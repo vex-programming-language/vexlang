@@ -159,12 +159,159 @@ void vex_x64_store_rbp(VexX64Buf *b, i32 disp, u8 src)
     vex_x64_emit_u32(b, (u32) disp);
 }
 
+void vex_x64_lea_rbp(VexX64Buf *b, u8 dst, i32 disp)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(true, dst, 0u, 5u));
+    vex_x64_emit_u8(b, 0x8Du);
+    vex_x64_emit_u8(b, (u8) (0x85u | ((dst & 7u) << 3u)));
+    vex_x64_emit_u32(b, (u32) disp);
+}
+
+u32 vex_x64_lea_rip_rel32(VexX64Buf *b, u8 dst)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(true, dst, 0u, 0u));
+    vex_x64_emit_u8(b, 0x8Du);
+    vex_x64_emit_u8(b, (u8) (0x05u | ((dst & 7u) << 3u)));
+    u32 off = (*b).len;
+    vex_x64_emit_u32(b, 0u);
+    return off;
+}
+
+static void vex_x64_emit_modrm_disp32(VexX64Buf *b, u8 reg, u8 base, i32 disp)
+{
+    vex_x64_emit_u8(b, (u8) (0x80u | ((reg & 7u) << 3u) | (base & 7u)));
+    if ((base & 7u) == 4u) {
+        vex_x64_emit_u8(b, 0x24u);
+    }
+    vex_x64_emit_u32(b, (u32) disp);
+}
+
+void vex_x64_load_mem64(VexX64Buf *b, u8 dst, u8 base, i32 disp)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(true, dst, 0u, base));
+    vex_x64_emit_u8(b, 0x8Bu);
+    vex_x64_emit_modrm_disp32(b, dst, base, disp);
+}
+
+void vex_x64_store_mem64(VexX64Buf *b, u8 base, i32 disp, u8 src)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(true, src, 0u, base));
+    vex_x64_emit_u8(b, 0x89u);
+    vex_x64_emit_modrm_disp32(b, src, base, disp);
+}
+
+void vex_x64_load_mem32(VexX64Buf *b, u8 dst, u8 base, i32 disp)
+{
+    if (dst >= 8u || base >= 8u) {
+        vex_x64_emit_u8(b, vex_x64_rex(false, dst, 0u, base));
+    }
+    vex_x64_emit_u8(b, 0x8Bu);
+    vex_x64_emit_modrm_disp32(b, dst, base, disp);
+}
+
+void vex_x64_load_mem32_sx(VexX64Buf *b, u8 dst, u8 base, i32 disp)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(true, dst, 0u, base));
+    vex_x64_emit_u8(b, 0x63u);
+    vex_x64_emit_modrm_disp32(b, dst, base, disp);
+}
+
+void vex_x64_store_mem32(VexX64Buf *b, u8 base, i32 disp, u8 src)
+{
+    if (src >= 8u || base >= 8u) {
+        vex_x64_emit_u8(b, vex_x64_rex(false, src, 0u, base));
+    }
+    vex_x64_emit_u8(b, 0x89u);
+    vex_x64_emit_modrm_disp32(b, src, base, disp);
+}
+
+void vex_x64_load_mem16(VexX64Buf *b, u8 dst, u8 base, i32 disp)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(true, dst, 0u, base));
+    vex_x64_emit_u8(b, 0x0Fu);
+    vex_x64_emit_u8(b, 0xB7u);
+    vex_x64_emit_modrm_disp32(b, dst, base, disp);
+}
+
+void vex_x64_load_mem16_sx(VexX64Buf *b, u8 dst, u8 base, i32 disp)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(true, dst, 0u, base));
+    vex_x64_emit_u8(b, 0x0Fu);
+    vex_x64_emit_u8(b, 0xBFu);
+    vex_x64_emit_modrm_disp32(b, dst, base, disp);
+}
+
+void vex_x64_store_mem16(VexX64Buf *b, u8 base, i32 disp, u8 src)
+{
+    vex_x64_emit_u8(b, 0x66u);
+    if (src >= 8u || base >= 8u) {
+        vex_x64_emit_u8(b, vex_x64_rex(false, src, 0u, base));
+    }
+    vex_x64_emit_u8(b, 0x89u);
+    vex_x64_emit_modrm_disp32(b, src, base, disp);
+}
+
+void vex_x64_load_mem8(VexX64Buf *b, u8 dst, u8 base, i32 disp)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(true, dst, 0u, base));
+    vex_x64_emit_u8(b, 0x0Fu);
+    vex_x64_emit_u8(b, 0xB6u);
+    vex_x64_emit_modrm_disp32(b, dst, base, disp);
+}
+
+void vex_x64_load_mem8_sx(VexX64Buf *b, u8 dst, u8 base, i32 disp)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(true, dst, 0u, base));
+    vex_x64_emit_u8(b, 0x0Fu);
+    vex_x64_emit_u8(b, 0xBEu);
+    vex_x64_emit_modrm_disp32(b, dst, base, disp);
+}
+
+void vex_x64_store_mem8(VexX64Buf *b, u8 base, i32 disp, u8 src)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(false, src, 0u, base));
+    vex_x64_emit_u8(b, 0x88u);
+    vex_x64_emit_modrm_disp32(b, src, base, disp);
+}
+
 void vex_x64_sub_rsp_imm32(VexX64Buf *b, u32 imm)
 {
     vex_x64_emit_u8(b, 0x48u);
     vex_x64_emit_u8(b, 0x81u);
     vex_x64_emit_u8(b, 0xECu);
     vex_x64_emit_u32(b, imm);
+}
+
+void vex_x64_add_rsp_imm32(VexX64Buf *b, u32 imm)
+{
+    vex_x64_emit_u8(b, 0x48u);
+    vex_x64_emit_u8(b, 0x81u);
+    vex_x64_emit_u8(b, 0xC4u);
+    vex_x64_emit_u32(b, imm);
+}
+
+void vex_x64_add_ri32(VexX64Buf *b, u8 dst, i32 imm)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(true, 0u, 0u, dst));
+    vex_x64_emit_u8(b, 0x81u);
+    vex_x64_emit_u8(b, (u8) (0xC0u | (dst & 7u)));
+    vex_x64_emit_u32(b, (u32) imm);
+}
+
+void vex_x64_sub_ri32(VexX64Buf *b, u8 dst, i32 imm)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(true, 0u, 0u, dst));
+    vex_x64_emit_u8(b, 0x81u);
+    vex_x64_emit_u8(b, (u8) (0xE8u | (dst & 7u)));
+    vex_x64_emit_u32(b, (u32) imm);
+}
+
+void vex_x64_cmp_ri32(VexX64Buf *b, u8 reg, i32 imm)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(true, 0u, 0u, reg));
+    vex_x64_emit_u8(b, 0x81u);
+    vex_x64_emit_u8(b, (u8) (0xF8u | (reg & 7u)));
+    vex_x64_emit_u32(b, (u32) imm);
 }
 
 void vex_x64_add_rr(VexX64Buf *b, u8 dst, u8 src)
@@ -200,6 +347,13 @@ void vex_x64_idiv_r(VexX64Buf *b, u8 divisor)
     vex_x64_emit_u8(b, vex_x64_rex(true, 0u, 0u, divisor));
     vex_x64_emit_u8(b, 0xF7u);
     vex_x64_emit_u8(b, (u8) (0xF8u | (divisor & 7u)));
+}
+
+void vex_x64_div_r(VexX64Buf *b, u8 divisor)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(true, 0u, 0u, divisor));
+    vex_x64_emit_u8(b, 0xF7u);
+    vex_x64_emit_u8(b, (u8) (0xF0u | (divisor & 7u)));
 }
 
 void vex_x64_and_rr(VexX64Buf *b, u8 dst, u8 src)
@@ -242,6 +396,13 @@ void vex_x64_shl_cl(VexX64Buf *b, u8 dst)
     vex_x64_emit_u8(b, vex_x64_rex(true, 0u, 0u, dst));
     vex_x64_emit_u8(b, 0xD3u);
     vex_x64_emit_u8(b, (u8) (0xE0u | (dst & 7u)));
+}
+
+void vex_x64_shr_cl(VexX64Buf *b, u8 dst)
+{
+    vex_x64_emit_u8(b, vex_x64_rex(true, 0u, 0u, dst));
+    vex_x64_emit_u8(b, 0xD3u);
+    vex_x64_emit_u8(b, (u8) (0xE8u | (dst & 7u)));
 }
 
 void vex_x64_sar_cl(VexX64Buf *b, u8 dst)
@@ -290,8 +451,13 @@ u32 vex_x64_jmp_rel32(VexX64Buf *b)
 
 u32 vex_x64_je_rel32(VexX64Buf *b)
 {
+    return vex_x64_jcc_rel32(b, 0x04u);
+}
+
+u32 vex_x64_jcc_rel32(VexX64Buf *b, u8 cc)
+{
     vex_x64_emit_u8(b, 0x0Fu);
-    vex_x64_emit_u8(b, 0x84u);
+    vex_x64_emit_u8(b, (u8) (0x80u | (cc & 0x0Fu)));
     u32 off = (*b).len;
     vex_x64_emit_u32(b, 0u);
     return off;
@@ -303,6 +469,97 @@ u32 vex_x64_call_rel32(VexX64Buf *b)
     u32 off = (*b).len;
     vex_x64_emit_u32(b, 0u);
     return off;
+}
+
+u32 vex_x64_call_mem_rip_rel32(VexX64Buf *b)
+{
+    vex_x64_emit_u8(b, 0xFFu);
+    vex_x64_emit_u8(b, 0x15u);
+    u32 off = (*b).len;
+    vex_x64_emit_u32(b, 0u);
+    return off;
+}
+
+void vex_x64_movq_xmm_gpr(VexX64Buf *b, u8 xmm, u8 gpr)
+{
+    vex_x64_emit_u8(b, 0x66u);
+    vex_x64_emit_u8(b, vex_x64_rex(true, xmm, 0u, gpr));
+    vex_x64_emit_u8(b, 0x0Fu);
+    vex_x64_emit_u8(b, 0x6Eu);
+    vex_x64_emit_u8(b, (u8) (0xC0u | ((xmm & 7u) << 3u) | (gpr & 7u)));
+}
+
+void vex_x64_movq_gpr_xmm(VexX64Buf *b, u8 gpr, u8 xmm)
+{
+    vex_x64_emit_u8(b, 0x66u);
+    vex_x64_emit_u8(b, vex_x64_rex(true, xmm, 0u, gpr));
+    vex_x64_emit_u8(b, 0x0Fu);
+    vex_x64_emit_u8(b, 0x7Eu);
+    vex_x64_emit_u8(b, (u8) (0xC0u | ((xmm & 7u) << 3u) | (gpr & 7u)));
+}
+
+static void vex_x64_emit_sse_rr(VexX64Buf *b, u8 pfx, u8 op2, u8 dst, u8 src)
+{
+    vex_x64_emit_u8(b, pfx);
+    if (dst >= 8u || src >= 8u) {
+        vex_x64_emit_u8(b, vex_x64_rex(false, dst, 0u, src));
+    }
+    vex_x64_emit_u8(b, 0x0Fu);
+    vex_x64_emit_u8(b, op2);
+    vex_x64_emit_u8(b, (u8) (0xC0u | ((dst & 7u) << 3u) | (src & 7u)));
+}
+
+void vex_x64_addsd(VexX64Buf *b, u8 dst, u8 src)
+{
+    vex_x64_emit_sse_rr(b, 0xF2u, 0x58u, dst, src);
+}
+
+void vex_x64_subsd(VexX64Buf *b, u8 dst, u8 src)
+{
+    vex_x64_emit_sse_rr(b, 0xF2u, 0x5Cu, dst, src);
+}
+
+void vex_x64_mulsd(VexX64Buf *b, u8 dst, u8 src)
+{
+    vex_x64_emit_sse_rr(b, 0xF2u, 0x59u, dst, src);
+}
+
+void vex_x64_divsd(VexX64Buf *b, u8 dst, u8 src)
+{
+    vex_x64_emit_sse_rr(b, 0xF2u, 0x5Eu, dst, src);
+}
+
+void vex_x64_ucomisd(VexX64Buf *b, u8 a, u8 b_xmm)
+{
+    vex_x64_emit_sse_rr(b, 0x66u, 0x2Eu, a, b_xmm);
+}
+
+void vex_x64_cvtsi2sd(VexX64Buf *b, u8 dst_xmm, u8 src_gpr)
+{
+    vex_x64_emit_u8(b, 0xF2u);
+    vex_x64_emit_u8(b, vex_x64_rex(true, dst_xmm, 0u, src_gpr));
+    vex_x64_emit_u8(b, 0x0Fu);
+    vex_x64_emit_u8(b, 0x2Au);
+    vex_x64_emit_u8(b, (u8) (0xC0u | ((dst_xmm & 7u) << 3u) | (src_gpr & 7u)));
+}
+
+void vex_x64_cvttsd2si(VexX64Buf *b, u8 dst_gpr, u8 src_xmm)
+{
+    vex_x64_emit_u8(b, 0xF2u);
+    vex_x64_emit_u8(b, vex_x64_rex(true, dst_gpr, 0u, src_xmm));
+    vex_x64_emit_u8(b, 0x0Fu);
+    vex_x64_emit_u8(b, 0x2Cu);
+    vex_x64_emit_u8(b, (u8) (0xC0u | ((dst_gpr & 7u) << 3u) | (src_xmm & 7u)));
+}
+
+void vex_x64_cvtsd2ss(VexX64Buf *b, u8 dst_xmm, u8 src_xmm)
+{
+    vex_x64_emit_sse_rr(b, 0xF2u, 0x5Au, dst_xmm, src_xmm);
+}
+
+void vex_x64_cvtss2sd(VexX64Buf *b, u8 dst_xmm, u8 src_xmm)
+{
+    vex_x64_emit_sse_rr(b, 0xF3u, 0x5Au, dst_xmm, src_xmm);
 }
 
 void vex_x64_leave(VexX64Buf *b)
