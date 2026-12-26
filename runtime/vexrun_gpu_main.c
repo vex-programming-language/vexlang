@@ -3,7 +3,7 @@
 #include <string.h>
 
 #include "vex_vm.h"
-#include "shim/vulkan.h"
+#include "vex_gpu_vulkan.h"
 
 #if defined(__APPLE__)
 #include "vex_objc.h"
@@ -18,10 +18,10 @@ enum {
 
 #if defined(__APPLE__)
 
-typedef struct VexRunMetalDevice {
+struct VexRunMetalDevice {
     u64 device;
     u64 queue;
-} VexRunMetalDevice;
+};
 
 static bool vexrun_metal_is_available(void)
 {
@@ -49,7 +49,7 @@ static u64 vexrun_metal_device_create(void)
         vex_objc_pool_pop(pool);
         return 0u;
     }
-    VexRunMetalDevice *d = (VexRunMetalDevice *) calloc(1u, sizeof(VexRunMetalDevice));
+    struct VexRunMetalDevice *d = (struct VexRunMetalDevice *) calloc(1u, sizeof(struct VexRunMetalDevice));
     if (!d) {
         vex_objc_release(queue);
         vex_objc_release(dev);
@@ -67,7 +67,7 @@ static fn vexrun_metal_device_destroy(u64 devHandle)
     if (devHandle == 0u) {
         return;
     }
-    VexRunMetalDevice *d = (VexRunMetalDevice *) (uintptr_t) devHandle;
+    struct VexRunMetalDevice *d = (struct VexRunMetalDevice *) (uintptr_t) devHandle;
     vex_objc_release((*d).queue);
     vex_objc_release((*d).device);
     free(d);
@@ -78,7 +78,7 @@ static const char *vexrun_metal_device_name(u64 devHandle)
     if (devHandle == 0u) {
         return "none";
     }
-    VexRunMetalDevice *d = (VexRunMetalDevice *) (uintptr_t) devHandle;
+    struct VexRunMetalDevice *d = (struct VexRunMetalDevice *) (uintptr_t) devHandle;
     u64 pool = vex_objc_pool_push();
     u64 nsName = vex_objc_send0((*d).device, vex_objc_sel(VEX_STR_LIT("name")));
     string s = vex_objc_send_cstr(nsName, vex_objc_sel(VEX_STR_LIT("UTF8String")));
@@ -91,7 +91,7 @@ static bool vexrun_metal_device_has_unified_memory(u64 devHandle)
     if (devHandle == 0u) {
         return false;
     }
-    VexRunMetalDevice *d = (VexRunMetalDevice *) (uintptr_t) devHandle;
+    struct VexRunMetalDevice *d = (struct VexRunMetalDevice *) (uintptr_t) devHandle;
     return vex_objc_send_bool0((*d).device, vex_objc_sel(VEX_STR_LIT("hasUnifiedMemory")));
 }
 
@@ -100,7 +100,7 @@ static bool vexrun_metal_wait_idle(u64 devHandle)
     if (devHandle == 0u) {
         return false;
     }
-    VexRunMetalDevice *d = (VexRunMetalDevice *) (uintptr_t) devHandle;
+    struct VexRunMetalDevice *d = (struct VexRunMetalDevice *) (uintptr_t) devHandle;
     u64 pool = vex_objc_pool_push();
     u64 cmd = vex_objc_send0((*d).queue, vex_objc_sel(VEX_STR_LIT("commandBuffer")));
     bool ok = false;
@@ -118,7 +118,7 @@ static u64 vexrun_metal_buffer_alloc(u64 devHandle, bytes byteSize)
     if (devHandle == 0u || byteSize == 0u) {
         return 0u;
     }
-    VexRunMetalDevice *d = (VexRunMetalDevice *) (uintptr_t) devHandle;
+    struct VexRunMetalDevice *d = (struct VexRunMetalDevice *) (uintptr_t) devHandle;
     u64 pool = vex_objc_pool_push();
     u64 buf = vex_objc_send2((*d).device, vex_objc_sel(VEX_STR_LIT("newBufferWithLength:options:")),
                              (u64) byteSize, (u64) 0u);
@@ -186,7 +186,7 @@ static u64 vexrun_metal_pipeline_create_msl(u64 devHandle, const char *mslSource
     if (devHandle == 0u || !mslSource || !entryName) {
         return 0u;
     }
-    VexRunMetalDevice *d = (VexRunMetalDevice *) (uintptr_t) devHandle;
+    struct VexRunMetalDevice *d = (struct VexRunMetalDevice *) (uintptr_t) devHandle;
     u64 pool = vex_objc_pool_push();
     u64 nsSrc = vex_objc_ns_string(vex_str_from_cstr(mslSource));
     u64 lib = vex_objc_send_new_library((*d).device,
@@ -223,7 +223,7 @@ static bool vexrun_metal_dispatch_1d(u64 devHandle, u64 pipeHandle,
     if (devHandle == 0u || pipeHandle == 0u || threadCount == 0u) {
         return false;
     }
-    VexRunMetalDevice *d = (VexRunMetalDevice *) (uintptr_t) devHandle;
+    struct VexRunMetalDevice *d = (struct VexRunMetalDevice *) (uintptr_t) devHandle;
     u64 pool = vex_objc_pool_push();
     u64 cmd = vex_objc_send0((*d).queue, vex_objc_sel(VEX_STR_LIT("commandBuffer")));
     if (cmd == 0u) {

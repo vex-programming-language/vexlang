@@ -325,6 +325,7 @@ typedef struct VexVmUnit {
     const char *       packageName;
     const char *       symbolPrefix;
     const char *       sourceFilename;
+    const char *       loadedPath;
     VexVmDep    *deps;
     u32          depCount;
     VexVmName   *names;

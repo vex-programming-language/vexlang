@@ -14,13 +14,21 @@ add_library(vex_rt STATIC
     runtime/vex_arm64_enc.c
     runtime/vex_jit_arm64.c
     runtime/vex_macho_arm64.c
-    runtime/vex_x86_64_enc.c
-    runtime/vex_macho_x86_64.c
     runtime/vex_relational.c
 )
 target_include_directories(vex_rt PUBLIC runtime)
-target_compile_options(vex_rt PRIVATE -Os -Wall -Wextra -Wpedantic)
+target_compile_options(vex_rt PRIVATE -Oz -Wall -Wextra -Wpedantic)
 set_source_files_properties(runtime/vex_vm.c PROPERTIES COMPILE_OPTIONS "-O2")
+
+add_library(vex_x64_aot STATIC
+    runtime/vex_x86_64_enc.c
+    runtime/vex_x86_64_codegen.c
+    runtime/vex_macho_x86_64.c
+    runtime/vex_elf_x86_64.c
+    runtime/vex_pe_x86_64.c
+)
+target_include_directories(vex_x64_aot PUBLIC runtime)
+target_compile_options(vex_x64_aot PRIVATE -Os -Wall -Wextra -Wpedantic)
 if(UNIX AND NOT APPLE)
     target_link_libraries(vex_rt PUBLIC m pthread)
 else()
@@ -33,28 +41,28 @@ add_executable(vexrun
 target_link_libraries(vexrun PRIVATE vex_rt)
 target_compile_options(vexrun PRIVATE -Os -Wall -Wextra -Wpedantic)
 if(APPLE)
-    target_link_options(vexrun PRIVATE -Wl,-dead_strip)
+    target_link_options(vexrun PRIVATE -Wl,-dead_strip -Wl,-x)
 endif()
 
 if(APPLE)
     add_executable(vexrun-gpu
         runtime/vexrun_gpu_main.c
-        ../library/core/shim/vulkan.c
+        runtime/vex_gpu_vulkan.c
     )
-    target_include_directories(vexrun-gpu PRIVATE runtime ../library/core ../library/core/shim)
+    target_include_directories(vexrun-gpu PRIVATE runtime /opt/homebrew/include)
     target_link_libraries(vexrun-gpu PRIVATE
         vex_rt
         objc
         "-framework Foundation"
     )
     target_compile_options(vexrun-gpu PRIVATE -Os -Wall -Wextra -Wpedantic)
-    target_link_options(vexrun-gpu PRIVATE -Wl,-dead_strip)
+    target_link_options(vexrun-gpu PRIVATE -Wl,-dead_strip -Wl,-x)
 else()
     add_executable(vexrun-gpu
         runtime/vexrun_gpu_main.c
-        ../library/core/shim/vulkan.c
+        runtime/vex_gpu_vulkan.c
     )
-    target_include_directories(vexrun-gpu PRIVATE runtime ../library/core ../library/core/shim)
+    target_include_directories(vexrun-gpu PRIVATE runtime)
     target_link_libraries(vexrun-gpu PRIVATE vex_rt dl)
     target_compile_options(vexrun-gpu PRIVATE -Os -Wall -Wextra -Wpedantic)
 endif()
@@ -79,6 +87,9 @@ add_library(vex_front STATIC
     compiler/c23/substrate/substrate.c
     compiler/c23/emit/emit_gpu.c
     compiler/c23/emit/emit_air_metallib.c
+    compiler/c23/emit/emit_spirv.c
+    compiler/c23/emit/emit_ptx.c
+    compiler/c23/emit/emit_dxil.c
     compiler/c23/compactor/compactor_trim.c
     compiler/c23/compactor/compactor_write.c
     compiler/c23/compactor/compactor_read.c
@@ -94,12 +105,9 @@ target_link_libraries(vexrun-script PRIVATE vex_rt vex_front)
 target_compile_options(vexrun-script PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(vex_shims STATIC
-    ../library/core/shim/watch_os.c
-    ../library/core/shim/vulkan.c
-    ../volatile/shim/tty_os.c
     runtime/vex_runtime.c
 )
-target_include_directories(vex_shims PRIVATE runtime ../library/core ../library/core/shim ../volatile ../volatile/shim /opt/homebrew/include)
+target_include_directories(vex_shims PRIVATE runtime ../library/core ../library/core/shim)
 target_compile_options(vex_shims PRIVATE -Os -Wall -Wextra)
 if(APPLE)
     target_compile_options(vex_shims PRIVATE -mmacosx-version-min=14.0)
@@ -112,7 +120,7 @@ add_executable(vexc
 )
 
 target_include_directories(vexc PRIVATE compiler/c23 runtime)
-target_link_libraries(vexc PRIVATE vex_front vex_rt)
+target_link_libraries(vexc PRIVATE vex_front vex_rt vex_x64_aot)
 add_dependencies(vexc vex_shims)
 target_compile_options(vexc PRIVATE -Wall -Wextra -Wpedantic)
 

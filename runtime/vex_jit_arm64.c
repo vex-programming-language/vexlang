@@ -146,6 +146,19 @@ static fn vex_jit_rt_free_slice(VexVmThread *t, void *ptr, u32 line)
     (discard) vex_arena_free_raw((*t).arena, ptr, (*t).sourceTag, line);
 }
 
+static fn vex_jit_rt_free_string(VexVmThread *t, const char *ptr, u64 len, u32 line)
+{
+    VexString s;
+    s.ptr = ptr;
+    s.len = (bytes) len;
+    vex_str_buf_free((*t).arena, s, (*t).sourceTag, line);
+}
+
+static fn vex_jit_rt_free_paged(u64 handle)
+{
+    vex_paged_free(handle);
+}
+
 static u16 vex_jit_class_tag16(const char *name)
 {
     if (!name || name[0] == '\0') {
@@ -385,6 +398,24 @@ static bool vex_jit_rt_extern(VexVmThread *t, const VexVmMethod *cm,
                 (*t).unit = savedUnit;
                 return ok;
             }
+        }
+    }
+    if (ins && (*ins).op == VEX_OP_CALL_CLASS_VAL && (*t).unit) {
+        const char *objName = vex_jit_name_str((*t).unit, (*ins).a);
+        if (vex_cstr_eq(objName, "String") || vex_cstr_eq(objName, "UTF8") ||
+            vex_cstr_eq(objName, "Number") || vex_cstr_eq(objName, "Object") ||
+            vex_cstr_eq(objName, "Type") || vex_cstr_eq(objName, "Class") ||
+            vex_cstr_eq(objName, "Field") ||
+            vex_cstr_eq(objName, "Array") || vex_cstr_eq(objName, "Struct") ||
+            vex_cstr_eq(objName, "Console") || vex_cstr_eq(objName, "System") ||
+            vex_cstr_eq(objName, "Secure") || vex_cstr_eq(objName, "Paged") ||
+            vex_cstr_eq(objName, "Math") || vex_cstr_eq(objName, "FastMath") ||
+            vex_cstr_eq(objName, "StrictMath") || vex_cstr_eq(objName, "File") ||
+            vex_cstr_eq(objName, "Range") || vex_cstr_eq(objName, "GraphicsDevice") ||
+            vex_cstr_eq(objName, "GraphicsBuffer") || vex_cstr_eq(objName, "GraphicsCompute") ||
+            vex_cstr_eq(objName, "GraphicsImage") || vex_cstr_eq(objName, "GraphicsSurface") ||
+            vex_cstr_eq(objName, "GraphicsRenderer")) {
+            return vex_jit_rt_builtin(t, cm, ins, argRegHints, args, argc, outDst);
         }
     }
     if (vex_vm_exec_extern(t, cm, ins, argRegHints, fnName, 0u, args, argc, outDst)) {
@@ -3857,7 +3888,29 @@ static fn vex_jit_compile_method(VexJitContext *ctx, VexJitUnitPlan *plan,
                         vex_a64_movz(b, 9u, 0u, 0u);
                         vex_jit_store_sv_gpr(b, &st, st.vregToSvLo[a], 9u);
                         vex_jit_store_sv_gpr(b, &st, st.vregToSvHi[a], 9u);
-                    } else {
+                    } else if (kind == VEX_DECON_STRING) {
+                        u64 fnAddr = 0u;
+                        fn (*fnPtr)(VexVmThread *, const char *, u64, u32) = vex_jit_rt_free_string;
+                        memcpy(&fnAddr, &fnPtr, sizeof(fnAddr));
+                        u32 ptrR = vex_jit_load_sv_gpr(b, &st, st.vregToSvLo[a], 9u);
+                        u32 lenR = vex_jit_load_sv_gpr(b, &st, st.vregToSvHi[a], 10u);
+                        vex_a64_mov_reg(b, 0u, 19u);
+                        vex_a64_mov_reg(b, 1u, ptrR);
+                        vex_a64_mov_reg(b, 2u, lenR);
+                        vex_a64_mov_imm64(b, 3u, (u64) locLine);
+                        vex_jit_emit_call_c(b, fnAddr);
+                        vex_a64_movz(b, 9u, 0u, 0u);
+                        vex_jit_store_sv_gpr(b, &st, st.vregToSvLo[a], 9u);
+                        vex_jit_store_sv_gpr(b, &st, st.vregToSvHi[a], 9u);
+                    } else if (kind == VEX_DECON_PAGED) {
+                        u64 fnAddr = 0u;
+                        fn (*fnPtr)(u64) = vex_jit_rt_free_paged;
+                        memcpy(&fnAddr, &fnPtr, sizeof(fnAddr));
+                        vex_jit_load_vreg_gpr_into(b, &st, a, 0u);
+                        vex_jit_emit_call_c(b, fnAddr);
+                        vex_a64_movz(b, 9u, 0u, 0u);
+                        vex_jit_store_sv_gpr(b, &st, st.vregToSvLo[a], 9u);
+                    } else if (kind == VEX_DECON_SECURE || kind == VEX_DECON_TRANSIENT) {
                         u64 fnAddr = 0u;
                         fn (*fnPtr)(u64, u64) = vex_jit_rt_secure_free;
                         memcpy(&fnAddr, &fnPtr, sizeof(fnAddr));
@@ -4395,6 +4448,7 @@ static fn vex_jit_compile_method(VexJitContext *ctx, VexJitUnitPlan *plan,
                 u32 targetIdx = vex_jit_find_method_idx(ctx, unit, clsName, fnName);
                 const char *baseCls = isClass ? clsName : (unit ? (*unit).className : nullptr);
                 if (baseCls && baseCls[0] != '\0' && !vex_cstr_eq(fnName, "construct") &&
+                    strncmp(fnName, "construct__ov", 13u) != 0 &&
                     nArgs >= 1u && vex_jit_has_subclasses(ctx, baseCls)) {
                     u64 fnAddr = 0u;
                     bool (*fnPtr)(VexJitContext *, VexVmThread *, const char *, const char *,
@@ -5106,11 +5160,31 @@ bool vex_jit_load_unit_file(VexJitContext *ctx, VexArena *arena, const char * pa
     if (!loadOk) {
         return false;
     }
+    char normPath[1024];
+    const char *cmpPath = realpath(path, normPath) ? normPath : path;
+    bytes cpLen = (bytes) strlen(cmpPath);
+    u64 pathHid = 0u;
+    char *savedPath = (char *) vex_arena_try_alloc(arena, 0x564D0009ULL, cpLen + 1u, &pathHid);
+    if (savedPath) {
+        memcpy(savedPath, cmpPath, cpLen + 1u);
+        (*unit).loadedPath = savedPath;
+    }
     for (u32 ui = 0u; ui < (*ctx).unitCount; ui++) {
-        if ((*ctx).units[ui] && (*(*ctx).units[ui]).className && (*unit).className &&
-            strcmp((*(*ctx).units[ui]).className, (*unit).className) == 0) {
+        VexVmUnit *eu = (*ctx).units[ui];
+        if (!eu) {
+            continue;
+        }
+        if ((*eu).loadedPath && (*unit).loadedPath &&
+            strcmp((*eu).loadedPath, (*unit).loadedPath) == 0) {
             if (outMain) {
-                *outMain = (*ctx).units[ui];
+                *outMain = eu;
+            }
+            return true;
+        }
+        if (!(*eu).loadedPath && (*eu).className && (*unit).className &&
+            strcmp((*eu).className, (*unit).className) == 0) {
+            if (outMain) {
+                *outMain = eu;
             }
             return true;
         }
@@ -5127,10 +5201,10 @@ bool vex_jit_load_unit_file(VexJitContext *ctx, VexArena *arena, const char * pa
             continue;
         }
         bool dup = false;
-        if ((*dep).alias) {
+        if ((*dep).alias && (*dep).alias[0] != '\0') {
             for (u32 ui = 0u; ui < (*ctx).unitCount; ui++) {
-                if ((*ctx).units[ui] && (*(*ctx).units[ui]).className &&
-                    strcmp((*(*ctx).units[ui]).className, (*dep).alias) == 0) {
+                if ((*ctx).units[ui] && (*(*ctx).units[ui]).symbolPrefix &&
+                    strcmp((*(*ctx).units[ui]).symbolPrefix, (*dep).alias) == 0) {
                     dup = true;
                     break;
                 }
@@ -5142,7 +5216,10 @@ bool vex_jit_load_unit_file(VexJitContext *ctx, VexArena *arena, const char * pa
         char resolved[1024];
         if (vex_jit_resolve_dep(path, (*dep).path, searchDirs, searchDirCount, resolved, sizeof(resolved))) {
             VexVmUnit *sub = nullptr;
-            (discard) vex_jit_load_unit_file(ctx, arena, resolved, searchDirs, searchDirCount, &sub);
+            if (vex_jit_load_unit_file(ctx, arena, resolved, searchDirs, searchDirCount, &sub) &&
+                sub && (*dep).alias && (*dep).alias[0] != '\0') {
+                (*sub).symbolPrefix = (*dep).alias;
+            }
         }
     }
     return true;

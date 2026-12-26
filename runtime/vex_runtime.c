@@ -2585,6 +2585,24 @@ VexString vex_str_fixed_pack(VexArena *arena, VexString src, bytes cap)
 
 static VexPagedBox *s_pagedPool[VEX_PAGED_POOL_CAP];
 static u32 s_pagedPoolCount = 0u;
+static atomic_flag s_pagedPoolLock = ATOMIC_FLAG_INIT;
+
+/**
+ * Acquires the process-wide paged pool spinlock.
+ */
+static fn vex_paged_pool_lock(void)
+{
+    while (atomic_flag_test_and_set_explicit(&s_pagedPoolLock, memory_order_acquire)) {
+    }
+}
+
+/**
+ * Releases the process-wide paged pool spinlock.
+ */
+static fn vex_paged_pool_unlock(void)
+{
+    atomic_flag_clear_explicit(&s_pagedPoolLock, memory_order_release);
+}
 
 static bytes vex_paged_align_page(bytes n)
 {
@@ -2691,11 +2709,16 @@ static bool vex_paged_ensure_committed(VexPagedBox *box, bytes totalBytes)
 u64 vex_paged_alloc(bytes elemSize)
 {
     bytes effElem = elemSize > (bytes) 0u ? elemSize : (bytes) 8u;
+    VexPagedBox *reused = nullptr;
+    vex_paged_pool_lock();
     if (s_pagedPoolCount > 0u) {
         s_pagedPoolCount = s_pagedPoolCount - 1u;
-        VexPagedBox *reused = s_pagedPool[s_pagedPoolCount];
+        reused = s_pagedPool[s_pagedPoolCount];
         s_pagedPool[s_pagedPoolCount] = nullptr;
-        if (reused && (*reused).base && (*reused).fd >= 0) {
+    }
+    vex_paged_pool_unlock();
+    if (reused) {
+        if ((*reused).base && (*reused).fd >= 0) {
             (*reused).magic = VEX_PAGED_MAGIC;
             (*reused).payloadLen = (bytes) 0u;
             (*reused).elemCount = (bytes) 0u;
@@ -2897,7 +2920,7 @@ fn vex_paged_free(u64 handle)
     (*box).payloadLen = (bytes) 0u;
     (*box).elemCount = (bytes) 0u;
 #if !defined(_WIN32)
-    if (s_pagedPoolCount < VEX_PAGED_POOL_CAP && (*box).base && (*box).fd >= 0) {
+    if ((*box).base && (*box).fd >= 0) {
         if ((*box).mapLen > (bytes) 0u) {
             (discard) msync((*box).base, (*box).mapLen, MS_SYNC | MS_INVALIDATE);
             (discard) madvise((*box).base, (*box).mapLen, MADV_DONTNEED);
@@ -2910,9 +2933,17 @@ fn vex_paged_free(u64 handle)
             (*box).mapLen = VEX_PAGED_PAGE_MIN;
         }
         (*box).magic = (u64) 0u;
-        s_pagedPool[s_pagedPoolCount] = box;
-        s_pagedPoolCount = s_pagedPoolCount + 1u;
-        return;
+        bool pooled = false;
+        vex_paged_pool_lock();
+        if (s_pagedPoolCount < VEX_PAGED_POOL_CAP) {
+            s_pagedPool[s_pagedPoolCount] = box;
+            s_pagedPoolCount = s_pagedPoolCount + 1u;
+            pooled = true;
+        }
+        vex_paged_pool_unlock();
+        if (pooled) {
+            return;
+        }
     }
 #endif
     vex_paged_destroy_box(box);
@@ -2923,10 +2954,18 @@ fn vex_paged_free(u64 handle)
  */
 fn vex_paged_clear_cache(void)
 {
-    while (s_pagedPoolCount > 0u) {
-        s_pagedPoolCount = s_pagedPoolCount - 1u;
-        VexPagedBox *box = s_pagedPool[s_pagedPoolCount];
-        s_pagedPool[s_pagedPoolCount] = nullptr;
+    while (true) {
+        VexPagedBox *box = nullptr;
+        vex_paged_pool_lock();
+        if (s_pagedPoolCount > 0u) {
+            s_pagedPoolCount = s_pagedPoolCount - 1u;
+            box = s_pagedPool[s_pagedPoolCount];
+            s_pagedPool[s_pagedPoolCount] = nullptr;
+        }
+        vex_paged_pool_unlock();
+        if (!box) {
+            break;
+        }
         vex_paged_destroy_box(box);
     }
 }
