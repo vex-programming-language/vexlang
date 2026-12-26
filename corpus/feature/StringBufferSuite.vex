@@ -38,11 +38,10 @@ class StringBufferSuite {
     /**
      * Entry point exercising all buffer-backed `string` operations.
      */
-    fn main() {
+    i32 main() {
         string lit = "hello";
         Console.println(lit.len);
         Console.println(lit.size);
-        deconstruct(lit);
 
         string x = "";
         x += "hello";
@@ -65,7 +64,6 @@ class StringBufferSuite {
         raw[1] = (utf8) 'B';
         raw[2] = (utf8) 'C';
         String.appendChars(x, raw.view());
-        deconstruct(raw);
         Console.println(x);
 
         String.clear(x);
@@ -77,7 +75,6 @@ class StringBufferSuite {
         x += "ab";
         x += x;
         Console.println(x);
-        deconstruct(x);
 
         string pre = String.buffer(64);
         Console.println(pre.len);
@@ -87,7 +84,6 @@ class StringBufferSuite {
         }
         Console.println(pre.len);
         Console.println(pre.size);
-        deconstruct(pre);
 
         string big = String.buffer(16);
         for (u32 i : [0, 600]) {
@@ -95,6 +91,6 @@ class StringBufferSuite {
         }
         Console.println(big.len);
         Console.println(big.size);
-        deconstruct(big);
+        return 0;
     }
 }

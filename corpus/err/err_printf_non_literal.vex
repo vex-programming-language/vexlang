@@ -3,8 +3,9 @@
 #import core.lang.Console
 
 class ErrPrintfNonLiteral {
-    fn main() {
+    i32 main() {
         string msg = "hi";
         Console.printf(msg);
+        return 0;
     }
 }

@@ -59,11 +59,9 @@ class FnVarAndSplitLine {
 
         array<string> lines = String.splitLine("first\nsecond\r\nthird");
         if (lines.len < 3) {
-            deconstruct(lines);
             return 2;
         }
         Console.print("lines:", lines.len, lines[0], lines[1], lines[2]);
-        deconstruct(lines);
         return 0;
     }
 }

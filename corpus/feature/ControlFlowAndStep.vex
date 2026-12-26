@@ -83,7 +83,6 @@ class ControlFlowAndStep {
         array<u32> arrBuf = Array(6);
         u32[] arr = Array.view(arrBuf);
         if (arr.len < 6) {
-            deconstruct(arrBuf);
             return 3;
         }
         for (u32 k = 0; k < 6; k = k + 1) {
@@ -92,27 +91,19 @@ class ControlFlowAndStep {
         array<u32> callsBuf = Array(1);
         u32[] calls = Array.view(callsBuf);
         if (calls.len < 1) {
-            deconstruct(callsBuf);
-            deconstruct(arrBuf);
             return 3;
         }
         u32 s0 = bumpAndGet(calls, 1);
         u32 s1 = bumpAndGet(calls, 4);
         if (s0 > s1 || (bytes) s1 > arr.len) {
-            deconstruct(callsBuf);
-            deconstruct(arrBuf);
             return 3;
         }
         u32[] sub = arr[s0, s1];
         if (sub.len != 3 || calls[0] != 2 || sub[0] != 10 || sub[2] != 30) {
-            deconstruct(callsBuf);
-            deconstruct(arrBuf);
             return 3;
         }
 
         Console.print("stage_a:", sum, diff, picked, sub.len, calls[0]);
-        deconstruct(callsBuf);
-        deconstruct(arrBuf);
         return 0;
     }
 }

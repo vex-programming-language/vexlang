@@ -1,8 +1,9 @@
 #package vex.err
 
 class ErrNegativeBlockAlloc {
-    fn main() {
+    i32 main() {
         i32[] a = i32[-1];
         a[0] = 1;
+        return 0;
     }
 }

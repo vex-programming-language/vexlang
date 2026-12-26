@@ -25,7 +25,6 @@ class ForLoopForms {
         array<u32> arrBuf = Array(3);
         u32[] arr = Array.view(arrBuf);
         if (arr.len < 3) {
-            deconstruct(arrBuf);
             return 1;
         }
         arr[0] = 10;
@@ -33,7 +32,6 @@ class ForLoopForms {
         arr[2] = 30;
         u32 total = 0;
         for (u32 v : arr) total += v;
-        deconstruct(arrBuf);
 
         for (u32 z = 0; z < 0; z++) sum += 99;
         for (u32 z = 0; z == 1; ) sum += 99;

@@ -1,8 +1,9 @@
 #package vex.err
 
 class ErrStringRawNewline {
-    fn main() {
+    i32 main() {
         string s = "line1
 line2";
+        return 0;
     }
 }

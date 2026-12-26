@@ -1,12 +1,13 @@
 #package vex.err
 
 class ErrInfiniteFinalGuard {
-    fn main() {
+    i32 main() {
         bool neverChanges = false;
         for (;;) {
             if (neverChanges) {
                 break;
             }
         }
+        return 0;
     }
 }

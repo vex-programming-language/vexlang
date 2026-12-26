@@ -18,7 +18,6 @@ class ArenaScratch {
             sum = sum + ArrayList.get(nums, i);
         }
         ArrayList.close(nums);
-        deconstruct(nums);
         Console.print("ArenaScratch sum=", sum);
         return sum == 150 ? 0 : 1;
     }

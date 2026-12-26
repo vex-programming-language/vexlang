@@ -3,8 +3,9 @@
 #import core.lang.Console
 
 class ErrPrintfPercentN {
-    fn main() {
+    i32 main() {
         i32 x = 0;
         Console.printf("%n", x);
+        return 0;
     }
 }

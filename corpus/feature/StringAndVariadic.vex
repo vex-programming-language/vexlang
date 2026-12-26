@@ -42,7 +42,6 @@ class StringAndVariadic {
             Console.print("FAIL StringAndVariadic");
             return 1;
         }
-        deconstruct(parts);
         Console.printf("PASS StringAndVariadic sum=%d joined=%s\n", total, joined);
         return 0;
     }

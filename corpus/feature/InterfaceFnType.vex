@@ -27,7 +27,6 @@ private class InterfaceFnType {
     i32 main(string... args) {
         InterfaceFnType runner = InterfaceFnType(InterfaceFnType::doubleIt);
         u32 res = apply(runner, 21);
-        deconstruct(runner);
 
         ArrayList<i32> inner = ArrayList();
         ArrayList.add(inner, 7);
@@ -37,9 +36,7 @@ private class InterfaceFnType {
         ArrayList<i32> fetched = ArrayList.get(outer, 0);
         i32 sum = ArrayList.get(fetched, 0) + ArrayList.get(fetched, 1);
         ArrayList.close(inner);
-        deconstruct(inner);
         ArrayList.close(outer);
-        deconstruct(outer);
 
         if (res != 42 || sum != 21) {
             Console.print("FAIL InterfaceFnType res=", res, " sum=", sum);

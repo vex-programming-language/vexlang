@@ -9,7 +9,7 @@
 #import vex.demo.VexV1Suite
 
 class Main {
-    fn main() {
+    i32 main() {
         Console.print("hello", " ", "world");
 
         f32 s = Math.sin(0.0);
@@ -30,8 +30,7 @@ class Main {
         VexFeatures.runAll();
         VexV1Suite.run();
 
-        deconstruct(c);
-        deconstruct(fc);
         Console.print("Clean exit, total Counter instances created = ", Counter.totalCreated());
+        return 0;
     }
 }

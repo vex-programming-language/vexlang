@@ -21,7 +21,6 @@ class HandleTruthy {
         any boxed = (any) live;
         Counter unboxed = (Counter) boxed;
         i32 val = (i32) Counter.value(unboxed);
-        deconstruct(live);
         if (val != 42) {
             Console.print("FAIL unbox val=", val);
             return 1;

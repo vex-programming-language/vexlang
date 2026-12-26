@@ -123,11 +123,9 @@ class PrimitiveAndPrivateCtor {
 
         Token tok = Token.create(7);
         if (tok.id != 7) {
-            deconstruct(tok);
             return 2;
         }
         Console.print("primitive:", res, "token:", tok.id);
-        deconstruct(tok);
         return 0;
     }
 }

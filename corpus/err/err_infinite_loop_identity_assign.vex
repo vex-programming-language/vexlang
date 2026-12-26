@@ -1,9 +1,10 @@
 #package vex.err
 
 class ErrInfiniteLoopIdentityAssign {
-    fn main() {
+    i32 main() {
         for (u32 x = 0; x == 0; ) {
             x = x + 0;
         }
+        return 0;
     }
 }

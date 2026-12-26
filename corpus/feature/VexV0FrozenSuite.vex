@@ -85,30 +85,23 @@ class VexV0FrozenSuite {
         array<u8> secretBuf = DarkVault.allocSecret(vault, 16);
         u8[] secret = Array.view(secretBuf);
         if (secret.len < 1) {
-            deconstruct(secretBuf);
-            deconstruct(st);
             return 1;
         }
         secret[0] = 0xAB;
         DarkVault.scrub(secret);
         bool scrubOk = secret[0] == 0;
-        deconstruct(secretBuf);
-        deconstruct(st);
 
         Terminal term = Terminal(120, 40);
         Terminal.resize(term, 140, 50);
-        deconstruct(term);
 
         GraphicsBackend gfx = GraphicsBackend(GraphicsBackend.METAL, 1920, 1080);
         string apiName = GraphicsBackend.backendName(GraphicsBackend.METAL);
-        deconstruct(gfx);
 
         utf8[] ubuf = UTF8.fromString("vex");
         UTF8.reverse(ubuf);
         string revStr = String(ubuf);
         string subStr = String.sub("vexlang", 0, 3);
         bytes cpCount = UTF8.codePointCount("a\xc3\xa9z");
-        deconstruct(ubuf);
 
         vec2<f32> v2a = Vec2(3.0, 4.0);
         f64 v2len = v2a.length();
@@ -142,7 +135,6 @@ class VexV0FrozenSuite {
         bool ptNull = Object.isNull(pt);
         Object.requireNotNull(pt, "point must exist");
         string ptTypeName = Object.typeName(pt);
-        deconstruct(pt);
 
         Console.flush();
         bool ttyFlag = Console.isTty();
@@ -156,7 +148,6 @@ class VexV0FrozenSuite {
         ArrayList.add(nums, 50);
         i32 listPop = ArrayList.pop(nums);
         bytes listLen = ArrayList.len(nums);
-        deconstruct(nums);
 
         u64 tid = Thread.currentId();
 

@@ -27,7 +27,6 @@ class VexFeatures {
         array<u32> fixedBuf = Array(4);
         u32[] fixed = Array.view(fixedBuf);
         if (fixed.len < 4) {
-            deconstruct(fixedBuf);
             return;
         }
         for (i : Range.of(0, 4)) {
@@ -43,7 +42,6 @@ class VexFeatures {
             acc += fixed[k];
         }
         Console.print("fixed array sum = ", acc);
-        deconstruct(fixedBuf);
 
         Counter c = Counter(42);
         Counter empty = null;
@@ -56,7 +54,6 @@ class VexFeatures {
         Class nakedCls = Class.of(naked);
         Console.print("Class.of(boxed) = ", cls, ", Class.of(naked) = ", nakedCls);
         (fn) Counter.current(c);
-        deconstruct(c);
 
         Console.throw("non-fatal loud stderr test");
     }

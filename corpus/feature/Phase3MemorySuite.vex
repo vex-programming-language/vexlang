@@ -43,7 +43,7 @@ class Phase3MemorySuite {
      * `paged<array<u64>>` unlinked-file mmap + eviction + growth, and
      * emitter last-use auto-deconstruct on `string` and `paged<T>`.
      */
-    fn main() {
+    i32 main() {
         str256 short32 = "hello";
         str256 full32 = "0123456789abcdef0123456789abcdef";
         str512 full64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -62,7 +62,7 @@ class Phase3MemorySuite {
         Paged.sync(cold);
         Paged.evict(cold);
         array<u64> view = cold;
-        if (view.len < 2048) return;
+        if (view.len < 2048) return 1;
         Console.print("3B_read=", view[0], ",", view[1024], ",", view[2047], " len=", view.len);
 
         array<u64> bigger = Array(4096);
@@ -71,11 +71,8 @@ class Phase3MemorySuite {
         cold = bigger;
         Paged.evict(cold);
         array<u64> view2 = cold;
-        if (view2.len < 4096) return;
+        if (view2.len < 4096) return 1;
         Console.print("3B_grow=", view2[0], ",", view2[4095], " bytes=", Paged.byteSize(cold));
-        deconstruct(cold);
-        deconstruct(bigger);
-        deconstruct(buf);
 
         string autoStr = "auto";
         autoStr += "-";
@@ -88,42 +85,42 @@ class Phase3MemorySuite {
         paged<array<u64>> autoCold = autoSrc;
         Paged.evict(autoCold);
         array<u64> autoView = autoCold;
-        if (autoView.len < 2048) return;
+        if (autoView.len < 2048) return 1;
         Console.print("3C_paged=", autoView[0], ",", autoView[2047], " bytes=", Paged.byteSize(autoCold));
 
-        paged<array<u8>> growing;
         array<u8> chunkA = Array(10000);
         chunkA[0] = (u8) 11;
         chunkA[9999] = (u8) 22;
-        bytes offA = Paged.append(growing, chunkA);
-        array<u8> chunkB = Array(10000);
-        chunkB[0] = (u8) 33;
-        chunkB[9999] = (u8) 44;
-        bytes offB = Paged.append(growing, chunkB);
-        array<u8> chunkC = Array(15000);
-        chunkC[0] = (u8) 55;
-        chunkC[14999] = (u8) 66;
-        bytes offC = Paged.append(growing, chunkC);
-        Paged.evict(growing);
-        array<u8> gView = growing;
-        if (gView.len < 35000) return;
-        Console.print("3D_append=", offA, ",", offB, ",", offC, " bytes=", Paged.byteSize(growing),
-                      " alive=", Paged.isAlive(growing),
-                      " vals=", gView[0], ",", gView[9999], ",", gView[10000], ",", gView[19999], ",",
-                      gView[20000], ",", gView[34999]);
-        deconstruct(growing);
+        {
+            paged<array<u8>> growing;
+            bytes offA = Paged.append(growing, chunkA);
+            array<u8> chunkB = Array(10000);
+            chunkB[0] = (u8) 33;
+            chunkB[9999] = (u8) 44;
+            bytes offB = Paged.append(growing, chunkB);
+            array<u8> chunkC = Array(15000);
+            chunkC[0] = (u8) 55;
+            chunkC[14999] = (u8) 66;
+            bytes offC = Paged.append(growing, chunkC);
+            Paged.evict(growing);
+            array<u8> gView = growing;
+            if (gView.len < 35000) return 1;
+            Console.print("3D_append=", offA, ",", offB, ",", offC, " bytes=", Paged.byteSize(growing),
+                          " alive=", Paged.isAlive(growing),
+                          " vals=", gView[0], ",", gView[9999], ",", gView[10000], ",", gView[19999], ",",
+                          gView[20000], ",", gView[34999]);
+        }
 
-        paged<array<u8>> recycled;
-        bytes offR = Paged.append(recycled, chunkA);
-        array<u8> rView = recycled;
-        if (rView.len < 10000) return;
-        Console.print("3D_reuse=", offR, " bytes=", Paged.byteSize(recycled),
-                      " vals=", rView[0], ",", rView[9999]);
-        deconstruct(recycled);
+        {
+            paged<array<u8>> recycled;
+            bytes offR = Paged.append(recycled, chunkA);
+            array<u8> rView = recycled;
+            if (rView.len < 10000) return 1;
+            Console.print("3D_reuse=", offR, " bytes=", Paged.byteSize(recycled),
+                          " vals=", rView[0], ",", rView[9999]);
+        }
         Paged.clearCache();
 
-        deconstruct(chunkC);
-        deconstruct(chunkB);
-        deconstruct(chunkA);
+        return 0;
     }
 }

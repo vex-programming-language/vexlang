@@ -92,36 +92,30 @@ class TruthyConditions {
             return 3;
         }
         if (readCounter(c) != 10) {
-            deconstruct(c);
             return 4;
         }
 
         u32(u32) noFn = null;
         if (noFn) {
-            deconstruct(c);
             return 5;
         }
         u32(u32 v) inc = { return v + 1; };
         if (!inc || runCb(inc, 41) != 42) {
-            deconstruct(c);
             return 6;
         }
 
         string emptyStr = "";
         string fullStr = "vex";
         if (emptyStr || !fullStr) {
-            deconstruct(c);
             return 7;
         }
         if (emptyStr == null) {
-            deconstruct(c);
             return 8;
         }
 
         any nullAny = null;
         any liveAny = (any) c;
         if (nullAny || !liveAny) {
-            deconstruct(c);
             return 9;
         }
 
@@ -130,14 +124,10 @@ class TruthyConditions {
         nums[1] = 8;
         u32[] view = nums.view();
         if (!view) {
-            deconstruct(nums);
-            deconstruct(c);
             return 10;
         }
 
         Console.print("truthy ok:", readCounter(c), runCb(inc, 41), fullStr, view[0]);
-        deconstruct(nums);
-        deconstruct(c);
         return 0;
     }
 }
