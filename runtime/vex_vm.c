@@ -2585,6 +2585,17 @@ bool vex_vm_exec_builtin(VexVmThread *t, const VexVmMethod *cm, const VexVmInstr
             (*outDst).u = fp(args[1].u, args[2].u, args[3].u, args[4].u, args[5].u, args[6].u, args[7].u, args[8].u);
             return true;
         }
+        if (vex_cstr_eq(methName, "callPtr10") && argc >= 11u) {
+            u64 fnAddr = args[0].u;
+            if (fnAddr == 0u) {
+                (*outDst).u = 0u;
+                return true;
+            }
+            u64 (*fp)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) = nullptr;
+            memcpy(&fp, &fnAddr, sizeof(fp));
+            (*outDst).u = fp(args[1].u, args[2].u, args[3].u, args[4].u, args[5].u, args[6].u, args[7].u, args[8].u, args[9].u, args[10].u);
+            return true;
+        }
         if (vex_cstr_eq(methName, "readI32") && argc >= 1u) {
             u64 addr = args[0].u;
             if (addr == 0u) {

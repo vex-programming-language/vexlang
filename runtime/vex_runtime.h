@@ -2944,6 +2944,32 @@ static inline u64 vex_raw_abi_call_ptr8(u64 fnAddr, u64 a0, u64 a1, u64 a2, u64 
 }
 
 /**
+ * Invokes a resolved C function pointer with up to ten u64 arguments.
+ * Returns 0 when `fnAddr` is 0.
+ * @param fnAddr resolved C function address
+ * @param a0     argument 0
+ * @param a1     argument 1
+ * @param a2     argument 2
+ * @param a3     argument 3
+ * @param a4     argument 4
+ * @param a5     argument 5
+ * @param a6     argument 6
+ * @param a7     argument 7
+ * @param a8     argument 8
+ * @param a9     argument 9
+ * @return 64-bit return value, or 0 if `fnAddr == 0`
+ */
+static inline u64 vex_raw_abi_call_ptr10(u64 fnAddr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u64 a8, u64 a9)
+{
+    if (fnAddr == 0u) {
+        return 0u;
+    }
+    typedef u64 (*VexRawFn10)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64);
+    VexRawFn10 fnPtr = (VexRawFn10) (uintptr_t) fnAddr;
+    return fnPtr(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+}
+
+/**
  * Reads one signed 32-bit integer from a raw readable address.
  * Returns 0 when `addr` is 0.
  * @param addr raw readable memory address

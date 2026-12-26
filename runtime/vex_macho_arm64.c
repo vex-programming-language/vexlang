@@ -11597,6 +11597,35 @@ static bool vex_m_compile_method(VexMachoCtx *mc, VexArm64Buf *b, u32 mIdx)
                     if (dst < rc) {
                         vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
                     }
+                } else if (vex_cstr_eq(objN, "RawAbi") && vex_cstr_eq(mN, "callPtr10") && nArgs >= 1u) {
+                    vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
+                    vex_a64_movz(b, 0u, 0u, 0u);
+                    u32 nullFnBr = vex_a64_pos(b);
+                    vex_a64_cbz(b, 9u, 0);
+                    vex_a64_movz(b, 10u, 0u, 0u);
+                    vex_a64_movz(b, 11u, 0u, 0u);
+                    if (9u < nArgs) {
+                        vex_a64_ldr_x_off(b, 10u, 31u, st.argSlotsOff + 9u * 16u, 17u);
+                    }
+                    if (10u < nArgs) {
+                        vex_a64_ldr_x_off(b, 11u, 31u, st.argSlotsOff + 10u * 16u, 17u);
+                    }
+                    for (u32 ai = 0u; ai < 8u; ai++) {
+                        if (ai + 1u < nArgs) {
+                            vex_a64_ldr_x_off(b, ai, 31u, st.argSlotsOff + (ai + 1u) * 16u, 17u);
+                        } else {
+                            vex_a64_movz(b, ai, 0u, 0u);
+                        }
+                    }
+                    vex_a64_sub_sp(b, 16u, 16u);
+                    vex_a64_str_x(b, 10u, 31u, 0u);
+                    vex_a64_str_x(b, 11u, 31u, 8u);
+                    vex_a64_blr(b, 9u);
+                    vex_a64_add_sp(b, 16u, 16u);
+                    vex_a64_patch_cbz(b, nullFnBr, vex_a64_pos(b));
+                    if (dst < rc) {
+                        vex_m_store_sv(b, &st, st.vregToSvLo[dst], 0u);
+                    }
                 } else if (vex_cstr_eq(objN, "RawAbi") && vex_cstr_eq(mN, "readI32") && nArgs >= 1u) {
                     vex_a64_ldr_x_off(b, 9u, 31u, st.argSlotsOff, 17u);
                     vex_a64_movz(b, 0u, 0u, 0u);
