@@ -226,6 +226,9 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
             if ((*sc).currentMethod && !(*(*sc).currentMethod).hasSelf && !(*(*sc).currentMethod).isConstruct) {
                 vex_err_scope_self_cannot_used_inside_static((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromParts((*(*sc).currentMethod).name.data, (bytes)((i32) (*(*sc).currentMethod).name.len)));
                 (*sc).hadError = true;
+            } else if ((*sc).selfDeconLine > 0u) {
+                vex_err_uaf_use_after_deconstruct_deconstructed_line((*sc).filename, (u32)((*e).line), (u32)((*e).col), VexStr_fromC("self"), (*sc).selfDeconLine);
+                (*sc).hadError = true;
             }
             break;
 
@@ -799,6 +802,7 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
             lamSc.deconSelfFields = nullptr;
             lamSc.deconSelfLines = nullptr;
             lamSc.deconSelfCount = 0u;
+            lamSc.selfDeconLine = 0u;
             lamSc.hadError = false;
             for (bytes p = 0u; p < (*e).as.lambda.paramCount; p++) {
                 if (VexScope_findInCurrentScope(&lamSc, (*e).as.lambda.params[p].name)) {
@@ -1256,7 +1260,10 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                             VexStr pty = (*cp).typeName;
                             if (pty.len > 0u && !VexCheck_isClassGenericParam(instCls, pty)) {
                                 VexInferredType at = VexCheck_inferType(sc, (*e).as.call.args[a]);
-                                if (at.isKnown && !VexCheck_typesCompatible(sc, pty, (*cp).isSlice, at) &&
+                                bool coexistOk = !(*cp).isSlice && VexCheck_isCoexistType(pty) &&
+                                                 (*cp).genericArgCount > 0u &&
+                                                 VexCheck_coexistAccepts(sc, (*cp).genericArgs, (*cp).genericArgCount, at);
+                                if (at.isKnown && !coexistOk && !VexCheck_typesCompatible(sc, pty, (*cp).isSlice, at) &&
                                     !(!(*cp).isSlice && !at.isSlice && VexCheck_isSubclassOf(sc, at.name, pty))) {
                                     ctorHadMismatch = true;
                                     readonly VexFile *pCls = !(*cp).isSlice ? VexCheck_findClass((*sc).files, (*sc).fileCount, pty) : nullptr;
@@ -1765,7 +1772,10 @@ fn VexCheck_exprLivenessImpl(VexScope *sc, readonly VexExpr *e, bool allowAtomic
                                                      (*e).as.call.args[a] && (*(*e).as.call.args[a]).kind == VEX_EXPR_VIEW_LIT &&
                                                      (*(*e).as.call.args[a]).as.viewLit.itemCount == 2u &&
                                                      at.isKnown && (VexCheck_isIntType(at.name) || VexStr_equalsC(at.name, "int_lit"));
-                                if (at.isKnown && !argIsRangeLit && !VexCheck_typesCompatible(sc, pty, (*m).params[pIdx].isSlice, at) &&
+                                bool coexistOk = !(*m).params[pIdx].isSlice && VexCheck_isCoexistType(pty) &&
+                                                 (*m).params[pIdx].genericArgCount > 0u &&
+                                                 VexCheck_coexistAccepts(sc, (*m).params[pIdx].genericArgs, (*m).params[pIdx].genericArgCount, at);
+                                if (at.isKnown && !argIsRangeLit && !coexistOk && !VexCheck_typesCompatible(sc, pty, (*m).params[pIdx].isSlice, at) &&
                                     !(!(*m).params[pIdx].isSlice && !at.isSlice && VexCheck_isSubclassOf(sc, at.name, pty))) {
                                     if ((*m).params[pIdx].isSlice && !at.isSlice &&
                                         VexCheck_typesCompatible(sc, pty, false, at)) {
@@ -2092,19 +2102,75 @@ static bool VexCheck_caseValuesEqual(readonly VexExpr *v1, readonly VexExpr *v2)
     return false;
 }
 
+bool VexCheck_extractCoexistCase(readonly VexSwitchCase *cs, VexStr *outType, bool *outIsSlice,
+                                 const VexStr **outGenArgs, bytes *outGenCount, VexStr *outVarName)
+{
+    if (!cs || (*cs).isDefault) {
+        return false;
+    }
+    if ((*cs).isTypeCase) {
+        if (outType) {
+            *outType = (*cs).caseTypeName;
+        }
+        if (outIsSlice) {
+            *outIsSlice = (*cs).caseIsSlice;
+        }
+        if (outGenArgs) {
+            *outGenArgs = (*cs).caseGenericArgs;
+        }
+        if (outGenCount) {
+            *outGenCount = (*cs).caseGenericArgCount;
+        }
+        if (outVarName) {
+            *outVarName = (*cs).caseVarName;
+        }
+        return true;
+    }
+    if ((*cs).valueCount == 1u && (*cs).values[0] && (*(*cs).values[0]).kind == VEX_EXPR_IDENT) {
+        if (outType) {
+            *outType = (*(*cs).values[0]).as.lit;
+        }
+        if (outIsSlice) {
+            *outIsSlice = false;
+        }
+        if (outGenArgs) {
+            *outGenArgs = nullptr;
+        }
+        if (outGenCount) {
+            *outGenCount = 0u;
+        }
+        if (outVarName) {
+            *outVarName = VexStr_fromC("");
+        }
+        return true;
+    }
+    return false;
+}
+
 static bool VexCheck_coexistArmMatchesCase(VexStr arm, readonly VexSwitchCase *cs)
 {
+    VexStr caseTy = VexStr_fromC("");
+    bool caseSl = false;
+    if (!VexCheck_extractCoexistCase(cs, &caseTy, &caseSl, nullptr, nullptr, nullptr)) {
+        return false;
+    }
     VexStr armBase = arm;
     bool armSlice = false;
     if (armBase.len >= 2u && armBase.data[armBase.len - 2u] == '[' && armBase.data[armBase.len - 1u] == ']') {
         armBase.len = armBase.len - 2u;
         armSlice = true;
     }
-    if (armSlice != (*cs).caseIsSlice) {
+    for (bytes gi = 0u; gi < armBase.len; gi++) {
+        if (armBase.data[gi] == '<') {
+            armBase.len = gi;
+            break;
+        }
+    }
+    if (armSlice != caseSl) {
         return false;
     }
-    return VexStr_equals(armBase, (*cs).caseTypeName) ||
-           Primitive_areEquivalent(armBase, (*cs).caseTypeName);
+    return VexStr_equals(armBase, caseTy) ||
+           Primitive_areEquivalent(armBase, caseTy);
 }
 
 fn VexCheck_switchExhaustive(VexScope *sc, readonly VexStmt *s)
@@ -2173,9 +2239,11 @@ fn VexCheck_switchExhaustive(VexScope *sc, readonly VexStmt *s)
                 }
                 continue;
             }
-            if (!(*cs).isTypeCase) {
+            VexStr caseTy = VexStr_fromC("");
+            bool caseSl = false;
+            if (!VexCheck_extractCoexistCase(cs, &caseTy, &caseSl, nullptr, nullptr, nullptr)) {
                 vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*cs).line), 1u,
-                        "%s:%u:1: error: [COEXIST-SWITCH]: switch on coexist<...> requires typed case arms (case Type name:)\n",
+                        "%s:%u:1: error: [COEXIST-SWITCH]: switch on coexist<...> requires typed case arms (case Type: or case Type name:)\n",
                         (*sc).filename, (u32)((*cs).line));
                 (*sc).hadError = true;
                 continue;
@@ -2192,17 +2260,20 @@ fn VexCheck_switchExhaustive(VexScope *sc, readonly VexStmt *s)
                     vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*cs).line), 1u,
                             "%s:%u:1: error: [COEXIST-SWITCH]: case type '%.*s%s' is not an arm of this coexist<...>\n",
                             (*sc).filename, (u32)((*cs).line),
-                            (i32) (*cs).caseTypeName.len, (*cs).caseTypeName.data,
-                            (*cs).caseIsSlice ? "[]" : "");
+                            (i32) caseTy.len, caseTy.data,
+                            caseSl ? "[]" : "");
                     (*sc).hadError = true;
                 }
             }
             if (!(*cs).guard) {
                 for (bytes k = c + 1u; k < (*s).as.switchStmt.caseCount; k++) {
                     readonly VexSwitchCase *other = &(*s).as.switchStmt.cases[k];
-                    if ((*other).isTypeCase && (*other).caseIsSlice == (*cs).caseIsSlice &&
-                        (VexStr_equals((*other).caseTypeName, (*cs).caseTypeName) ||
-                         Primitive_areEquivalent((*other).caseTypeName, (*cs).caseTypeName))) {
+                    VexStr oTy = VexStr_fromC("");
+                    bool oSl = false;
+                    if (VexCheck_extractCoexistCase(other, &oTy, &oSl, nullptr, nullptr, nullptr) &&
+                        oSl == caseSl &&
+                        (VexStr_equals(oTy, caseTy) ||
+                         Primitive_areEquivalent(oTy, caseTy))) {
                         vex_err_dup_case_duplicate_case_label_switch((*sc).filename, (u32)((*other).line));
                         (*sc).hadError = true;
                     }
@@ -2213,8 +2284,7 @@ fn VexCheck_switchExhaustive(VexScope *sc, readonly VexStmt *s)
             for (bytes ai = 0u; ai < armCount; ai++) {
                 bool covered = false;
                 for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
-                    if ((*s).as.switchStmt.cases[c].isTypeCase &&
-                        !(*s).as.switchStmt.cases[c].guard &&
+                    if (!(*s).as.switchStmt.cases[c].guard &&
                         VexCheck_coexistArmMatchesCase(arms[ai], &(*s).as.switchStmt.cases[c])) {
                         covered = true;
                         break;
@@ -2354,8 +2424,7 @@ static bool VexCheck_switchCoversAll(VexScope *sc, readonly VexStmt *s)
         for (bytes ai = 0u; ai < armCount; ai++) {
             bool covered = false;
             for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
-                if ((*s).as.switchStmt.cases[c].isTypeCase &&
-                    !(*s).as.switchStmt.cases[c].guard &&
+                if (!(*s).as.switchStmt.cases[c].guard &&
                     VexCheck_coexistArmMatchesCase(arms[ai], &(*s).as.switchStmt.cases[c])) {
                     covered = true;
                     break;

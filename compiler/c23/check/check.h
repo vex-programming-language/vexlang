@@ -76,6 +76,7 @@ typedef struct VexScope {
     VexStr               *deconSelfFields;
     u32                  *deconSelfLines;
     bytes                 deconSelfCount;
+    u32                   selfDeconLine;
     bool                  hadError;
 } VexScope;
 
@@ -221,6 +222,8 @@ bool VexCheck_stmtsMutatesState(readonly VexFile *cls, VexStmt *readonly *stmts,
 fn VexCheck_switchExhaustive(VexScope *sc, readonly VexStmt *s);
 bool VexCheck_isCoexistType(VexStr ty);
 bool VexCheck_coexistAccepts(readonly VexScope *sc, const VexStr *arms, bytes armCount, VexInferredType src);
+bool VexCheck_extractCoexistCase(readonly VexSwitchCase *cs, VexStr *outType, bool *outIsSlice,
+                                 const VexStr **outGenArgs, bytes *outGenCount, VexStr *outVarName);
 bool VexCheck_isTryType(VexStr ty);
 bool VexCheck_tryAccepts(readonly VexScope *sc, const VexStr *gargs, bytes gcount, VexInferredType src);
 bool VexCheck_resolveExprGenericArgs(VexScope *sc, readonly VexExpr *e, const VexStr **outArgs, bytes *outCount);

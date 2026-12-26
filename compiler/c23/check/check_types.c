@@ -1316,6 +1316,8 @@ readonly VexMethod *VexCheck_findMethodOverloadEx(VexScope *sc, readonly VexFile
                         if (argElem.len > 0u) {
                             if (VexStr_equals((*m).params[a].genericArgs[0], argElem)) {
                                 score = score + 14;
+                            } else if (VexCheck_isClassGenericParam(cls, (*m).params[a].genericArgs[0])) {
+                                score = score + 10;
                             } else {
                                 score = score - 20;
                             }
@@ -1425,6 +1427,8 @@ readonly VexMethod *VexCheck_findInstanceMethodOverload(VexScope *sc, readonly V
                         if (argElem.len > 0u) {
                             if (VexStr_equals((*m).params[a + 1u].genericArgs[0], argElem)) {
                                 score = score + 14;
+                            } else if (VexCheck_isClassGenericParam(cur, (*m).params[a + 1u].genericArgs[0])) {
+                                score = score + 10;
                             } else {
                                 ok = false;
                                 break;
@@ -2939,6 +2943,10 @@ bool VexCheck_tryAccepts(readonly VexScope *sc, const VexStr *gargs, bytes gcoun
             okBase.len = okBase.len - 2u;
             okSlice = true;
         }
+        if (okBase.len > 6u && memcmp(okBase.data, "paged_", 6u) == 0 &&
+            !src.isSlice && VexStr_equalsC(src.name, "paged")) {
+            return true;
+        }
         if (VexCheck_typesCompatible(sc, okBase, okSlice, src) ||
             (!okSlice && !src.isSlice && VexCheck_isSubclassOf(sc, src.name, okBase))) {
             return true;
@@ -3420,7 +3428,8 @@ static fn VexCheck_validateWrapperPayload(VexScope *sc, VexStr outerName, u32 ou
         bool isSlicePayload = innerRaw.len >= 2u &&
                               innerRaw.data[innerRaw.len - 2u] == '[' &&
                               innerRaw.data[innerRaw.len - 1u] == ']';
-        if (!isGenericParam && innerKind != 14u && !isSlicePayload) {
+        bool isStringPayload = VexStr_equalsC(innerRaw, "string");
+        if (!isGenericParam && innerKind != 14u && !isSlicePayload && !isStringPayload) {
             vex_err_generic_bound_paged_requires_array_payload(
                 (*sc).filename, (u32)(line), (u32)(col),
                 VexStr_fromParts(innerRaw.data, (bytes)((i32) innerRaw.len)));

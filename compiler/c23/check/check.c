@@ -553,7 +553,7 @@ static u32 VexCheck_argLiveGroup(VexScope *sc, readonly VexExpr *e)
     }
     if ((*e).kind == VEX_EXPR_IDENT) {
         VexLocalVar *v = VexScope_find(sc, (*e).as.lit);
-        if (!v || (*v).liveGroupId == 0u) {
+        if (!v || (*v).liveGroupId == 0u || (*v).isFnVar) {
             return 0u;
         }
         bool isHandleLike = (*v).isSlice ||
@@ -639,7 +639,76 @@ fn VexCheck_checkCallAliasing(VexScope *sc, readonly VexExpr *callExpr)
         }
     }
 
-    if (!ownerCls || !meth || (*meth).isConstruct || (*meth).isIntrinsic || (*meth).isAbstract || (*meth).isExtern) {
+    if (!meth) {
+        bool isIndirectFn = false;
+        if ((*cal).kind == VEX_EXPR_IDENT) {
+            readonly VexLocalVar *fv = VexScope_find(sc, (*cal).as.lit);
+            if (fv && (*fv).isFnVar) {
+                isIndirectFn = true;
+            }
+        } else if ((*cal).kind == VEX_EXPR_INDEX) {
+            isIndirectFn = true;
+        } else if ((*cal).kind == VEX_EXPR_MEMBER && (*cal).as.member.object) {
+            VexInferredType cty = VexCheck_inferType(sc, cal);
+            if (cty.isKnown && VexStr_equalsC(cty.name, "fn")) {
+                isIndirectFn = true;
+            } else {
+                readonly VexFile *recvCls = nullptr;
+                if ((*(*cal).as.member.object).kind == VEX_EXPR_SELF) {
+                    recvCls = (*sc).currentFile;
+                } else {
+                    VexInferredType rty = VexCheck_inferType(sc, (*cal).as.member.object);
+                    if (rty.isKnown && !rty.isSlice) {
+                        recvCls = VexCheck_findClass((*sc).files, (*sc).fileCount, rty.name);
+                    }
+                }
+                if (recvCls) {
+                    readonly VexField *fld = VexCheck_findField(sc, recvCls, (*cal).as.member.field);
+                    if (fld && (*fld).isFnField) {
+                        isIndirectFn = true;
+                    }
+                }
+            }
+        }
+        if (isIndirectFn) {
+            bytes argc = (*callExpr).as.call.argCount;
+            for (bytes i = 0u; i < argc; i++) {
+                readonly VexExpr *ai = (*callExpr).as.call.args[i];
+                u32 gi = VexCheck_argLiveGroup(sc, ai);
+                for (bytes j = i + 1u; j < argc; j++) {
+                    readonly VexExpr *aj = (*callExpr).as.call.args[j];
+                    u32 gj = VexCheck_argLiveGroup(sc, aj);
+                    if (gi != 0u && gj != 0u && gi == gj) {
+                        VexCheck_emitDeconDiag(
+                            sc, (u32) (*callExpr).line, (u32) (*callExpr).col,
+                            "[ALIAS]: aliasing conflict (ALIAS-004): passing the same live handle twice to an indirect fn(...) call");
+                    }
+                }
+                for (bytes j = 0u; j < argc; j++) {
+                    readonly VexExpr *aj = (*callExpr).as.call.args[j];
+                    if (i == j || !ai || !aj || (*aj).kind != VEX_EXPR_MEMBER || !(*aj).as.member.object) {
+                        continue;
+                    }
+                    if (!VexCheck_exprsSameOwner(sc, ai, (*aj).as.member.object)) {
+                        continue;
+                    }
+                    VexInferredType ft = VexCheck_inferType(sc, aj);
+                    bool isHandleLike = ft.isKnown &&
+                                        (ft.isSlice ||
+                                         VexCheck_isClassTypeName(sc, ft.name) ||
+                                         VexCheck_isPrimWrapperType(sc, ft.name) ||
+                                         VexStr_equalsC(ft.name, "string"));
+                    if (isHandleLike) {
+                        VexCheck_emitDeconDiag(
+                            sc, (u32) (*callExpr).line, (u32) (*callExpr).col,
+                            "[ALIAS]: aliasing conflict (ALIAS-004): passing owner and its handle field to an indirect fn(...) call");
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (!ownerCls || (*meth).isConstruct || (*meth).isIntrinsic || (*meth).isAbstract || (*meth).isExtern) {
         return;
     }
 
@@ -748,7 +817,7 @@ static bool VexCheck_stmtsHaveStandaloneDecon(readonly VexFile *files, bytes fil
         }
         switch ((*s).kind) {
             case VEX_STMT_DECONSTRUCT:
-                if (!(*s).as.decon.replacement) {
+                if (!(*s).as.decon.replacement && !(*s).as.decon.isNullSafe) {
                     return true;
                 }
                 if (VexCheck_exprCallsStandaloneDecon(files, fileCount, curFile, (*s).as.decon.replacement, depth)) {
@@ -1718,13 +1787,20 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                 if (repl) {
                     VexCheck_exprLiveness(sc, repl);
                 }
-                if (((*sc).branchDepth > 0u || (*sc).loopDepth > 0u) && !repl) {
+                if (((*sc).branchDepth > 0u || (*sc).loopDepth > 0u) && !repl && !isNullSafe) {
+                    bool isOwnSelfOrField = tgt &&
+                                            ((*tgt).kind == VEX_EXPR_SELF ||
+                                             ((*tgt).kind == VEX_EXPR_MEMBER &&
+                                              (*tgt).as.member.object &&
+                                              (*(*tgt).as.member.object).kind == VEX_EXPR_SELF));
                     bool allowCloseField = (*sc).currentMethod &&
                                            VexStr_equalsC((*(*sc).currentMethod).name, "close") &&
-                                           tgt && (*tgt).kind == VEX_EXPR_MEMBER &&
-                                           (*tgt).as.member.object &&
-                                           (*(*tgt).as.member.object).kind == VEX_EXPR_SELF;
-                    if (!allowCloseField) {
+                                           isOwnSelfOrField;
+                    bool allowOneScopeSelf = (*sc).currentFile &&
+                                             (*sc).branchDepth <= 1u &&
+                                             (*sc).loopDepth == 0u &&
+                                             isOwnSelfOrField;
+                    if (!allowCloseField && !allowOneScopeSelf) {
                         VexCheck_emitDeconDiag(
                             sc, (u32) (*s).line, (u32) (*s).col,
                             "[LIFE-DECON]: standalone deconstruct(...) is forbidden inside if/switch/loops; use atomic replace 'deconstruct(slot ? replacement)' or let scope exit clean it up");
@@ -1785,6 +1861,27 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                     } else {
                         vex_err_life_cannot_deconstruct_unknown_variable((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromParts((*tgt).as.lit.data, (bytes)((i32) (*tgt).as.lit.len)));
                         (*sc).hadError = true;
+                    }
+                } else if (tgt && (*tgt).kind == VEX_EXPR_SELF) {
+                    if (!(*sc).currentMethod || !(*(*sc).currentMethod).hasSelf) {
+                        vex_err_scope_self_cannot_used_inside_static((*sc).filename, (u32)((*s).line), (u32)((*s).col),
+                                                                     (*sc).currentMethod
+                                                                         ? VexStr_fromParts((*(*sc).currentMethod).name.data, (bytes)((i32) (*(*sc).currentMethod).name.len))
+                                                                         : VexStr_fromC("method"));
+                        (*sc).hadError = true;
+                    } else if (!(*sc).currentFile || (*(*sc).currentFile).isScalar || (*(*sc).currentFile).isPrimitive) {
+                        vex_err_life_deconstruct_requires_class_handle_block((*sc).filename, (u32)((*s).line), (u32)((*s).col));
+                        (*sc).hadError = true;
+                    } else if (repl) {
+                        vex_diag_emit_raw(VEX_DIAG_ERR, (*sc).filename, (u32)((*s).line), (u32)((*s).col),
+                                          "%s:%u:%u: lifetime error [LIFE-DECON]: cannot atomically replace 'self' handle\n",
+                                          (*sc).filename, (u32)((*s).line), (u32)((*s).col));
+                        (*sc).hadError = true;
+                    } else if ((*sc).selfDeconLine > 0u && !isNullSafe) {
+                        vex_err_double_free_was_already_deconstructed_line((*sc).filename, (u32)((*s).line), (u32)((*s).col), VexStr_fromC("self"), (*sc).selfDeconLine);
+                        (*sc).hadError = true;
+                    } else if (!isNullSafe) {
+                        (*sc).selfDeconLine = (*s).line;
                     }
                 } else if (tgt && (*tgt).kind == VEX_EXPR_MEMBER &&
                            (*tgt).as.member.object &&
@@ -1869,6 +1966,7 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                     vex_warn_w_empty_001_empty_if_body((*sc).filename, (u32)((*s).line), (u32)((*s).col));
                 }
                 bytes snapN = (*sc).count;
+                u32 beforeSelfDecon = (*sc).selfDeconLine;
                 VexLiveState *before = nullptr;
                 VexLiveState *afterThen = nullptr;
                 bool *beforeNull = nullptr;
@@ -1935,20 +2033,29 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                         }
                     }
                 }
+                VexStr tryNarrowArg = VexStr_fromParts(nullptr, 0u);
                 if (tryNarrowVar) {
                     VexStr thenTy = tryCondNegated
                                         ? (tryOrigGCount >= 2u ? tryOrigGArgs[1] : VexStr_fromC("Error"))
                                         : tryOrigGArgs[0];
                     bool thenSl = false;
-                    if (thenTy.len > 2u && thenTy.data[thenTy.len - 2u] == '[' &&
-                        thenTy.data[thenTy.len - 1u] == ']') {
-                        thenTy = VexStr_fromParts(thenTy.data, thenTy.len - 2u);
-                        thenSl = true;
+                    if (thenTy.len > 6u && memcmp(thenTy.data, "paged_", 6u) == 0) {
+                        tryNarrowArg = VexStr_fromParts(thenTy.data + 6u, thenTy.len - 6u);
+                        (*tryNarrowVar).typeName = VexStr_fromC("paged");
+                        (*tryNarrowVar).genericArgs = &tryNarrowArg;
+                        (*tryNarrowVar).genericArgCount = 1u;
+                        (*tryNarrowVar).isSlice = false;
+                    } else {
+                        if (thenTy.len > 2u && thenTy.data[thenTy.len - 2u] == '[' &&
+                            thenTy.data[thenTy.len - 1u] == ']') {
+                            thenTy = VexStr_fromParts(thenTy.data, thenTy.len - 2u);
+                            thenSl = true;
+                        }
+                        (*tryNarrowVar).typeName = thenTy;
+                        (*tryNarrowVar).genericArgs = nullptr;
+                        (*tryNarrowVar).genericArgCount = 0u;
+                        (*tryNarrowVar).isSlice = thenSl;
                     }
-                    (*tryNarrowVar).typeName = thenTy;
-                    (*tryNarrowVar).genericArgs = nullptr;
-                    (*tryNarrowVar).genericArgCount = 0u;
-                    (*tryNarrowVar).isSlice = thenSl;
                 }
                 (*sc).branchDepth = (*sc).branchDepth + 1u;
                 VexCheck_stmts(sc, (*s).as.ifStmt.thenStmts, (*s).as.ifStmt.thenCount);
@@ -1960,6 +2067,8 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                     (*tryNarrowVar).isSlice = tryOrigIsSlice;
                 }
                 bool thenExits = VexCheck_stmtsAlwaysExit(sc, (*s).as.ifStmt.thenStmts, (*s).as.ifStmt.thenCount, true);
+                u32 afterThenSelfDecon = (*sc).selfDeconLine;
+                (*sc).selfDeconLine = beforeSelfDecon;
                 for (bytes k = 0u; k < snapN; k++) {
                     afterThen[k] = (*sc).vars[k].state;
                     afterThenNull[k] = (*sc).vars[k].isNullKnown;
@@ -2007,15 +2116,23 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                                         ? tryOrigGArgs[0]
                                         : (tryOrigGCount >= 2u ? tryOrigGArgs[1] : VexStr_fromC("Error"));
                     bool elseSl = false;
-                    if (elseTy.len > 2u && elseTy.data[elseTy.len - 2u] == '[' &&
-                        elseTy.data[elseTy.len - 1u] == ']') {
-                        elseTy = VexStr_fromParts(elseTy.data, elseTy.len - 2u);
-                        elseSl = true;
+                    if (elseTy.len > 6u && memcmp(elseTy.data, "paged_", 6u) == 0) {
+                        tryNarrowArg = VexStr_fromParts(elseTy.data + 6u, elseTy.len - 6u);
+                        (*tryNarrowVar).typeName = VexStr_fromC("paged");
+                        (*tryNarrowVar).genericArgs = &tryNarrowArg;
+                        (*tryNarrowVar).genericArgCount = 1u;
+                        (*tryNarrowVar).isSlice = false;
+                    } else {
+                        if (elseTy.len > 2u && elseTy.data[elseTy.len - 2u] == '[' &&
+                            elseTy.data[elseTy.len - 1u] == ']') {
+                            elseTy = VexStr_fromParts(elseTy.data, elseTy.len - 2u);
+                            elseSl = true;
+                        }
+                        (*tryNarrowVar).typeName = elseTy;
+                        (*tryNarrowVar).genericArgs = nullptr;
+                        (*tryNarrowVar).genericArgCount = 0u;
+                        (*tryNarrowVar).isSlice = elseSl;
                     }
-                    (*tryNarrowVar).typeName = elseTy;
-                    (*tryNarrowVar).genericArgs = nullptr;
-                    (*tryNarrowVar).genericArgCount = 0u;
-                    (*tryNarrowVar).isSlice = elseSl;
                 }
                 (*sc).branchDepth = (*sc).branchDepth + 1u;
                 VexCheck_stmts(sc, (*s).as.ifStmt.elseStmts, (*s).as.ifStmt.elseCount);
@@ -2028,6 +2145,15 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                 }
                 bool elseExits = (*s).as.ifStmt.elseCount > 0u &&
                                  VexCheck_stmtsAlwaysExit(sc, (*s).as.ifStmt.elseStmts, (*s).as.ifStmt.elseCount, true);
+                if (thenExits && elseExits) {
+                    (*sc).selfDeconLine = beforeSelfDecon;
+                } else if (thenExits) {
+                    (*sc).selfDeconLine = (*sc).selfDeconLine;
+                } else if (elseExits) {
+                    (*sc).selfDeconLine = afterThenSelfDecon;
+                } else if (afterThenSelfDecon > 0u && (*sc).selfDeconLine == 0u) {
+                    (*sc).selfDeconLine = afterThenSelfDecon;
+                }
                 for (bytes k = 0u; k < snapN; k++) {
                     if (thenExits && elseExits) {
                         (*sc).vars[k].state = before[k];
@@ -2423,7 +2549,34 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                     (*sc).hadError = true;
                 }
                 VexCheck_switchExhaustive(sc, s);
+                bool hasSwBind = (*s).as.switchStmt.bindName.len > 0u;
+                bytes swBindScopeStart = (*sc).count;
+                if (hasSwBind) {
+                    (*sc).scopeDepth = (*sc).scopeDepth + 1u;
+                    VexScope_add(sc, (*s).as.switchStmt.bindName,
+                                 swTy.isKnown ? swTy.name : VexStr_fromC("any"),
+                                 swTy.isKnown ? swTy.isSlice : false,
+                                 false, false, false, false, VexScope_nextGroup(sc),
+                                 (*s).line);
+                    VexLocalVar *bv = &(*sc).vars[(*sc).count - 1u];
+                    const VexStr *swGenArgs = nullptr;
+                    bytes swGenCount = 0u;
+                    if (VexCheck_resolveExprGenericArgs(sc, (*s).as.switchStmt.expr, &swGenArgs, &swGenCount)) {
+                        (*bv).genericArgs = swGenArgs;
+                        (*bv).genericArgCount = swGenCount;
+                    }
+                    (*bv).wasRead = true;
+                }
+                bool isCoexistSw = swTy.isKnown && !swTy.isSlice && VexCheck_isCoexistType(swTy.name);
+                VexStr coexistSubjName = VexStr_fromC("");
+                if (hasSwBind) {
+                    coexistSubjName = (*s).as.switchStmt.bindName;
+                } else if ((*s).as.switchStmt.expr && (*(*s).as.switchStmt.expr).kind == VEX_EXPR_IDENT) {
+                    coexistSubjName = (*(*s).as.switchStmt.expr).as.lit;
+                }
                 bytes snapN = (*sc).count;
+                u32 beforeSelfDecon = (*sc).selfDeconLine;
+                u32 mergedSelfDecon = beforeSelfDecon;
                 VexLiveState *before = nullptr;
                 VexLiveState *merged = nullptr;
                 bool *beforeNull = nullptr;
@@ -2449,24 +2602,39 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                 }
                 (*sc).switchDepth = (*sc).switchDepth + 1u;
                 for (bytes c = 0u; c < (*s).as.switchStmt.caseCount; c++) {
+                    (*sc).selfDeconLine = beforeSelfDecon;
                     for (bytes k = 0u; k < snapN; k++) {
                         (*sc).vars[k].state = before[k];
                         (*sc).vars[k].isNullKnown = beforeNull[k];
                     }
-                    for (bytes vi = 0u; vi < (*s).as.switchStmt.cases[c].valueCount; vi++) {
-                        VexCheck_exprLiveness(sc, (*s).as.switchStmt.cases[c].values[vi]);
+                    VexStr cTy = VexStr_fromC("");
+                    bool cSl = false;
+                    const VexStr *cGenArgs = nullptr;
+                    bytes cGenCount = 0u;
+                    VexStr cVar = VexStr_fromC("");
+                    bool isCoexistArm = isCoexistSw &&
+                                        VexCheck_extractCoexistCase(&(*s).as.switchStmt.cases[c],
+                                                                    &cTy, &cSl, &cGenArgs, &cGenCount, &cVar);
+                    if (!isCoexistArm) {
+                        for (bytes vi = 0u; vi < (*s).as.switchStmt.cases[c].valueCount; vi++) {
+                            VexCheck_exprLiveness(sc, (*s).as.switchStmt.cases[c].values[vi]);
+                        }
                     }
                     VexLocalVar *narrowedSwVar = nullptr;
                     VexStr prevNarrowVariant;
                     memset(&prevNarrowVariant, 0, sizeof(VexStr));
-                    if (swParamDecl && (*s).as.switchStmt.expr && (*(*s).as.switchStmt.expr).kind == VEX_EXPR_IDENT &&
+                    VexStr paramSubjName = hasSwBind ? (*s).as.switchStmt.bindName
+                                                     : (((*s).as.switchStmt.expr && (*(*s).as.switchStmt.expr).kind == VEX_EXPR_IDENT)
+                                                            ? (*(*s).as.switchStmt.expr).as.lit
+                                                            : VexStr_fromC(""));
+                    if (swParamDecl && paramSubjName.len > 0u &&
                         !(*s).as.switchStmt.cases[c].isDefault && (*s).as.switchStmt.cases[c].valueCount == 1u) {
                         readonly VexExpr *cvExpr = (*s).as.switchStmt.cases[c].values[0];
                         if (cvExpr && (*cvExpr).kind == VEX_EXPR_MEMBER &&
                             (*cvExpr).as.member.object && (*(*cvExpr).as.member.object).kind == VEX_EXPR_IDENT &&
                             VexStr_equals((*(*cvExpr).as.member.object).as.lit, (*swParamDecl).name) &&
                             vex_overseer_find_param_variant(swParamDecl, (*cvExpr).as.member.field, nullptr) != nullptr) {
-                            narrowedSwVar = VexScope_find(sc, (*(*s).as.switchStmt.expr).as.lit);
+                            narrowedSwVar = VexScope_find(sc, paramSubjName);
                             if (narrowedSwVar) {
                                 prevNarrowVariant = (*narrowedSwVar).paramVariant;
                                 (*narrowedSwVar).paramVariant = (*cvExpr).as.member.field;
@@ -2474,8 +2642,20 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                         }
                     }
                     bytes caseScopeStart = (*sc).count;
-                    if ((*s).as.switchStmt.cases[c].isTypeCase &&
-                        (*s).as.switchStmt.cases[c].caseVarName.len > 0u) {
+                    bool pushedCaseBind = false;
+                    VexStr bindTargetName = cVar.len > 0u ? cVar : (isCoexistArm ? coexistSubjName : VexStr_fromC(""));
+                    if (isCoexistArm && bindTargetName.len > 0u) {
+                        (*sc).scopeDepth = (*sc).scopeDepth + 1u;
+                        VexScope_add(sc, bindTargetName, cTy, cSl,
+                                     false, false, false, false, VexScope_nextGroup(sc),
+                                     (*s).as.switchStmt.cases[c].line);
+                        VexLocalVar *cv = &(*sc).vars[(*sc).count - 1u];
+                        (*cv).genericArgs = cGenArgs;
+                        (*cv).genericArgCount = cGenCount;
+                        (*cv).wasRead = true;
+                        pushedCaseBind = true;
+                    } else if (!isCoexistSw && (*s).as.switchStmt.cases[c].isTypeCase &&
+                               (*s).as.switchStmt.cases[c].caseVarName.len > 0u) {
                         (*sc).scopeDepth = (*sc).scopeDepth + 1u;
                         VexScope_add(sc, (*s).as.switchStmt.cases[c].caseVarName,
                                      (*s).as.switchStmt.cases[c].caseTypeName,
@@ -2486,6 +2666,7 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                         (*cv).genericArgs = (*s).as.switchStmt.cases[c].caseGenericArgs;
                         (*cv).genericArgCount = (*s).as.switchStmt.cases[c].caseGenericArgCount;
                         (*cv).wasRead = true;
+                        pushedCaseBind = true;
                     }
                     if ((*s).as.switchStmt.cases[c].guard) {
                         readonly VexExpr *gexpr = (*s).as.switchStmt.cases[c].guard;
@@ -2505,14 +2686,16 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                     if (narrowedSwVar) {
                         (*narrowedSwVar).paramVariant = prevNarrowVariant;
                     }
-                    if ((*s).as.switchStmt.cases[c].isTypeCase &&
-                        (*s).as.switchStmt.cases[c].caseVarName.len > 0u) {
+                    if (pushedCaseBind) {
                         (*sc).count = caseScopeStart;
                         (*sc).scopeDepth = (*sc).scopeDepth - 1u;
                     }
                     bool caseExits = VexCheck_stmtsAlwaysExit(
                         sc, (*s).as.switchStmt.cases[c].body, (*s).as.switchStmt.cases[c].bodyCount, false);
                     if (!caseExits) {
+                        if ((*sc).selfDeconLine > 0u && mergedSelfDecon == 0u) {
+                            mergedSelfDecon = (*sc).selfDeconLine;
+                        }
                         for (bytes k = 0u; k < snapN; k++) {
                             if ((*sc).vars[k].state == VEX_LIVE_DECONSTRUCTED) {
                                 merged[k] = VEX_LIVE_DECONSTRUCTED;
@@ -2524,9 +2707,14 @@ fn VexCheck_stmts(VexScope *sc, VexStmt *readonly *stmts, bytes count)
                     }
                 }
                 (*sc).switchDepth = (*sc).switchDepth - 1u;
+                (*sc).selfDeconLine = mergedSelfDecon;
                 for (bytes k = 0u; k < snapN; k++) {
                     (*sc).vars[k].state = merged[k];
                     (*sc).vars[k].isNullKnown = mergedNull[k];
+                }
+                if (hasSwBind) {
+                    (*sc).count = swBindScopeStart;
+                    (*sc).scopeDepth = (*sc).scopeDepth - 1u;
                 }
                 break;
             }
@@ -3622,6 +3810,7 @@ bool vex_check_program(VexOverseer *ov, VexCompilerArena *arena,
             sc.deconSelfFields = nullptr;
             sc.deconSelfLines = nullptr;
             sc.deconSelfCount = 0u;
+            sc.selfDeconLine = 0u;
             sc.hadError = false;
 
 
